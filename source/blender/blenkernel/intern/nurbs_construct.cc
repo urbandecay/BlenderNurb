@@ -59,6 +59,13 @@ OwnedCurve circular_arc(const double3 &center,
   const int spans = std::max(1, int(std::ceil(std::abs(sweep) / (M_PI / 2))));
   const double step = sweep / spans;
   const double weight = std::cos(step / 2);
+  const bool quarter_spans = std::abs(step) == M_PI / 2;
+  const double3 radial_x = start - center;
+  const double3 radial_y = y * std::copysign(radius, sweep);
+  // Quarter arcs use the endpoints and tangent intersections directly.
+  // Evaluating sin and cos here can round a shared tangent off its line.
+  constexpr double2 quarter_controls[] = {
+      {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
   OwnedCurve curve(MEM_new<NurbsCurveGeometry>(__func__));
   curve->order = 3;
   curve->points_num = 2 * spans + 1;
@@ -68,7 +75,10 @@ OwnedCurve circular_arc(const double3 &center,
   for (int i = 0; i < curve->points_num; i++) {
     const double angle = step * i / 2;
     const double w = i % 2 ? weight : 1;
-    const double3 point = center + (x * std::cos(angle) + y * std::sin(angle)) * (radius / w);
+    const double2 quarter = quarter_controls[i % 8];
+    const double3 point = quarter_spans ?
+                              center + radial_x * quarter.x + radial_y * quarter.y :
+                              center + (x * std::cos(angle) + y * std::sin(angle)) * (radius / w);
     if (!finite(point)) {
       return fail("Arc construction exceeds coordinate range");
     }

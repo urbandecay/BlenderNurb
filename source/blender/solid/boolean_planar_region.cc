@@ -4,6 +4,9 @@
 
 #include "SOL_boolean.hh"
 #include "SOL_classify.hh"
+#include "native_curve_area.hh"
+#include "native_endpoint_jet.hh"
+#include "rational_quadratic.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -142,6 +145,11 @@ long double area(const Model &model, const Loop &loop, const Vec3 normal)
       value += triple(origin, c.u, normal) * delta;
       magnitude += triple(origin, c.u, normal, true) * std::abs(delta);
     }
+    else if (c.kind == CurveKind::RationalQuadratic) {
+      const Vec3 contribution = detail::rational_quadratic_area(c, double(a), double(b), reference);
+      value += dot(contribution, normal);
+      magnitude += length(contribution);
+    }
     else {
       throw std::runtime_error("Native planar subtraction needs Line/Conic trims");
     }
@@ -185,8 +193,13 @@ void split_at_vertices(Model &model, const double tolerance)
     const Curve &c = *curve(model, original.curve);
     const double low = std::min(original.start, original.end);
     const double high = std::max(original.start, original.end);
-    if (c.kind != CurveKind::Line && c.kind != CurveKind::Conic) {
-      throw std::runtime_error("Native planar subtraction needs Line/Conic trims");
+    if (c.kind != CurveKind::Line && c.kind != CurveKind::Conic &&
+        c.kind != CurveKind::RationalQuadratic)
+    {
+      throw std::runtime_error("Native planar subtraction needs line or conic trims");
+    }
+    if (c.kind == CurveKind::RationalQuadratic && (low < 0 || high > 1)) {
+      throw std::runtime_error("Native planar subtraction needs a bounded rational conic trim");
     }
     if (c.kind == CurveKind::Conic &&
         (high - low > period || std::max(std::abs(low), std::abs(high)) > 1e12))
@@ -216,6 +229,9 @@ void split_at_vertices(Model &model, const double tolerance)
         const long double t = (static_cast<long double>(v.position[axis]) - c.origin[axis]) /
                               c.u[axis];
         append(v, double(t));
+      }
+      else if (c.kind == CurveKind::RationalQuadratic) {
+        append(v, detail::rational_quadratic_parameter(c, v.position));
       }
       else {
         const Vec3 normal = cross(c.u, c.v);
@@ -332,6 +348,21 @@ Box bounds(const Interval &span)
       result.low[i] = c.origin[i] + range.first - pad;
       result.high[i] = c.origin[i] + range.second + pad;
     }
+    else if (c.kind == CurveKind::RationalQuadratic) {
+      const auto numerator = detail::trim_quadratic_bernstein(
+          {static_cast<long double>(c.origin[i]) * c.w.x,
+           static_cast<long double>(c.u[i]) * c.w.y,
+           static_cast<long double>(c.v[i]) * c.w.z},
+          span.start, span.end);
+      const auto weights = detail::trim_quadratic_bernstein(
+          {c.w.x, c.w.y, c.w.z}, span.start, span.end);
+      const Wide points{numerator[0] / weights[0], numerator[1] / weights[1],
+                        numerator[2] / weights[2]};
+      const long double pad = roundoff *
+                              std::max({std::abs(c.origin[i]), std::abs(c.u[i]), std::abs(c.v[i])});
+      result.low[i] = *std::min_element(points.begin(), points.end()) - pad;
+      result.high[i] = *std::max_element(points.begin(), points.end()) + pad;
+    }
     else {
       const long double a = c.origin[i] + static_cast<long double>(c.u[i]) * span.start;
       const long double b = c.origin[i] + static_cast<long double>(c.u[i]) * span.end;
@@ -379,6 +410,17 @@ std::pair<long double, long double> derivative_range(const Interval &span,
     range.first -= roundoff * (u_magnitude + v_magnitude);
     range.second += roundoff * (u_magnitude + v_magnitude);
   }
+  else if (span.curve->kind == CurveKind::RationalQuadratic) {
+    const Curve &c = *span.curve;
+    const auto projected = detail::rational_quadratic_ordinates(c, c.origin, axis);
+    const auto derivatives = detail::trim_quadratic_bernstein(
+        detail::rational_quadratic_derivative(c, projected), span.start, span.end);
+    const long double pad = roundoff * length(axis) *
+                            std::max(length(c.u - c.origin), length(c.v - c.origin)) *
+                            std::max({c.w.x * c.w.y, c.w.x * c.w.z, c.w.y * c.w.z});
+    range = {*std::min_element(derivatives.begin(), derivatives.end()) - pad,
+             *std::max_element(derivatives.begin(), derivatives.end()) + pad};
+  }
   else {
     range = {u - roundoff * u_magnitude, u + roundoff * u_magnitude};
   }
@@ -393,6 +435,31 @@ bool separated_at_junction(const Interval &a, const Interval &b)
   for (const Id junction : {a.first, a.last}) {
     if (!junction || (junction != b.first && junction != b.last)) {
       continue;
+    }
+    const Interval &line = a.curve->kind == CurveKind::Line ? a : b;
+    const Interval &conic = &line == &a ? b : a;
+    if (line.curve->kind == CurveKind::Line && conic.curve->kind == CurveKind::Conic &&
+        std::abs(conic.end - conic.start) < period)
+    {
+      const auto at = [&](const Interval &span) {
+        return detail::native_endpoint_jet(
+            *span.curve, span.first == junction ? span.start : span.end, 1);
+      };
+      const auto l = at(line), c = at(conic);
+      if (l && c && detail::same_jet_point(*l, *c)) {
+        bool tangent = true;
+        for (int i = 0; i < 3; ++i) {
+          const int j = (i + 1) % 3, k = (i + 2) % 3;
+          tangent &= detail::exact::product_sum_sign(
+                         {{l->direction[j], c->direction[k]},
+                          {-l->direction[k], c->direction[j]}}) == 0;
+        }
+        // A tangent line meets the elliptic carrier only at this exact
+        // point. The finite arc covers less than one native period.
+        if (tangent) {
+          return true;
+        }
+      }
     }
     const auto ad = outgoing(a, junction), bd = outgoing(b, junction);
     if (!ad || !bd) {

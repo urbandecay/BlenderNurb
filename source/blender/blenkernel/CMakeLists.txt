@@ -216,11 +216,13 @@ set(SRC
   intern/node_tree_update.cc
   intern/node_tree_zones.cc
   intern/solid_host.cc
+  intern/nurbs_boolean.cc
   intern/nurbs_construct.cc
   intern/nurbs_construct_fill.cc
   intern/nurbs_construct_patch.cc
   intern/nurbs_edit.cc
   intern/nurbs_evaluate.cc
+  intern/nurbs_solid_geometry.cc
   intern/nurbs_fit.cc
   intern/nurbs_refine.cc
   intern/nurbs_geometry.cc
@@ -476,6 +478,7 @@ set(SRC
   BKE_node_tree_zones.hh
   BKE_nurbs_curve_bevel.hh
   BKE_solid_host.hh
+  BKE_nurbs_boolean.hh
   BKE_nurbs_construct.hh
   BKE_nurbs_edit.hh
   BKE_nurbs_evaluate.hh
@@ -560,6 +563,7 @@ set(SRC
   intern/multires_reshape.hh
   intern/multires_unsubdivide.hh
   intern/nurbs_math.hh
+  intern/nurbs_solid_geometry.hh
   intern/nurbs_topology_edit.hh
   intern/ocean_intern.h
   intern/pbvh_intern.hh

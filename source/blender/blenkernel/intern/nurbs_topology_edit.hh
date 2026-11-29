@@ -13,6 +13,7 @@
 
 namespace blender::bke::nurbs {
 struct TopologyCutPlan;
+struct TopologyCutResult;
 struct TopologyEditResult;
 }
 
@@ -32,6 +33,12 @@ std::optional<TopologyCutPlan> plan_loop_cut_parameters(const NurbsGeometry &sou
                                                         double max_error,
                                                         std::string *r_error);
 
+/** Refine rectangular nonregular charts at original knots for a private Boolean retry.
+ * Both incident trims follow the same shared edge subdivisions. */
+std::optional<TopologyCutResult> partition_boolean_charts(const NurbsGeometry &source,
+                                                          Span<int64_t> faces,
+                                                          double max_error);
+
 /** Construct shared native polynomial patches from the Catmull-Clark limit of a bevel cage. */
 struct SubdivisionBevelFit {
   OwnedGeometry geometry;
@@ -41,6 +48,18 @@ struct SubdivisionBevelFit {
 std::optional<SubdivisionBevelFit> subdivision_bevel_surfaces(const NurbsGeometry &source,
                                                               double max_error,
                                                               std::string *r_error);
+
+/** Rechart selected legacy spherical triangles after proving the old control
+ * net and all three trim sides. An empty result leaves the source untouched. */
+OwnedGeometry rechart_collapsed_octants(const NurbsGeometry &source,
+                                       Span<int64_t> faces,
+                                       double max_error);
+
+/** Reparameterize authored octants whose earlier chart and trim
+ * coefficients can be reproduced exactly from the source stations. */
+OwnedGeometry rechart_saved_round_octants(const NurbsGeometry &source,
+                                          Span<int64_t> faces,
+                                          double max_error);
 
 /** Private candidate builder shared by topology mutation services. Allocation never wraps IDs.
  * A failed builder is discarded; callers must check valid() before validating/returning it.

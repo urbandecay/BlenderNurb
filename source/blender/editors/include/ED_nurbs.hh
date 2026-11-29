@@ -39,6 +39,7 @@ enum class VertexMergeMode;
 struct ElementRef;
 struct TopologyEditResult;
 struct ObjectEvaluation;
+struct SurfacePreview;
 }  // namespace bke::nurbs
 }  // namespace blender
 
@@ -165,7 +166,9 @@ bool subdivide(bContext *C, int cuts, double max_error);
  */
 class TopologyPreview {
  public:
-  static std::unique_ptr<TopologyPreview> begin(bContext *C, std::string *r_error);
+  static std::unique_ptr<TopologyPreview> begin(bContext *C,
+                                               std::string *r_error,
+                                               bool allow_regular_surfaces = false);
   ~TopologyPreview();
   const bke::nurbs::ReadSnapshot &source() const;
   Object &object() const;
@@ -197,6 +200,13 @@ std::optional<int64_t> topology_edge_under_cursor(bContext *C,
                                                   const TopologyPreview &preview,
                                                   const int mval[2],
                                                   std::string *r_error);
+std::optional<int64_t> topology_preview_face_under_cursor(
+    bContext *C,
+    Object &object,
+    const bke::nurbs::SurfacePreview &preview,
+    const Set<int64_t> &eligible_faces,
+    const int mval[2],
+    std::string &error);
 std::optional<std::array<float2, 2>> topology_edge_screen(bContext *C,
                                                           const TopologyPreview &preview,
                                                           int64_t edge_id,

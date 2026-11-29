@@ -24,6 +24,27 @@
 
 namespace blender::bke::nurbs::tests {
 
+static void expect_only_source_boundary_edges(const SurfacePreview &preview)
+{
+  Set<int2> boundaries;
+  for (const auto &edge : preview.boundary.edges) {
+    for (int i = 1; i < edge.samples.size(); ++i) {
+      const int a = edge.samples[i - 1].point_index, b = edge.samples[i].point_index;
+      boundaries.add({std::min(a, b), std::max(a, b)});
+    }
+  }
+  int visible = 0;
+  for (const auto &triangle : preview.triangles) {
+    for (const int i : IndexRange(3)) {
+      const int a = triangle.points[i], b = triangle.points[(i + 1) % 3];
+      const bool boundary = boundaries.contains({std::min(a, b), std::max(a, b)});
+      EXPECT_EQ(triangle.display_edges[i], boundary);
+      visible += triangle.display_edges[i];
+    }
+  }
+  EXPECT_EQ(visible, boundaries.size());
+}
+
 TEST(nurbs_surface_preview, PlanarSheetRetainsSourceFaceAndBoundaryIdentity)
 {
   const auto source = make_planar_sheet();
@@ -55,16 +76,28 @@ TEST(nurbs_surface_preview, DisplayGridFollowsEachFaceChartIncludingReversedOrie
     std::string error;
     const auto preview = tessellate_surfaces(*source, preview_options(), &error);
     ASSERT_TRUE(preview.has_value()) << error;
-    int hidden = 0;
+    EXPECT_EQ(preview->triangles.size(), 2 * 4 * 4);
     for (const auto &triangle : preview->triangles) {
-      int sides = 0;
-      for (const int i : IndexRange(3)) {
-        sides += triangle.display_edges[i];
-        hidden += !triangle.display_edges[i];
-      }
-      EXPECT_EQ(sides, 2);
+      EXPECT_EQ(orient2d(triangle.parameters[0], triangle.parameters[1], triangle.parameters[2]),
+                orientation);
     }
-    EXPECT_EQ(hidden, 2 * 4 * 4);
+    expect_only_source_boundary_edges(*preview);
+
+    std::array<double, 2> lengths{};
+    const int first_sample = preview->boundary.positions.size();
+    for (const auto &segment : preview->isocurves) {
+      EXPECT_EQ(segment.face_id, face->id);
+      ASSERT_GE(segment.points[0], first_sample);
+      ASSERT_GE(segment.points[1], first_sample);
+      const auto a = preview->interior[segment.points[0] - first_sample].parameter;
+      const auto b = preview->interior[segment.points[1] - first_sample].parameter;
+      const int fixed_axis = a.x == b.x ? 0 : 1;
+      EXPECT_EQ(a[fixed_axis], 0.5);
+      EXPECT_EQ(b[fixed_axis], 0.5);
+      lengths[fixed_axis] += std::abs(a[1 - fixed_axis] - b[1 - fixed_axis]);
+    }
+    EXPECT_NEAR(lengths[0], 1, 1.0e-12);
+    EXPECT_NEAR(lengths[1], 1, 1.0e-12);
   }
 }
 
@@ -143,20 +176,95 @@ TEST(nurbs_surface_preview, HoleRemainsUnfilledAndFaceOrientationIsRespected)
   const auto preview = tessellate_surfaces(*source, preview_options(), &error);
   ASSERT_TRUE(preview.has_value()) << error;
   EXPECT_NEAR(planar_area(*preview), 3, 1.0e-12);
+  expect_only_source_boundary_edges(*preview);
   for (const auto &triangle : preview->triangles) {
-    for (const bool visible : triangle.display_edges) {
-      EXPECT_TRUE(visible);
-    }
     const double3 center = (preview->position(triangle.points[0]) +
                             preview->position(triangle.points[1]) +
                             preview->position(triangle.points[2])) /
                            3;
     EXPECT_FALSE(center.x > -0.5 && center.x < 0.5 && center.y > -0.5 && center.y < 0.5);
   }
+  ASSERT_FALSE(preview->isocurves.is_empty());
+  for (const auto &segment : preview->isocurves) {
+    const double3 midpoint =
+        (preview->position(segment.points[0]) + preview->position(segment.points[1])) / 2;
+    EXPECT_FALSE(midpoint.x > -0.5 && midpoint.x < 0.5 && midpoint.y > -0.5 &&
+                 midpoint.y < 0.5);
+  }
   face->orientation = -1;
   const auto reversed = tessellate_surfaces(*source, preview_options(), &error);
   ASSERT_TRUE(reversed.has_value()) << error;
   EXPECT_NEAR(planar_area(*reversed), -3, 1.0e-12);
+}
+
+TEST(nurbs_surface_preview, NarrowCurvedHoleMatchesSamplesAcrossItsTwoTrims)
+{
+  auto source = make_planar_sheet();
+  ASSERT_TRUE(source);
+  auto *face = static_cast<NurbsTopologyFace *>(source->faces.first);
+  constexpr double gap = 0x1p-21;
+  const double2 corners[] = {{.125, .25}, {.875, .5}, {.875, .5 + gap}, {.125, .25 + gap}};
+  const auto *hole = add_planar_loop(*source, *face, {corners, 4}, true);
+  const auto replace_curve = [&](const NurbsTopologyEdgeUse &use, Span<double2> uv) {
+    const auto index = TopologyIndex::build(*source);
+    const auto *edge = index->edge(use.edge_id);
+    for (NurbsCurveGeometry &curve : source->curves) {
+      if (curve.id != edge->curve_id && curve.id != use.pcurve_id) {
+        continue;
+      }
+      MEM_delete(curve.points);
+      MEM_delete(curve.knots);
+      curve.order = curve.points_num = uv.size();
+      curve.knots_num = 2 * curve.order;
+      curve.points = MEM_new_array<NurbsControlPoint>(uv.size(), __func__);
+      curve.knots = MEM_new_array_zeroed<double>(curve.knots_num, __func__);
+      std::fill_n(curve.knots + curve.order, curve.order, 1.);
+      for (const int i : uv.index_range()) {
+        curve.points[i].position[0] = curve.dimension == 2 ? uv[i].x : 2 * uv[i].x - 1;
+        curve.points[i].position[1] = curve.dimension == 2 ? uv[i].y : 2 * uv[i].y - 1;
+      }
+    }
+  };
+  const auto *bottom = static_cast<const NurbsTopologyEdgeUse *>(hole->edge_uses.first);
+  const double2 lower[] = {{.125, .25}, {.5, .25}, {.875, .5}};
+  const double2 upper[] = {{.875, .5 + gap},
+                           {.5, .25 + gap},
+                           {.25, .25 + gap},
+                           {.125, .25 + gap},
+                           {.125, .25 + gap}};
+  replace_curve(*bottom, {lower, 3});
+  replace_curve(*bottom->next->next, {upper, 5});
+  const OwnedGeometry original(geometry_copy(source.get()));
+  const auto options = preview_options();
+  const auto baseline = evaluate_boundaries(*source, options.boundary);
+  ASSERT_TRUE(baseline);
+  std::string error;
+  const auto result = tessellate_surfaces(*source, options, &error);
+  ASSERT_TRUE(result) << error;
+  EXPECT_GT(result->boundary.positions.size(), baseline->positions.size());
+  EXPECT_NEAR(planar_area(*result), 4 - 3 * gap, 1.0e-9);
+  expect_only_source_boundary_edges(*result);
+  expect_source_geometry_equal(*source, *original);
+}
+
+TEST(nurbs_surface_preview, InteriorGridLeavesSharedBoundaryIntervalsIntact)
+{
+  const auto source = make_planar_sheet();
+  ASSERT_NE(source, nullptr);
+  auto *face = static_cast<NurbsTopologyFace *>(source->faces.first);
+  // A grid column falls within the CDT tolerance of the hole's side, between
+  // its authored preview samples.
+  const double left = 1.0 / 7.0 + 1e-13;
+  const double2 hole[] = {{left, .19}, {left, .83}, {.75, .83}, {.75, .19}};
+  add_planar_loop(*source, *face, {hole, 4}, true);
+  auto options = preview_options();
+  options.interior_subdivisions = 7;
+  std::string error;
+  const auto preview = tessellate_surfaces(*source, options, &error);
+  ASSERT_TRUE(preview) << error;
+  EXPECT_FALSE(preview->interior.is_empty());
+  EXPECT_EQ(preview->boundary.edges.size(), 8);
+  EXPECT_NEAR(planar_area(*preview), 4 * (1 - (.75 - left) * (.83 - .19)), 1e-12);
 }
 
 TEST(nurbs_surface_preview, RationalSheetSamplesSourceAndPreservesWeights)
@@ -220,7 +328,16 @@ TEST(nurbs_surface_preview, ClosedRationalSeamSharesModelPointsWithDistinctCorne
   const auto preview = tessellate_surfaces(*source, preview_options(), &error);
   ASSERT_TRUE(preview.has_value()) << error;
   /* Four U knot spans each receive four subdivisions, rather than four over the whole circle. */
-  EXPECT_EQ(preview->interior.size(), 15 * 3);
+  Set<int> shading_points;
+  for (const auto &triangle : preview->triangles) {
+    for (const int i : IndexRange(3)) {
+      const int point = triangle.points[i];
+      if (point >= preview->boundary.positions.size()) {
+        shading_points.add(point);
+      }
+    }
+  }
+  EXPECT_EQ(shading_points.size(), 15 * 3);
   const auto index = TopologyIndex::build(*source);
   bool found_seam = false;
   for (const auto &edge : preview->boundary.edges) {

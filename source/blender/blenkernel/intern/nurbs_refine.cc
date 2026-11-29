@@ -1040,6 +1040,12 @@ std::optional<SurfaceRefinementResult> restrict_surface(const NurbsSurfaceGeomet
   }
   OwnedSurface surface(MEM_new<NurbsSurfaceGeometry>(__func__));
   surface->id = source.id;
+  surface->texture_projection = source.texture_projection;
+  const auto [texture_minimum, texture_maximum] = surface_texture_domain(source);
+  for (const int axis : IndexRange(2)) {
+    surface->texture_domain[0][axis] = texture_minimum[axis];
+    surface->texture_domain[1][axis] = texture_maximum[axis];
+  }
   surface->order_u = source.order_u;
   surface->order_v = source.order_v;
   surface->points_u = nu;

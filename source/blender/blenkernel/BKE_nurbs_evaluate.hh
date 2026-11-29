@@ -51,6 +51,9 @@ struct EvaluatedBoundaryUse {
   double max_weight_condition = 1.0;
 };
 
+/** Extra preview samples in increasing native parameter order, keyed by source edge. */
+using BoundarySampleParameters = Map<int64_t, Vector<double>>;
+
 struct BoundaryEvaluation {
   /** Shared by source vertex identity and canonical edge sample, never by position equality. */
   Vector<double3> positions;
@@ -59,6 +62,7 @@ struct BoundaryEvaluation {
   Vector<EvaluatedBoundaryEdge> edges;
   /** Source face/loop/use order, including holes and repeated seam uses. */
   Vector<EvaluatedBoundaryUse> uses;
+  BoundarySampleParameters extra_samples;
   /** Samples whose identical natural support evaluation reused their canonical edge result. */
   int64_t reused_natural_support_samples = 0;
 };
@@ -86,6 +90,13 @@ struct BoundaryEvaluationCache {
   const BoundaryEvaluationOptions &options;
   const BoundaryEvaluation &evaluation;
 };
+
+namespace detail {
+/** Evaluate an immutable curve after its structure and arithmetic mode have been checked. */
+std::optional<PointEvaluation> evaluate_validated_curve(const NurbsCurveGeometry &curve,
+                                                        double parameter,
+                                                        std::string *r_error = nullptr);
+}
 
 /** Sufficient whole-interval bound for a full straight polynomial curve and its linear p-curve
  * on a polynomial bilinear support. Constant-U/V trims also admit matching positive rational
@@ -133,8 +144,8 @@ bool collapsed_surface_boundary_interval(const NurbsSurfaceGeometry &surface,
  *
  * Initial implementation requires positive weights and continuous curve/support parameterizations.
  * Rejects unsupported arithmetic, unrepresentable subdivisions and failed sampled agreement.
- * This is uniform preview sampling, not trim validation, picking, a regularity proof or a
- * geometric approximation bound. Does not triangulate faces or test UV loop closure/intersections.
+ * Additional parameters can augment the uniform samples on selected edges. This is preview
+ * sampling. Triangulation and checks of UV loop closure and intersections happen separately.
  * The caller must keep the source alive and immutable during evaluation (e.g. a ReadSnapshot),
  * and retain its state token separately when using these source IDs for picking or later edits.
  * Results own their values and contain no borrowed source pointers.
@@ -143,6 +154,7 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(
     const NurbsGeometry &source,
     const BoundaryEvaluationOptions &options,
     std::string *r_error = nullptr,
-    const BoundaryEvaluationCache *cache = nullptr);
+    const BoundaryEvaluationCache *cache = nullptr,
+    const BoundarySampleParameters *extra_samples = nullptr);
 
 }  // namespace blender::bke::nurbs

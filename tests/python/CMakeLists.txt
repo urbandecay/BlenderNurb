@@ -1696,6 +1696,11 @@ if(WITH_UI_TESTS)
     test_nurbs_line.face_region_selection_gestures
     test_nurbs_line.duplicate_and_repeat_face_extrusion
     test_nurbs_line.extrude_delete_top_and_continue
+    test_nurbs_native.boolean_with_partial_component_selection
+    test_nurbs_native.boolean_on_rounded_bodies_with_shared_face
+    test_nurbs_native.boolean_trim_sheet_workflow
+    test_solid_sketch.trim_native_open_sheet
+    test_solid_sketch.painted_boolean_extrusion_cancel
     test_nurbs_native.composition_native_workflow
     test_nurbs_native.composition_native_multicut_workflow
     test_nurbs_native.pyramid_movement_workflow

@@ -12,6 +12,7 @@
 
 #include "BKE_context.hh"
 #include "BKE_curve.hh"
+#include "BKE_nurbs_boolean.hh"
 #include "BKE_nurbs_edit.hh"
 #include "BKE_report.hh"
 
@@ -306,6 +307,45 @@ void CURVE_OT_remove_doubles(wmOperatorType *ot)
                 "Maximum allowed source construction roundoff, in object units",
                 0,
                 0.001f);
+}
+
+static wmOperatorStatus nurbs_stitch_solid_exec(bContext *C, wmOperator *op)
+{
+  using namespace bke::nurbs;
+  std::string error;
+  auto edit = ed::nurbs::TopologyPreview::begin(C, &error);
+  if (!edit) {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  const auto &selected = edit->source().selection().faces;
+  const Vector<int64_t> faces(selected.begin(), selected.end());
+  auto result = stitch_solid(
+      edit->source().geometry(), faces, RNA_float_get(op->ptr, "distance"), &error);
+  if (!result || !edit->commit(C, std::move(*result), SelectionMode::Face, &error)) {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  return OPERATOR_FINISHED;
+}
+
+void CURVE_OT_stitch_solid(wmOperatorType *ot)
+{
+  ot->name = "Stitch to Solid";
+  ot->idname = "CURVE_OT_stitch_solid";
+  ot->description = "Join matching NURBS sheet borders into one closed outward-facing solid";
+  ot->exec = nurbs_stitch_solid_exec;
+  ot->poll = ed::nurbs::topology_edit_poll;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+  RNA_def_float_distance(ot->srna,
+                         "distance",
+                         1e-6f,
+                         0.0f,
+                         50.0f,
+                         "Stitch Distance",
+                         "Maximum distance for matching border vertices in object units",
+                         0.0f,
+                         0.01f);
 }
 
 }  // namespace blender

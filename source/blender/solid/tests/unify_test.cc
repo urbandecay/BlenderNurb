@@ -179,7 +179,7 @@ int main()
     ++caps;
     require(face.holes.size() == 1, "Conic cap unification lost its native trimming hole");
     auto check_conics = [&](const auto &loop) {
-      for (const Coedge use : loop) {
+      for (const Coedge &use : loop) {
         require(curve(*annulus, edge(*annulus, use.edge)->curve)->kind == CurveKind::Conic,
                 "Conic cap unification replaced an arc by a fitted or straight boundary");
       }

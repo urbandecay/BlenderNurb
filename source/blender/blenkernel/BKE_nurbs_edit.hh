@@ -167,7 +167,7 @@ class EditData {
   std::shared_ptr<const ObjectEvaluation> prepared_evaluation_;
 };
 
-/** Prepared exact transition from the tagged prototype to the existing native edit pipeline.
+/** Prepared source transition from legacy splines to the native edit pipeline.
  * Keep source stamps to reject edits made between preparation and commit. No owner is mutated
  * by preparation. Geometry/selection and persistent cache are installed together by commit.
  */
@@ -182,16 +182,17 @@ struct PreparedCurveSource {
 
 std::optional<PreparedCurveSource> curve_edit_prepare_tagged(const Curve &curve,
                                                              SelectionMode mode,
-                                                             std::string *r_error = nullptr);
+                                                             std::string *r_error = nullptr,
+                                                             bool allow_regular_surfaces = false);
 bool curve_edit_commit_tagged(Curve &curve,
                               PreparedCurveSource candidate,
                               std::string *r_error = nullptr);
 
-/** Restore the native side of an explicit tagged/native edit-undo transition. */
+/** Restore the native side of an explicit legacy/native edit-undo transition. */
 bool curve_edit_restore_native(Curve &curve,
                                const EditSnapshot &snapshot,
                                std::string *r_error = nullptr);
-/** Release a native source for a validated tagged edit-undo snapshot. The caller owns restoring
+/** Release a native source for a validated legacy edit-undo snapshot. The caller owns restoring
  * the legacy edit list and key-index mapping through Blender's existing undo services.
  */
 bool curve_edit_restore_tagged(Curve &curve,

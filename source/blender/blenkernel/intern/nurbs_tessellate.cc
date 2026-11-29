@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <string_view>
 
 #include <fmt/format.h>
@@ -25,6 +26,8 @@
 #include "BKE_nurbs_refine.hh"
 #include "BKE_nurbs_selection.hh"
 #include "BKE_nurbs_tessellate.hh"
+
+#include "nurbs_math.hh"
 
 namespace blender::bke::nurbs {
 
@@ -42,24 +45,45 @@ double3 SurfacePreview::position(const int index) const
 
 enum class PolygonLocation { Outside, Inside, Boundary };
 
-/** No divisions or proximity welding; robust orientation on the normalized preview coordinates. */
+struct PolygonSegment {
+  double2 start, end;
+};
+
+/** Robust orientation on the normalized preview coordinates. A clearance can
+ * exclude optional grid points near the constrained boundary segments. */
 static PolygonLocation polygon_location(const double2 &point,
-                                        const Span<int> polygon,
-                                        const Span<double2> positions)
+                                        const Span<PolygonSegment> segments,
+                                        const double clearance = 0)
 {
   bool inside = false;
-  for (const int i : polygon.index_range()) {
-    const double2 a = positions[polygon[i]];
-    const double2 b = positions[polygon[(i + 1) % polygon.size()]];
-    const int side = orient2d(a, b, point);
-    if (side == 0 && point.x >= std::min(a.x, b.x) && point.x <= std::max(a.x, b.x) &&
-        point.y >= std::min(a.y, b.y) && point.y <= std::max(a.y, b.y))
-    {
-      return PolygonLocation::Boundary;
+  for (const auto &[a, b] : segments) {
+    const double min_x = std::min(a.x, b.x), max_x = std::max(a.x, b.x);
+    const bool can_touch = point.x >= min_x - clearance && point.x <= max_x + clearance &&
+                           point.y >= std::min(a.y, b.y) - clearance &&
+                           point.y <= std::max(a.y, b.y) + clearance;
+    const bool crosses_up = a.y <= point.y && b.y > point.y;
+    const bool crosses_down = b.y <= point.y && a.y > point.y;
+    const bool can_cross = (crosses_up || crosses_down) && point.x <= max_x;
+    if (!can_touch) {
+      if (!can_cross) {
+        continue;
+      }
+      // A straddling segment entirely to the right has exactly one crossing.
+      if (point.x < min_x) {
+        inside = !inside;
+        continue;
+      }
     }
-    if ((a.y <= point.y && b.y > point.y && side > 0) ||
-        (b.y <= point.y && a.y > point.y && side < 0))
-    {
+    const int side = orient2d(a, b, point);
+    if (can_touch && (side == 0 || clearance > 0)) {
+      const double2 segment = b - a, offset = point - a;
+      if (side == 0 || std::abs(segment.x * offset.y - segment.y * offset.x) <=
+                           clearance * (std::abs(segment.x) + std::abs(segment.y)))
+      {
+        return PolygonLocation::Boundary;
+      }
+    }
+    if (can_cross && ((crosses_up && side > 0) || (crosses_down && side < 0))) {
       inside = !inside;
     }
   }
@@ -353,12 +377,178 @@ static std::optional<Vector<int3>> rectangular_grid_triangles(const Span<int> po
   return triangles;
 }
 
+/** Match the samples of two nearly parallel trim curves in a common chart coordinate.
+ * The inverse search only proposes extra native parameters. Full boundary evaluation and
+ * triangulation still have to accept the resulting samples. */
+static bool align_boundary_samples(
+    const std::array<const EvaluatedBoundaryUse *, 2> &uses,
+    const Map<int64_t, const NurbsCurveGeometry *> &trim_curves,
+    const BoundaryEvaluation &boundary,
+    BoundarySampleParameters &r_additions,
+    int64_t &sample_budget,
+    int64_t &evaluation_budget)
+{
+  const std::array edges{&boundary.edges[uses[0]->edge_index],
+                         &boundary.edges[uses[1]->edge_index]};
+  if (edges[0] == edges[1]) {
+    return false;
+  }
+  int axis = -1;
+  double best_overlap = 0;
+  for (const int coordinate : IndexRange(2)) {
+    double low = -std::numeric_limits<double>::infinity(), high = -low;
+    bool monotone = true;
+    for (const auto *use : uses) {
+      const auto &uv = use->parameters;
+      const double a = uv.first()[coordinate], b = uv.last()[coordinate];
+      low = std::max(low, std::min(a, b));
+      high = std::min(high, std::max(a, b));
+      for (int i = 1; i < uv.size(); ++i) {
+        if (a < b ? uv[i - 1][coordinate] >= uv[i][coordinate] :
+                    uv[i - 1][coordinate] <= uv[i][coordinate])
+        {
+          monotone = false;
+          break;
+        }
+      }
+    }
+    if (monotone && high - low > best_overlap) {
+      best_overlap = high - low;
+      axis = coordinate;
+    }
+  }
+  if (axis < 0) {
+    return false;
+  }
+  const int64_t initial_budget = sample_budget;
+  for (const int side : IndexRange(2)) {
+    const auto &curve = *trim_curves.lookup(uses[side]->use_id);
+    const auto &uv = uses[side]->parameters;
+    const auto &samples = edges[side]->samples;
+    const bool increasing = uv.first()[axis] < uv.last()[axis];
+    const double direction = increasing ? 1 : -1;
+    auto &additions = r_additions.lookup_or_add_default(edges[side]->edge_id);
+    for (const double2 point : uses[1 - side]->parameters) {
+      const double target = point[axis] * direction;
+      const auto next = std::lower_bound(
+          uv.begin(), uv.end(), target, [&](const double2 &value, double x) {
+            return value[axis] * direction < x;
+          });
+      if (next == uv.begin() || next == uv.end() || (*next)[axis] == point[axis]) {
+        continue;
+      }
+      const int64_t i = next - uv.begin();
+      const double left = samples[i - 1].parameter, right = samples[i].parameter;
+      double a = left, b = right;
+      double x = uv[i - 1][axis] * direction, y = uv[i][axis] * direction;
+      double parameter = x < target && target - x < y - target ? a : b;
+      /* Interpolate first on a smooth span, with bisection when the bracket stalls. */
+      for (int step = 0; step < 64 && std::nextafter(a, b) < b; ++step) {
+        if (--evaluation_budget < 0) {
+          return false;
+        }
+        const double t = step % 2 == 0 ? std::lerp(a, b, (target - x) / (y - x)) :
+                                         std::midpoint(a, b);
+        const double trial = a < t && t < b ? t : std::midpoint(a, b);
+        const auto value = detail::evaluate_validated_curve(curve, trial);
+        if (!value) {
+          return false;
+        }
+        const double coordinate = value->position[axis] * direction;
+        if (coordinate == target) {
+          parameter = trial;
+          break;
+        }
+        if (coordinate < target) {
+          a = trial;
+          x = coordinate;
+        }
+        else {
+          b = trial;
+          y = coordinate;
+        }
+        parameter = target - x < y - target ? a : b;
+      }
+      if (left < parameter && parameter < right) {
+        if (--sample_budget < 0) {
+          return false;
+        }
+        additions.append(parameter);
+      }
+    }
+  }
+  return sample_budget < initial_budget;
+}
+
+static std::set<std::pair<int64_t, int64_t>> crossing_boundary_uses(
+    const meshintersect::CDT_result<double> &cdt,
+    const Span<Vector<int>> loops,
+    const Span<bool> reversed,
+    const Span<int64_t> outgoing_use)
+{
+  Map<int, Vector<int64_t, 2>> crossings;
+  if (cdt.face_edge_offset == 0) {
+    return {};
+  }
+  for (const int i : cdt.edge.index_range()) {
+    const auto [a, b] = cdt.edge[i];
+    if ((!cdt.vert_orig[a].is_empty() && !cdt.vert_orig[b].is_empty()) ||
+        cdt.edge_orig[i].size() != 1)
+    {
+      continue;
+    }
+    const uint32_t encoded = cdt.edge_orig[i][0];
+    const unsigned loop = encoded / cdt.face_edge_offset;
+    const unsigned corner = encoded % cdt.face_edge_offset;
+    if (loop == 0 || loop > loops.size() || corner >= loops[loop - 1].size()) {
+      continue;
+    }
+    const auto &polygon = loops[loop - 1];
+    const int point = polygon[reversed[loop - 1] ? (corner + 1) % polygon.size() : corner];
+    const int64_t use = outgoing_use[point];
+    for (const int vertex : {a, b}) {
+      if (use && cdt.vert_orig[vertex].is_empty()) {
+        auto &ids = crossings.lookup_or_add_default(vertex);
+        if (!ids.contains(use)) {
+          ids.append(use);
+        }
+      }
+    }
+  }
+  std::set<std::pair<int64_t, int64_t>> pairs;
+  for (const auto &ids : crossings.values()) {
+    if (ids.size() == 2) {
+      pairs.insert(std::minmax(ids[0], ids[1]));
+    }
+  }
+  return pairs;
+}
+
+static SurfacePreviewOptions options_for_boundary(const SurfacePreviewOptions &options,
+                                                   const BoundaryEvaluation &boundary)
+{
+  auto refined = options;
+  if (!boundary.extra_samples.is_empty()) {
+    /* The added samples can resolve much smaller gaps than the initial
+     * chords. CDT must keep every boundary interval at either resolution. */
+    refined.normalized_merge_epsilon = std::min(
+        options.normalized_merge_epsilon, 4 * std::numeric_limits<double>::epsilon());
+  }
+  return refined;
+}
+
+struct BoundaryRefinement {
+  BoundarySampleParameters additions;
+  std::optional<BoundaryEvaluation> original;
+};
+
 static std::optional<SurfacePreview> tessellate_surface_subset(
     const NurbsGeometry &source,
     const SurfacePreviewOptions &options,
     std::string *r_error,
     std::optional<BoundaryEvaluation> supplied_boundary,
-    const Set<int64_t> *face_filter)
+    const Set<int64_t> *face_filter,
+    BoundaryRefinement *refinement = nullptr)
 {
   const double tessellation_start = BLI_time_now_seconds();
   if (r_error != nullptr) {
@@ -401,6 +591,14 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
   int grid_faces = 0;
   Map<int64_t, const EvaluatedBoundaryUse *> uses;
   Map<int64_t, const NurbsSurfaceGeometry *> surfaces;
+  Map<int64_t, const NurbsCurveGeometry *> curves;
+  if (refinement) {
+    for (const auto &curve : source.curves) {
+      curves.add_new(curve.id, &curve);
+    }
+  }
+  int64_t sample_budget = options.boundary.max_sample_entries;
+  int64_t evaluation_budget = 4LL * sample_budget;
   for (const EvaluatedBoundaryUse &use : result.boundary.uses) {
     uses.add_new(use.use_id, &use);
   }
@@ -415,6 +613,8 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
     Vector<double2> uv;
     Vector<int> input_to_global;
     Vector<Vector<int>> loops;
+    Vector<int64_t> outgoing_use;
+    Map<int64_t, const NurbsCurveGeometry *> trim_curves;
     int outer_loop = -1;
     for (const NurbsTopologyLoop &loop : face.loops) {
       Vector<int> polygon;
@@ -441,6 +641,9 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
           polygon.append(int(uv.size()));
           uv.append(previous_uv);
           input_to_global.append(global);
+          if (refinement) {
+            outgoing_use.append(0);
+          }
         }
         if (first) {
           first_uv = use.parameters[start];
@@ -448,6 +651,9 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
           first = false;
         }
         const int direction = use.reversed ? -1 : 1;
+        if (refinement) {
+          trim_curves.add_new(use.use_id, curves.lookup(source_use.pcurve_id));
+        }
         for (int i = start; i != end; i += direction) {
           if (uv.size() >= std::numeric_limits<int>::max()) {
             return fail("NURBS surface preview exceeds the triangulator input index range");
@@ -455,6 +661,9 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
           polygon.append(int(uv.size()));
           uv.append(use.parameters[i]);
           input_to_global.append(samples[i].point_index);
+          if (refinement) {
+            outgoing_use.append(use.use_id);
+          }
         }
         previous_uv = use.parameters[end];
         previous_global = samples[end].point_index;
@@ -473,6 +682,9 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
         polygon.append(int(uv.size()));
         uv.append(previous_uv);
         input_to_global.append(first_global);
+        if (refinement) {
+          outgoing_use.append(0);
+        }
       }
       if (polygon.size() < 3) {
         return fail(fmt::format(
@@ -507,6 +719,7 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
     for (const double2 point : uv) {
       normalized.append((point - origin) / scale);
     }
+    Vector<bool> reversed;
     for (Vector<int> &polygon : loops) {
       const int direction = polygon_orientation(polygon, normalized);
       if (direction == 0) {
@@ -515,19 +728,30 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
       if (direction < 0) {
         std::reverse(polygon.begin(), polygon.end());
       }
+      if (refinement) {
+        reversed.append(direction < 0);
+      }
+    }
+    Vector<Vector<PolygonSegment>> polygon_segments(loops.size());
+    for (const int i : loops.index_range()) {
+      const Span<int> polygon = loops[i];
+      for (const int j : polygon.index_range()) {
+        polygon_segments[i].append(
+            {normalized[polygon[j]], normalized[polygon[(j + 1) % polygon.size()]]});
+      }
     }
     for (const int i : loops.index_range()) {
       if (i == outer_loop) {
         continue;
       }
       const double2 point = normalized[loops[i].first()];
-      if (polygon_location(point, loops[outer_loop], normalized) != PolygonLocation::Inside) {
+      if (polygon_location(point, polygon_segments[outer_loop]) != PolygonLocation::Inside) {
         return fail(
             fmt::format("NURBS face {} has an unsupported exterior/touching hole", face.id));
       }
       for (const int j : loops.index_range()) {
         if (j != i && j != outer_loop &&
-            polygon_location(point, loops[j], normalized) != PolygonLocation::Outside)
+            polygon_location(point, polygon_segments[j]) != PolygonLocation::Outside)
         {
           return fail(fmt::format("NURBS face {} has unsupported nested/touching holes", face.id));
         }
@@ -572,17 +796,34 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
       grid_faces++;
     }
     else {
+      /* CDT may snap an optional grid point to a boundary segment and split
+       * it on just this face. Keep grid points clear of all shared intervals. */
+      Vector<Vector<PolygonSegment>> row_segments(loops.size());
       for (const double y : *samples_v) {
+        // All points on this row have the same crossing ray height.
+        const double row_y = (y - origin.y) / scale;
+        for (const int i : loops.index_range()) {
+          row_segments[i].clear();
+          for (const PolygonSegment &segment : polygon_segments[i]) {
+            if (row_y >= std::min(segment.start.y, segment.end.y) - epsilon &&
+                row_y <= std::max(segment.start.y, segment.end.y) + epsilon)
+            {
+              row_segments[i].append(segment);
+            }
+          }
+        }
         for (const double x : *samples_u) {
           const double2 parameter(x, y);
           const double2 point = (parameter - origin) / scale;
-          if (polygon_location(point, loops[outer_loop], normalized) != PolygonLocation::Inside) {
+          if (polygon_location(point, row_segments[outer_loop], epsilon) !=
+              PolygonLocation::Inside)
+          {
             continue;
           }
           bool in_hole = false;
           for (const int i : loops.index_range()) {
             if (i != outer_loop &&
-                polygon_location(point, loops[i], normalized) != PolygonLocation::Outside)
+                polygon_location(point, row_segments[i], epsilon) != PolygonLocation::Outside)
             {
               in_hole = true;
               break;
@@ -604,6 +845,26 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
       input.epsilon = epsilon;
       input.need_ids = true;
       const auto cdt = meshintersect::delaunay_2d_calc(input, CDT_INSIDE_WITH_HOLES);
+      if (refinement && std::any_of(cdt.vert_orig.begin(), cdt.vert_orig.end(), [](const auto &ids) {
+            return ids.is_empty();
+          }))
+      {
+        const auto conflicts = crossing_boundary_uses(cdt, loops, reversed, outgoing_use);
+        if (!conflicts.empty()) {
+          bool aligned = true;
+          for (const auto &[a, b] : conflicts) {
+            aligned &= align_boundary_samples({uses.lookup(a), uses.lookup(b)},
+                                              trim_curves,
+                                              result.boundary,
+                                              refinement->additions,
+                                              sample_budget,
+                                              evaluation_budget);
+          }
+          if (aligned) {
+            continue;
+          }
+        }
+      }
       Vector<int> output_to_input;
       for (const int i : cdt.vert.index_range()) {
         if (cdt.vert_orig[i].size() != 1 || cdt.vert_orig[i][0] >= input.vert.size()) {
@@ -731,6 +992,10 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
       return std::nullopt;
     }
   }
+  if (refinement && !refinement->additions.is_empty()) {
+    refinement->original = std::move(result.boundary);
+    return fail("NURBS trim preview needs additional shared edge samples");
+  }
   NURBS_DEBUG_LOG(
       "surface tessellation: %.3f ms total; boundary %.3f ms, face sampling/triangulation "
       "%.3f ms; %d faces, %d boundaries, %d preview points, %d triangles, "
@@ -751,7 +1016,25 @@ std::optional<SurfacePreview> tessellate_surfaces(const NurbsGeometry &source,
                                                   const SurfacePreviewOptions &options,
                                                   std::string *r_error)
 {
-  return tessellate_surface_subset(source, options, r_error, std::nullopt, nullptr);
+  BoundaryRefinement refinement;
+  auto result = tessellate_surface_subset(
+      source, options, r_error, std::nullopt, nullptr, &refinement);
+  if (result || !refinement.original) {
+    return result;
+  }
+  for (auto item : refinement.additions.items()) {
+    auto &parameters = item.value;
+    std::sort(parameters.begin(), parameters.end());
+    parameters.resize(std::unique(parameters.begin(), parameters.end()) - parameters.begin());
+  }
+  const BoundaryEvaluationCache cache{source, options.boundary, *refinement.original};
+  auto boundary = evaluate_boundaries(
+      source, options.boundary, r_error, &cache, &refinement.additions);
+  if (!boundary) {
+    return {};
+  }
+  const auto refined = options_for_boundary(options, *boundary);
+  return tessellate_surface_subset(source, refined, r_error, std::move(boundary), nullptr);
 }
 
 std::optional<SurfacePreview> refresh_surface_preview(
@@ -770,7 +1053,15 @@ std::optional<SurfacePreview> refresh_surface_preview(
     NURBS_DEBUG_LOG("preview layout cache miss (%s) after %.3f ms validation; rebuilding",
                     reason,
                     (BLI_time_now_seconds() - refresh_start) * 1000.0);
-    return tessellate_surface_subset(source, options, r_error, std::move(boundary), nullptr);
+    if (boundary) {
+      const auto refined = options_for_boundary(options, *boundary);
+      if (auto rebuilt = tessellate_surface_subset(
+              source, refined, r_error, std::move(boundary), nullptr))
+      {
+        return rebuilt;
+      }
+    }
+    return tessellate_surfaces(source, options, r_error);
   };
   if (options.boundary.segments_per_span != previous_options.boundary.segments_per_span ||
       options.boundary.max_sample_entries != previous_options.boundary.max_sample_entries ||
@@ -787,10 +1078,13 @@ std::optional<SurfacePreview> refresh_surface_preview(
   const double boundary_start = BLI_time_now_seconds();
   const BoundaryEvaluationCache cache{
       previous_source, previous_options.boundary, previous.boundary};
-  boundary = evaluate_boundaries(source, options.boundary, r_error, &cache);
+  boundary = evaluate_boundaries(
+      source, options.boundary, r_error, &cache, &previous.boundary.extra_samples);
   const double boundary_ms = (BLI_time_now_seconds() - boundary_start) * 1000.0;
   if (!boundary) {
-    return std::nullopt;
+    return previous.boundary.extra_samples.is_empty() ?
+               std::nullopt :
+               tessellate_surfaces(source, options, r_error);
   }
   const auto &old = previous.boundary;
   if (boundary->positions.size() != old.positions.size() ||
@@ -912,10 +1206,11 @@ std::optional<SurfacePreview> refresh_surface_preview(
     if (dirty_faces.size() == source.faces.count()) {
       return rebuild("all face trims changed");
     }
+    const auto refined = options_for_boundary(options, *boundary);
     auto changed = tessellate_surface_subset(
-        source, options, r_error, std::move(boundary), &dirty_faces);
+        source, refined, r_error, std::move(boundary), &dirty_faces);
     if (!changed) {
-      return std::nullopt;
+      return tessellate_surfaces(source, options, r_error);
     }
     SurfacePreview result;
     result.boundary = std::move(changed->boundary);

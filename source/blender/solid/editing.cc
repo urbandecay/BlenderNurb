@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "SOL_geometry.hh"
+#include "affine_source_internal.hh"
 #include "extrusion.hh"
 #include "fillet_intern.hh"
 #include "id_index.hh"
@@ -307,14 +308,23 @@ std::optional<EditResult> duplicate_elements(const Model &model,
                                              Selection selection,
                                              std::string *error)
 {
-  if (!validate(model, error))
+  if (!validate_source(model, error))
     return {};
   selection = normalize_selection(model, std::move(selection));
   if (selection.vertices.empty()) {
     fail(error, "Select vertices, edges or faces to duplicate");
     return {};
   }
+  if (const auto frame = recover_affine_source(model)) {
+    std::string frame_error;
+    auto local = duplicate_elements(frame->model,selection,&frame_error);
+    if (local) {
+      auto mapped = apply_affine_source(local->model,frame->transforms,&frame_error);
+      if (mapped) return EditResult{std::move(*mapped),std::move(local->selection)};
+    }
+  }
   EditResult result{model, {}};
+  result.model.affine_source.reset();
   Model &out = result.model;
   Set vertices(selection.vertices.begin(), selection.vertices.end());
   Set edges(selection.edges.begin(), selection.edges.end());
@@ -399,7 +409,7 @@ std::optional<EditResult> duplicate_elements(const Model &model,
   result.selection.active = ids.contains(selection.active) ? ids.at(selection.active) :
                                                              result.selection.vertices.back();
   result.selection = normalize_selection(out, std::move(result.selection));
-  if (!validate(out, error))
+  if (!validate_source(out, error))
     return {};
   return result;
 }
@@ -530,6 +540,11 @@ static std::optional<EditResult> extrude_face_region(const Model &model,
 
   EditResult result{model, {}};
   Model &out = result.model;
+  Affine cap_placement;
+  cap_placement.translation = offset;
+  if (cap_transform) {
+    cap_placement = *cap_transform;
+  }
   std::unordered_map<Id, Id> ids;
   auto allocate = [&](const auto &items, const Set &chosen) {
     for (const auto &item : items)
@@ -608,6 +623,7 @@ static std::optional<EditResult> extrude_face_region(const Model &model,
       for (auto &hole : copy.holes)
         remap(hole);
       result.selection.faces.push_back(copy.id);
+      result.face_sources.push_back({copy.id, source.id, cap_placement});
       out.faces.push_back(std::move(copy));
     }
 
@@ -667,6 +683,7 @@ static std::optional<EditResult> extrude_face_region(const Model &model,
                           {rails.at(source.vertices[0]), true}},
                          {},
                          orientation});
+    result.face_sources.push_back({out.faces.back().id, selected_use.face->id});
   }
 
   if (keep_original_shell) {
@@ -859,6 +876,11 @@ std::optional<EditResult> extrude_manifold(const Model &model,
         if (std::find(moved->selection.faces.begin(), moved->selection.faces.end(),
                       moved->selection.active) == moved->selection.faces.end())
           moved->selection.active = moved->selection.faces.front();
+        for (Id id : moved->selection.faces) {
+          if (face(model, id)) {
+            moved->face_sources.push_back({id, id, translation});
+          }
+        }
         return moved;
       }
     }
@@ -1216,10 +1238,15 @@ std::optional<EditResult> extrude_region_normals(const Model &model,
     }
     if (!validate(out, error))
       return {};
+    for (EditedFaceSource &entry : result->face_sources) {
+      if (entry.placement) {
+        entry.placement = surfaces.at(face(model, entry.source)->surface);
+      }
+    }
     return result;
   }
   struct Contribution { Vec3 normal; double angle; };
-  struct BoundaryUse { Id a, b; int count = 0; };
+  struct BoundaryUse { Id a, b, face; int count = 0; };
   std::unordered_map<Id, std::vector<Contribution>> contributions;
   std::unordered_map<Id, BoundaryUse> uses;
   const Set selected(selection.faces.begin(), selection.faces.end());
@@ -1250,6 +1277,7 @@ std::optional<EditResult> extrude_region_normals(const Model &model,
       auto &entry = uses[use.edge];
       entry.a = e.vertices[(use.reversed != (f.orientation < 0)) ? 1 : 0];
       entry.b = e.vertices[(use.reversed != (f.orientation < 0)) ? 0 : 1];
+      entry.face = f.id;
       ++entry.count;
     }
     caps.push_back({f.id, std::move(points)});
@@ -1289,13 +1317,18 @@ std::optional<EditResult> extrude_region_normals(const Model &model,
     for (Id id : cap.points)
       moved.points.push_back(copies.at(id));
     result.selection.faces.push_back(moved.id);
+    result.face_sources.push_back({moved.id, cap.id});
     if (cap.id == selection.active)
       result.selection.active = moved.id;
     polygons.push_back(std::move(moved));
   }
-  for (const auto &[id, use] : uses)
-    if (use.count == 1)
-      polygons.push_back({out.next_id++, {use.a, use.b, copies.at(use.b), copies.at(use.a)}});
+  for (const auto &[id, use] : uses) {
+    if (use.count == 1) {
+      const Id wall = out.next_id++;
+      polygons.push_back({wall, {use.a, use.b, copies.at(use.b), copies.at(use.a)}});
+      result.face_sources.push_back({wall, use.face});
+    }
+  }
   if (!delete_original)
     for (Face &f : out.faces)
       if (selected.contains(f.id))
@@ -1330,6 +1363,8 @@ std::optional<EditResult> extrude_individual_normals(const Model &model,
     auto next = extrude_region_normals(result.model, single, distance, false, error);
     if (!next)
       return {};
+    result.face_sources.insert(
+        result.face_sources.end(), next->face_sources.begin(), next->face_sources.end());
     result.model = std::move(next->model);
     result.selection.faces.insert(result.selection.faces.end(),
                                   next->selection.faces.begin(), next->selection.faces.end());
@@ -1355,6 +1390,7 @@ std::optional<EditResult> extrude_faces_individually(const Model &model,
 
   Model result_model = model;
   Selection result_selection;
+  std::vector<EditedFaceSource> face_sources;
   result_selection.mode = 4;
   for (size_t i = 0; i < selection.faces.size(); ++i) {
     const Id source_face = selection.faces[i];
@@ -1369,6 +1405,8 @@ std::optional<EditResult> extrude_faces_individually(const Model &model,
     auto extruded = extrude_face_region(result_model, single_face, offsets[i], error);
     if (!extruded)
       return {};
+    face_sources.insert(
+        face_sources.end(), extruded->face_sources.begin(), extruded->face_sources.end());
     result_model = std::move(extruded->model);
     result_selection.faces.insert(result_selection.faces.end(),
                                   extruded->selection.faces.begin(),
@@ -1378,7 +1416,7 @@ std::optional<EditResult> extrude_faces_individually(const Model &model,
   result_selection = normalize_selection(result_model, std::move(result_selection));
   if (!validate(result_model, error))
     return {};
-  return EditResult{std::move(result_model), std::move(result_selection)};
+  return EditResult{std::move(result_model), std::move(result_selection), std::move(face_sources)};
 }
 
 struct PreparedFaceRegionExtrusion::Impl {
@@ -1386,6 +1424,7 @@ struct PreparedFaceRegionExtrusion::Impl {
   Selection source_selection;
   std::shared_ptr<const Model> template_model;
   Selection result_selection;
+  std::vector<EditedFaceSource> face_sources;
   FaceRegionExtrusionMaps maps;
   std::vector<bool> translated_samples;
   std::shared_ptr<const DisplayMesh> display_cache;
@@ -1568,6 +1607,7 @@ std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion:
       return {};
     impl_->template_model = std::make_shared<const Model>(std::move(result->model));
     impl_->result_selection = std::move(result->selection);
+    impl_->face_sources = std::move(result->face_sources);
 
     std::unordered_set<Id> cap_sources;
     for (Id id : impl_->result_selection.faces) {
@@ -1591,7 +1631,8 @@ std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion:
     return Preview{impl_->template_model,
                    impl_->result_selection,
                    std::move(validation),
-                   impl_->display_cache};
+                   impl_->display_cache,
+                   impl_->face_sources};
   }
 
   Model model = *impl_->template_model;
@@ -1673,7 +1714,17 @@ std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion:
     impl_->display_cache = std::make_shared<const DisplayMesh>(*generated);
     samples = impl_->display_cache;
   }
-  return Preview{std::move(model_ptr), impl_->result_selection, std::move(validation), samples};
+  auto face_sources = impl_->face_sources;
+  for (EditedFaceSource &entry : face_sources) {
+    if (entry.placement) {
+      entry.placement->translation = offset;
+    }
+  }
+  return Preview{std::move(model_ptr),
+                 impl_->result_selection,
+                 std::move(validation),
+                 samples,
+                 std::move(face_sources)};
 }
 
 std::optional<EditResult> extrude_elements(const Model &model,
@@ -1688,9 +1739,21 @@ std::optional<EditResult> extrude_elements(const Model &model,
     fail(error, "Select faces, vertices, or edges and use a nonzero finite extrusion offset");
     return {};
   }
-  if (selection.mode == 4 && !selection.faces.empty())
-    return extrude_face_region(model, selection, offset, error);
+  if (selection.mode == 4 && !selection.faces.empty()) {
+    auto result = extrude_face_region(model, selection, offset, error);
+    if (result) {
+      result->model.affine_source.reset();
+      if (model.affine_source)
+        detail::remember_affine_face_extrusion(model,selection,offset,*result);
+    }
+    return result;
+  }
+  if (model.affine_source) {
+    if (auto preserved = detail::extrude_affine_elements(model,selection,offset))
+      return preserved;
+  }
   EditResult result{model, {}};
+  result.model.affine_source.reset();
   Model &out = result.model;
   result.selection.mode = selection.mode == 2 ? 2 : 1;
   std::unordered_map<Id, Id> vertices, rails, curves, edges;

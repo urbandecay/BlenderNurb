@@ -52,6 +52,15 @@ bool legacy_topology_source_check(const ListBaseT<Nurb> &source)
   });
 }
 
+bool legacy_regular_surface_source_check(const ListBaseT<Nurb> &source)
+{
+  return !source.is_empty() && std::all_of(source.begin(), source.end(), [](const Nurb &nurb) {
+    return nurb.type == CU_NURBS && !is_tagged(nurb) && nurb.bp && nurb.knotsu && nurb.knotsv &&
+           nurb.orderu >= 2 && nurb.orderv >= 2 && nurb.orderu <= nurb.pntsu &&
+           nurb.orderv <= nurb.pntsv && nurb.orderu <= 33 && nurb.orderv <= 33;
+  });
+}
+
 static bool has_selected_points(const Nurb &nurb)
 {
   if (nurb.hide) {

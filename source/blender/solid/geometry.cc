@@ -3,8 +3,15 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "SOL_geometry.hh"
+#include "affine_source_internal.hh"
+#include "SOL_spline.hh"
+#include "SOL_parameter_curves.hh"
+#include "SOL_quadric.hh"
+#include "cone_chart.hh"
 #include "id_index.hh"
 #include "extrusion.hh"
+#include "native_curve_area.hh"
+#include "rational_quadratic.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -140,32 +147,7 @@ FaceLoops loops(const Face &face)
 Vec3 area_integral(const Curve &c, double a, double b)
 {
   if (c.kind == CurveKind::RationalQuadratic) {
-    /* Quadrature is only used to determine planar profile area and orientation.
-     * The source curve and extrusion retain their exact rational representation. */
-    constexpr double nodes[] = {.09501250983763744,
-                                .2816035507792589,
-                                .4580167776572274,
-                                .6178762444026438,
-                                .7554044083550030,
-                                .8656312023878318,
-                                .9445750230732326,
-                                .9894009349916499};
-    constexpr double weights[] = {.1894506104550685,
-                                  .1826034150449236,
-                                  .1691565193950025,
-                                  .1495959888165767,
-                                  .1246289712555339,
-                                  .09515851168249278,
-                                  .06225352393864789,
-                                  .02715245941175409};
-    Vec3 integral;
-    for (int i = 0; i < 8; ++i) {
-      for (const double sign : {-1.0, 1.0}) {
-        const double t = (a + b) * .5 + sign * nodes[i] * (b - a) * .5;
-        integral = integral + cross(evaluate(c, t), tangent(c, t)) * weights[i];
-      }
-    }
-    return integral * ((b - a) * .5);
+    return detail::rational_quadratic_area(c, a, b);
   }
   if (c.kind == CurveKind::Cubic) {
     const std::array<Vec3, 4> coefficients{c.origin, c.u, c.v, c.w};
@@ -208,6 +190,11 @@ const Face *face(const Model &m, Id id)
 
 Vec3 evaluate(const Curve &c, double t)
 {
+  if (c.kind == CurveKind::BSpline) {
+    const auto p = c.spline ? evaluate_spline(*c.spline, t) : std::nullopt;
+    const double invalid = std::numeric_limits<double>::quiet_NaN();
+    return p ? p->position : Vec3{invalid, invalid, invalid};
+  }
   if (c.kind == CurveKind::RationalQuadratic) {
     const double a = (1 - t) * (1 - t) * c.w.x, b = 2 * t * (1 - t) * c.w.y, d = t * t * c.w.z;
     return (c.origin * a + c.u * b + c.v * d) / (a + b + d);
@@ -221,6 +208,11 @@ Vec3 evaluate(const Curve &c, double t)
 }
 Vec3 tangent(const Curve &c, double t)
 {
+  if (c.kind == CurveKind::BSpline) {
+    const auto p = c.spline ? evaluate_spline(*c.spline, t) : std::nullopt;
+    const double invalid = std::numeric_limits<double>::quiet_NaN();
+    return p ? p->derivative : Vec3{invalid, invalid, invalid};
+  }
   if (c.kind == CurveKind::RationalQuadratic) {
     const double a = (1 - t) * (1 - t) * c.w.x, b = 2 * t * (1 - t) * c.w.y, d = t * t * c.w.z;
     const double da = -2 * (1 - t) * c.w.x, db = (2 - 4 * t) * c.w.y, dd = 2 * t * c.w.z;
@@ -232,6 +224,40 @@ Vec3 tangent(const Curve &c, double t)
     return c.u;
   const auto sc = sin_cos(t);
   return c.v * sc[1] - c.u * sc[0];
+}
+
+std::optional<Curve> bspline_curve(const RationalBSplineCurve &spline, std::string *error)
+{
+  if (spline.degree > 32) {
+    fail(error, "Stored spline degree exceeds the bounded evaluation limit of 32");
+    return {};
+  }
+  if (!validate_spline(spline, error))
+    return {};
+  Curve result;
+  result.kind = CurveKind::BSpline;
+  result.spline = std::make_shared<const RationalBSplineCurve>(spline);
+  if (error)
+    error->clear();
+  return result;
+}
+
+std::optional<Surface> bspline_surface(const RationalBSplineSurface &spline, std::string *error)
+{
+  if (spline.u_degree > 32 || spline.v_degree > 32) {
+    fail(error, "Stored spline surface degree exceeds the limit of 32 per axis");
+    return {};
+  }
+  if (!validate_spline(spline, error)) {
+    return {};
+  }
+  Surface result;
+  result.kind = SurfaceKind::BSpline;
+  result.spline = std::make_shared<const RationalBSplineSurface>(spline);
+  if (error) {
+    error->clear();
+  }
+  return result;
 }
 
 Vec3 evaluate_blend(const Surface &s, double theta, double v)
@@ -337,6 +363,16 @@ bool append_curve(Model &model,
                   Selection *result,
                   std::string *error)
 {
+  if (model.affine_source) {
+    Model ordinary = model; ordinary.affine_source.reset();
+    Selection updated = result ? *result : Selection{};
+    if (!append_curve(ordinary,c,a,b,va,vb,closed,result ? &updated : nullptr,error))
+      return false;
+    preserve_append_source(model,ordinary);
+    model = std::move(ordinary);
+    if (result) *result = std::move(updated);
+    return true;
+  }
   if (!std::isfinite(a) || !std::isfinite(b) || a == b || !finite(evaluate(c, a)) ||
       !finite(evaluate(c, b)) || model.next_id > std::numeric_limits<Id>::max() - 4)
   {
@@ -377,7 +413,219 @@ bool append_curve(Model &model,
   return true;
 }
 
-static bool validate_impl(const Model &m, std::string *error, const Model *trusted_source = nullptr)
+static bool validate_cone_band(const Surface &support,
+                               const Curve &base,
+                               const Curve &rim,
+                               double start,
+                               double end,
+                               bool pinched_start,
+                               bool pinched_end)
+{
+  const auto frame = detail::ConeFrame::from(base, support.origin);
+  if (!frame || rim.kind != CurveKind::Conic) {
+    return false;
+  }
+  const Vec3 o = frame->local(rim.origin - support.origin);
+  const Vec3 u = frame->local(rim.u), v = frame->local(rim.v);
+  const double height = std::hypot(u.z, v.z);
+  constexpr double tolerance = 2048 * std::numeric_limits<double>::epsilon();
+  if (!(o.z - height > tolerance)) {
+    return false;
+  }
+  // The five Fourier coefficients of x² + y² - z² must vanish on the entire rim.
+  const auto form = [](Vec3 a, Vec3 b) { return a.x*b.x + a.y*b.y - a.z*b.z; };
+  const double uu = form(u, u), vv = form(v, v);
+  const double residual = std::abs(form(o, o) + (uu + vv) / 2) +
+                          2 * (std::abs(form(o, u)) + std::abs(form(o, v))) +
+                          std::abs(uu - vv) / 2 + std::abs(form(u, v));
+  if (!(residual <= tolerance * (o.z - height) * (o.z - height))) {
+    return false;
+  }
+  // Certify the direction of the rim around the apex and exclude extra turns.
+  const auto det = [](Vec3 a, Vec3 b) { return a.x*b.y - a.y*b.x; };
+  const double angular_speed = det(u, v);
+  if (!(std::abs(angular_speed) > std::hypot(det(o, v), det(o, u))) ||
+      ((angular_speed > 0) == (end > start)) != (support.end > support.start))
+  {
+    return false;
+  }
+  const double base_sweep = std::abs(support.end - support.start);
+  const double rim_sweep = std::abs(end - start);
+  if (base_sweep > tau + tolerance || rim_sweep > tau + tolerance ||
+      (base_sweep >= tau - tolerance) != (rim_sweep >= tau - tolerance))
+  {
+    return false;
+  }
+  if (o.z + height >= 1 - tolerance) {
+    if (height == 0) {
+      return false;
+    }
+    const double peak = std::atan2(v.z, u.z), low = std::min(start, end);
+    const double offset = std::remainder(peak - low, tau);
+    const double distance = offset < 0 ? offset + tau : offset;
+    if (distance > tolerance && distance < rim_sweep - tolerance) {
+      return false; /* The rims cross or touch in the interior. */
+    }
+  }
+  const Curve unit{0, CurveKind::Conic, {}, {1, 0, 0}, {0, 1, 0}};
+  const auto matches = [&](double theta, double t, bool pinched) {
+    const Vec3 cs = evaluate(unit, t);
+    const Vec3 p = o + u * cs.x + v * cs.y;
+    const bool height_valid = pinched ? std::abs(p.z - 1) <= tolerance : p.z < 1 - tolerance;
+    return height_valid &&
+           length(Vec3{p.x/p.z, p.y/p.z, 0} - evaluate(unit, theta)) <= tolerance;
+  };
+  return matches(support.start, start, pinched_start) && matches(support.end, end, pinched_end);
+}
+
+/** Stored controls are world-space points. Subtracting a translated apex
+ * leaves an absolute rounding scale even on very short generators. */
+static double cone_local_roundoff(const detail::ConeFrame &frame, Vec3 apex, Vec3 point)
+{
+  const Vec3 scale{std::abs(apex.x) + std::abs(point.x),
+                   std::abs(apex.y) + std::abs(point.y),
+                   std::abs(apex.z) + std::abs(point.z)};
+  const auto row_error = [&](Vec3 row) {
+    return std::abs(row.x) * scale.x + std::abs(row.y) * scale.y +
+           std::abs(row.z) * scale.z;
+  };
+  return 32 * std::numeric_limits<double>::epsilon() *
+         length(Vec3{row_error(frame.x), row_error(frame.y), row_error(frame.z)});
+}
+
+static bool validate_cone_rim(const Surface &support,
+                              const detail::ConeFrame &frame,
+                              const Curve &rim,
+                              double start,
+                              double end)
+{
+  constexpr double tolerance = 4096 * std::numeric_limits<double>::epsilon();
+  const double sweep = support.end - support.start;
+  const double sense = std::copysign(1., sweep);
+  if (!detail::cone_rim_kind(rim.kind) || !(std::abs(sweep) < pi)) {
+    return false;
+  }
+  const auto local = [&](Vec3 point) { return frame.local(point - support.origin); };
+  const auto matches = [&](double t, double theta) {
+    const Vec3 point = evaluate(rim, t);
+    const Vec3 p = local(point);
+    const double precision = cone_local_roundoff(frame, support.origin, point);
+    return p.z > precision && p.z <= 1 + tolerance &&
+           length(Vec3{p.x - p.z * std::cos(theta), p.y - p.z * std::sin(theta), 0}) <=
+               tolerance * p.z + 2 * precision;
+  };
+  if (!matches(start, support.start) || !matches(end, support.end)) {
+    return false;
+  }
+  const auto form = [](Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y - a.z * b.z; };
+  const auto turn = [](Vec3 a, Vec3 b) { return a.x * b.y - a.y * b.x; };
+  const double parameter_sense = std::copysign(1., end - start) * sense;
+  if (rim.kind == CurveKind::Conic) {
+    const Vec3 o = local(rim.origin), u = frame.local(rim.u), v = frame.local(rim.v);
+    const double height = o.z - std::hypot(u.z, v.z);
+    const double uu = form(u, u), vv = form(v, v);
+    const double residual = std::abs(form(o, o) + (uu + vv) / 2) +
+                            2 * (std::abs(form(o, u)) + std::abs(form(o, v))) +
+                            std::abs(uu - vv) / 2 + std::abs(form(u, v));
+    const double middle = (start + end) / 2;
+    const double peak = middle + std::remainder(std::atan2(v.z, u.z) - middle, tau);
+    const bool peak_fits = std::abs(peak - middle) >= std::abs(end - start) / 2 ||
+                           o.z + std::hypot(u.z, v.z) <= 1 + tolerance;
+    return height > 0 && residual <= tolerance * height * height && peak_fits &&
+           turn(u, v) * parameter_sense > std::hypot(turn(o, v), turn(o, u)) &&
+           std::abs(end - start) < tau;
+  }
+  if (std::min(start, end) < 0 || std::max(start, end) > 1) {
+    return false;
+  }
+  const Vec3 a = local(rim.origin) * rim.w.x, b = local(rim.u) * rim.w.y,
+             c = local(rim.v) * rim.w.z;
+  if (!(a.z > 0 && b.z > 0 && c.z > 0) ||
+      !(turn(a, b) * parameter_sense > 0 && turn(b, c) * parameter_sense > 0 &&
+        turn(a, c) * parameter_sense > 0))
+  {
+    return false;
+  }
+  const std::array<long double, 3> height{a.z / rim.w.x, b.z / rim.w.y, c.z / rim.w.z};
+  for (long double t : detail::rational_quadratic_extrema(rim, height)) {
+    if (t > std::min(start, end) && t < std::max(start, end) &&
+        detail::rational_quadratic_ordinate(rim, height, t) > 1 + tolerance)
+    {
+      return false;
+    }
+  }
+  // The cone equation applied to the homogeneous Bézier point has degree
+  // four. Propagate each control's rounding scale through its five coefficients.
+  const double ea = cone_local_roundoff(frame, support.origin, rim.origin) * rim.w.x;
+  const double eb = cone_local_roundoff(frame, support.origin, rim.u) * rim.w.y;
+  const double ec = cone_local_roundoff(frame, support.origin, rim.v) * rim.w.z;
+  const auto error = [&](Vec3 p, Vec3 q, double ep, double eq) {
+    return tolerance * p.z * q.z + ep * length(q) + eq * length(p) + ep * eq;
+  };
+  return a.z > ea && b.z > eb && c.z > ec &&
+         std::abs(form(a, a)) <= error(a, a, ea, ea) &&
+         std::abs(form(a, b)) <= error(a, b, ea, eb) &&
+         std::abs(form(a, c) + 2 * form(b, b)) <= error(a, c, ea, ec) + 2 * error(b, b, eb, eb) &&
+         std::abs(form(b, c)) <= error(b, c, eb, ec) &&
+         std::abs(form(c, c)) <= error(c, c, ec, ec);
+}
+
+static bool validate_cone_rim_order(const Surface &support,
+                                    const Curve &base,
+                                    const Curve &lower,
+                                    const Curve &upper,
+                                    const detail::ConeFrame &frame,
+                                    const std::array<Vec3, 2> &bottom_ends,
+                                    const std::array<Vec3, 2> &top_ends,
+                                    bool pinched_start,
+                                    bool pinched_end)
+{
+  const auto plane_in_chart = [&](const Curve &rim) -> std::optional<Vec3> {
+    const auto [point, normal] = detail::cone_rim_plane(rim);
+    const double distance = dot(point - support.origin, normal);
+    if (distance == 0 || !std::isfinite(distance)) {
+      return {};
+    }
+    return Vec3{dot(base.u, normal), dot(base.v, normal),
+                dot(base.origin - support.origin, normal)} / distance;
+  };
+  const auto low_plane = plane_in_chart(lower), high_plane = plane_in_chart(upper);
+  if (!low_plane || !high_plane) {
+    return false;
+  }
+  // Along a fixed ray, the radius of a rim is the inverse of its normalized
+  // plane equation. Both rim radii are positive, so this sinusoid must stay
+  // positive between the interval endpoints.
+  const Vec3 delta = *high_plane - *low_plane;
+  const double tolerance = 4096 * std::numeric_limits<double>::epsilon() *
+                           (length(*high_plane) + length(*low_plane));
+  const auto separation = [&](double t) {
+    return delta.z + delta.x * std::cos(t) + delta.y * std::sin(t);
+  };
+  // Compare radii directly at the stored ends. Subtracting inverse plane
+  // distances there loses the small difference when a rim lies near the apex.
+  const auto valid_end = [&](int i, bool pinched) {
+    const Vec3 a = bottom_ends[i], b = top_ends[i];
+    const Vec3 a_local = frame.local(a - support.origin), b_local = frame.local(b - support.origin);
+    const double precision = cone_local_roundoff(frame, support.origin, a) +
+                             cone_local_roundoff(frame, support.origin, b) +
+                             4096 * std::numeric_limits<double>::epsilon() *
+                                 (a_local.z + b_local.z);
+    return pinched ? length(a_local - b_local) <= precision : a_local.z - b_local.z > precision;
+  };
+  if (!valid_end(0, pinched_start) || !valid_end(1, pinched_end)) {
+    return false;
+  }
+  const double middle = (support.start + support.end) / 2;
+  const double minimum_angle = middle +
+                               std::remainder(std::atan2(-delta.y, -delta.x) - middle, tau);
+  const double half = std::abs(support.end - support.start) / 2;
+  return (!(pinched_start && pinched_end) || separation(middle) > tolerance) &&
+         (std::abs(minimum_angle - middle) >= half || separation(minimum_angle) > tolerance);
+}
+
+static bool validate_impl(const Model &m, std::string *error, const Model *trusted_source = nullptr,
+                          bool general = false)
 {
   if (m.next_id == 0 || (trusted_source && m.next_id < trusted_source->next_id)) {
     fail(error, "Invalid source identity counter");
@@ -428,11 +676,6 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
     used_ids[id] = 1;
     return fresh;
   };
-  struct BoundarySamples {
-    bool ready = false;
-    std::array<Vec3, 5> points;
-  };
-  std::vector<BoundarySamples> boundary_samples;
   for (const auto &v : m.vertices) {
     if (trusted_source && v.id && v.id < trusted_source->next_id)
       continue;
@@ -442,6 +685,19 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
   for (const auto &c : m.curves) {
     if (trusted_source && c.id && c.id < trusted_source->next_id)
       continue;
+    if (c.kind == CurveKind::BSpline) {
+      if (!general) {
+        fail(error, "This editing/Boolean path does not yet support stored B-spline curves");
+        return false;
+      }
+      if (!identity(c.id) || !finite(c.origin) || !finite(c.u) || !finite(c.v) ||
+          !finite(c.w) || !c.spline || c.spline->degree > 32 ||
+          !validate_spline(*c.spline, error))
+        goto invalid;
+      continue;
+    }
+    if (c.spline)
+      goto invalid;
     if (!identity(c.id) || !finite(c.origin) || !finite(c.u) || !finite(c.v) || !finite(c.w) ||
         (c.kind != CurveKind::Line && c.kind != CurveKind::Conic && c.kind != CurveKind::Cubic &&
          c.kind != CurveKind::RationalQuadratic) ||
@@ -462,6 +718,12 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
         e.start == e.end)
       goto invalid;
     const auto &c = *index.curves.at(e.curve);
+    if (c.kind == CurveKind::BSpline) {
+      const auto domain = spline_domain(*c.spline);
+      if (!domain || std::min(e.start, e.end) < domain->min ||
+          std::max(e.start, e.end) > domain->max)
+        goto invalid;
+    }
     if (c.kind == CurveKind::Conic && std::abs(e.end - e.start) > 64 * pi)
       goto invalid;
     if (!near(evaluate(c, e.start), index.vertices.at(e.vertices[0])->position) ||
@@ -471,6 +733,32 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
   for (const auto &s : m.surfaces) {
     if (trusted_source && s.id && s.id < trusted_source->next_id)
       continue;
+    if (s.kind == SurfaceKind::BSpline) {
+      if (!general) {
+        fail(error, "This editing or Boolean path does not yet support stored B-spline surfaces");
+        return false;
+      }
+      if (!identity(s.id) || !s.spline || s.spline->u_degree > 32 || s.spline->v_degree > 32 ||
+          !validate_spline(*s.spline, error) || s.curve || s.other_curve ||
+          s.origin != Vec3{} || s.u != Vec3{} || s.v != Vec3{} || s.w != Vec3{} ||
+          s.start != 0 || s.end != 1 || s.blend != std::array<Vec3, 4>{} ||
+          s.blend_cot != 0 || s.blend_v_start != 0 || s.blend_v_end != 1 ||
+          s.reverse_first || s.reverse_second)
+        goto invalid;
+      continue;
+    }
+    if (s.spline)
+      goto invalid;
+    if (general && (s.kind == SurfaceKind::Extrusion || s.kind == SurfaceKind::Ruled ||
+                    s.kind == SurfaceKind::Cone)) {
+      if ((index.curves.contains(s.curve) &&
+           index.curves.at(s.curve)->kind == CurveKind::BSpline) ||
+          (s.kind == SurfaceKind::Ruled && index.curves.contains(s.other_curve) &&
+           index.curves.at(s.other_curve)->kind == CurveKind::BSpline)) {
+        fail(error, "Spline-supported surfaces require general face validation and display");
+        return false;
+      }
+    }
     if (!identity(s.id) || !finite(s.origin) || !finite(s.u) || !finite(s.v) || !finite(s.w) ||
         (s.kind != SurfaceKind::Plane && s.kind != SurfaceKind::Extrusion &&
          s.kind != SurfaceKind::Sphere && s.kind != SurfaceKind::Cylinder &&
@@ -501,14 +789,53 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
         (f.orientation != 1 && f.orientation != -1) ||
         (f.group && (!index.faces.contains(f.group) || index.faces.at(f.group)->group != f.group)))
       goto invalid;
+    const Surface &support = *index.surfaces.at(f.surface);
+    const bool spline_face = support.kind == SurfaceKind::BSpline;
     for (const auto *loop : loops(f)) {
       if (loop->empty())
         goto invalid;
       Id first = 0, previous = 0;
+      Vec3 first_uv, previous_uv;
       for (const Coedge &use : *loop) {
         if (!index.edges.contains(use.edge))
           goto invalid;
         const auto &e = *index.edges.at(use.edge);
+        if (spline_face && !use.parameter_curve) {
+          fail(error, "Stored spline faces require a parameter curve for every boundary edge");
+          return false;
+        }
+        if (use.parameter_curve) {
+          if (!general) {
+            fail(error, "This editing path does not yet preserve stored face parameter curves");
+            return false;
+          }
+          const auto &c = *index.curves.at(e.curve);
+          const Curve *profile = index.curves.contains(support.curve) ?
+              index.curves.at(support.curve) : nullptr;
+          const Curve *other = index.curves.contains(support.other_curve) ?
+              index.curves.at(support.other_curve) : nullptr;
+          if (!detail::verify_source_parameter_curve(
+                  c, *use.parameter_curve, support, e, use.parameter_tolerance, profile, other))
+          {
+            goto invalid;
+          }
+          if (spline_face) {
+            const Vec3 start_uv = evaluate(*use.parameter_curve, use.reversed ? e.end : e.start);
+            const Vec3 end_uv = evaluate(*use.parameter_curve, use.reversed ? e.start : e.end);
+            if (!finite(start_uv) || !finite(end_uv) ||
+                (previous && start_uv != previous_uv &&
+                 !collapsed_spline_chart_join(
+                     *support.spline, previous_uv, start_uv, index.vertices.at(previous)->position)))
+            {
+              fail(error, "Spline face boundary does not join in the parameter chart");
+              return false;
+            }
+            if (!first) {
+              first_uv = start_uv;
+            }
+            previous_uv = end_uv;
+          }
+        }
         const Id start = begin_vertex(e, use);
         if (previous && previous != start)
           goto invalid;
@@ -518,8 +845,38 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
       }
       if (first != previous)
         goto invalid;
+      if (spline_face && first_uv != previous_uv &&
+          !collapsed_spline_chart_join(
+              *support.spline, previous_uv, first_uv, index.vertices.at(first)->position))
+      {
+        fail(error, "Spline face boundary does not close in the parameter chart");
+        return false;
+      }
     }
-    const Surface &support = *index.surfaces.at(f.surface);
+    if (spline_face)
+      continue;  // Every coedge's spatial correspondence was checked above.
+    if (support.kind == SurfaceKind::Cone) {
+      if (const auto domain = conical_trim_domain(f, index.edges)) {
+        const Curve &base = *index.curves.at(support.curve);
+        const auto frame = detail::ConeFrame::from(base, support.origin);
+        if (base.kind != CurveKind::Conic || !frame) {
+          goto invalid;
+        }
+        if (!detail::prepare_mapped_cone_trim(f, index.edges, *frame, *domain, error)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (support.kind != SurfaceKind::Plane && support.kind != SurfaceKind::Sphere &&
+        support.kind != SurfaceKind::Cylinder) {
+      for (const auto *loop : loops(f))
+        for (Coedge use : *loop)
+          if (index.curves.at(index.edges.at(use.edge)->curve)->kind == CurveKind::BSpline) {
+            fail(error, "Stored spline trims on curved faces require parameter-space boundaries");
+            return false;
+          }
+    }
     if (support.kind == SurfaceKind::Plane) {
       const Vec3 n = cross(support.u, support.v) / length(cross(support.u, support.v));
       for (const auto *loop : loops(f))
@@ -528,7 +885,21 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
           const double tolerance =
               256 * std::numeric_limits<double>::epsilon() *
               std::max({1.0, length(support.origin), length(c.origin), length(c.u), length(c.v)});
-          if (c.kind == CurveKind::RationalQuadratic) {
+          if (c.kind == CurveKind::BSpline) {
+            // Fitted sections already proved that the lifted trim matches
+            // the spatial spline over its range, at the stored tolerance.
+            if (general && use.parameter_curve) {
+              continue;
+            }
+            for (Vec3 p : c.spline->poles) {
+              const double spline_tolerance = 256 * std::numeric_limits<double>::epsilon() *
+                                              std::max({1., length(p), length(support.origin)});
+              if (std::abs(dot(p - support.origin, n)) > spline_tolerance)
+                goto invalid;
+            }
+            continue;
+          }
+          else if (c.kind == CurveKind::RationalQuadratic) {
             if (std::abs(dot(c.origin - support.origin, n)) > tolerance ||
                 std::abs(dot(c.u - support.origin, n)) > tolerance ||
                 std::abs(dot(c.v - support.origin, n)) > tolerance)
@@ -564,10 +935,74 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
       }
     }
     else if (support.kind == SurfaceKind::Cone) {
-      if (f.outer.size() != 3 || !f.holes.empty())
+      if (f.outer.size() < 2 || f.outer.size() > 4 || !f.holes.empty())
         goto invalid;
       const Curve &base = *index.curves.at(support.curve);
-      if (base.kind != CurveKind::Conic || index.edges.at(f.outer[0].edge)->curve != base.id)
+      if (base.kind != CurveKind::Conic)
+        goto invalid;
+      const Edge &first = *index.edges.at(f.outer.front().edge);
+      const auto band = detail::cone_band_border(f, [&](Id id) {
+        return detail::cone_rim_kind(index.curves.at(index.edges.at(id)->curve)->kind);
+      });
+      const Curve &bottom_curve = *index.curves.at(first.curve);
+      const Curve *top_curve = band ? index.curves.at(index.edges.at(band->top.edge)->curve) :
+                                     nullptr;
+      if (bottom_curve.id != base.id || (top_curve && top_curve->kind != CurveKind::Conic)) {
+        const auto frame = detail::ConeFrame::from(base, support.origin);
+        const auto rim_matches = [&](Coedge use, bool top) {
+          const Edge &e = *index.edges.at(use.edge);
+          const bool reverse = use.reversed != top;
+          return frame && validate_cone_rim(support, *frame, *index.curves.at(e.curve),
+                                             reverse ? e.end : e.start, reverse ? e.start : e.end);
+        };
+        const auto is_line = [&](const Coedge *use) {
+          return !use || index.curves.at(index.edges.at(use->edge)->curve)->kind == CurveKind::Line;
+        };
+        if (!rim_matches(f.outer.front(), false))
+          goto invalid;
+        if (band) {
+          const auto endpoints = [&](Coedge use, bool top) {
+            const Edge &e = *index.edges.at(use.edge);
+            const Curve &c = *index.curves.at(e.curve);
+            const bool reverse = use.reversed != top;
+            return std::array{evaluate(c, reverse ? e.end : e.start),
+                              evaluate(c, reverse ? e.start : e.end)};
+          };
+          if (!is_line(band->left) || !is_line(band->right) || !rim_matches(band->top, true) ||
+              !validate_cone_rim_order(support, base, bottom_curve, *top_curve, *frame,
+                                        endpoints(f.outer.front(), false), endpoints(band->top, true),
+                                        !band->left, !band->right))
+            goto invalid;
+        }
+        else {
+          if (f.outer.size() != 3 || !is_line(&f.outer[1]) || !is_line(&f.outer[2]))
+            goto invalid;
+          const Coedge right = f.outer[1];
+          const Edge &rail = *index.edges.at(right.edge);
+          const Vec3 apex = index.vertices.at(rail.vertices[right.reversed ? 0 : 1])->position;
+          if (apex != support.origin)
+            goto invalid;
+        }
+        continue;
+      }
+      if (band) {
+        const Coedge &bottom = f.outer[0], &top = band->top;
+        const Edge &b = *index.edges.at(bottom.edge), &t = *index.edges.at(top.edge);
+        const auto valid_rail = [&](const Coedge *use) {
+          return !use || index.curves.at(index.edges.at(use->edge)->curve)->kind == CurveKind::Line;
+        };
+        if ((bottom.reversed ? b.end : b.start) != support.start ||
+            (bottom.reversed ? b.start : b.end) != support.end ||
+            !valid_rail(band->right) || !valid_rail(band->left) ||
+            !validate_cone_band(support, base, *index.curves.at(t.curve),
+                                top.reversed ? t.start : t.end,
+                                top.reversed ? t.end : t.start, !band->left, !band->right))
+        {
+          goto invalid;
+        }
+        continue;
+      }
+      if (f.outer.size() != 3)
         goto invalid;
       for (int i = 0; i < 3; ++i) {
         const Coedge &use = f.outer[i];
@@ -636,88 +1071,24 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
       }
     }
     else if (support.kind == SurfaceKind::Sphere || support.kind == SurfaceKind::Cylinder) {
-      const bool cylinder = support.kind == SurfaceKind::Cylinder;
-      if (!cylinder && ((f.outer.size() != 3 && f.outer.size() != 4) || !f.holes.empty()))
+      // Legacy sphere editing/display still assumes its original patch templates.
+      // The general source pipeline accepts arbitrary connected trim loops, including
+      // holes, and checks every full edge interval against the support algebraically.
+      if (!general && support.kind == SurfaceKind::Sphere &&
+          ((f.outer.size() != 3 && f.outer.size() != 4) || !f.holes.empty()))
         goto invalid;
-      const Vec3 vw = cross(support.v, support.w), wu = cross(support.w, support.u),
-                 uv = cross(support.u, support.v);
-      const double det = dot(support.u, vw);
-      if (cylinder) {
-        auto local_direction = [&](Vec3 p) {
-          return Vec3{dot(p, vw) / det, dot(p, wu) / det, dot(p, uv) / det};
-        };
-        auto radial_dot = [](Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y; };
-        for (const auto *loop : loops(f)) {
-          for (const Coedge use : *loop) {
-            const Curve &c = *index.curves.at(index.edges.at(use.edge)->curve);
-            const Vec3 p = local_direction(c.origin - support.origin);
-            const Vec3 a = local_direction(c.u), b = local_direction(c.v);
-            // Validate the whole support curve algebraically, rather than
-            // accepting a few sampled points on a four-edge wall template.
-            if (c.kind == CurveKind::Line) {
-              if (std::abs(radial_dot(p,p) - 1) > 1e-8 ||
-                  radial_dot(a,a) > 1e-16)
-                goto invalid;
-            }
-            else if (c.kind == CurveKind::Conic) {
-              if (std::abs(radial_dot(p,p) + .5 * (radial_dot(a,a) + radial_dot(b,b)) - 1) > 1e-8 ||
-                  std::abs(radial_dot(p,a)) > 1e-8 || std::abs(radial_dot(p,b)) > 1e-8 ||
-                  std::abs(radial_dot(a,a) - radial_dot(b,b)) > 1e-8 ||
-                  std::abs(radial_dot(a,b)) > 1e-8)
-                goto invalid;
-            }
-            else if (c.kind == CurveKind::Cubic) {
-              const Vec3 d = local_direction(c.w);
-              if (std::abs(radial_dot(p,p) - 1) > 1e-8 || radial_dot(a,a) > 1e-16 ||
-                  radial_dot(b,b) > 1e-16 || radial_dot(d,d) > 1e-16)
-                goto invalid;
-            }
-            else if (c.kind == CurveKind::RationalQuadratic) {
-              const Vec3 q = local_direction(c.u - support.origin);
-              const Vec3 r = local_direction(c.v - support.origin);
-              const std::array<double, 3> x{p.x*c.w.x, 2*(q.x*c.w.y-p.x*c.w.x),
-                                           p.x*c.w.x-2*q.x*c.w.y+r.x*c.w.z};
-              const std::array<double, 3> y{p.y*c.w.x, 2*(q.y*c.w.y-p.y*c.w.x),
-                                           p.y*c.w.x-2*q.y*c.w.y+r.y*c.w.z};
-              const std::array<double, 3> weights{c.w.x, 2*(c.w.y-c.w.x),
-                                                 c.w.x-2*c.w.y+c.w.z};
-              std::array<double, 5> coefficients{}, scales{};
-              for (int i = 0; i < 3; ++i)
-                for (int j = 0; j < 3; ++j) {
-                  coefficients[i+j] += x[i]*x[j] + y[i]*y[j] - weights[i]*weights[j];
-                  scales[i+j] += std::abs(x[i]*x[j]) + std::abs(y[i]*y[j]) +
-                                 std::abs(weights[i]*weights[j]);
-                }
-              for (int i = 0; i < 5; ++i)
-                if (std::abs(coefficients[i]) > 1e-8 * std::max(1., scales[i]))
-                  goto invalid;
-            }
-            else {
-              goto invalid;
-            }
-          }
-        }
-        continue;
-      }
-      for (const Coedge &use : f.outer) {
-        const Edge &e = *index.edges.at(use.edge);
-        const Curve &c = *index.curves.at(e.curve);
-        if (!cylinder && c.kind != CurveKind::Conic && c.kind != CurveKind::RationalQuadratic)
-          goto invalid;
-        /* Adjacent corner patches share edges. Reuse exact curve evaluations,
-         * but still check every sample against each face's own support frame. */
-        if (boundary_samples.empty())
-          boundary_samples.resize(m.edges.size());
-        auto &samples = boundary_samples[size_t(&e - m.edges.data())];
-        if (!samples.ready) {
-          for (size_t i = 0; i < samples.points.size(); ++i)
-            samples.points[i] = evaluate(c, e.start + (e.end - e.start) * (double(i) * .25));
-          samples.ready = true;
-        }
-        for (Vec3 sample : samples.points) {
-          const Vec3 p = sample - support.origin;
-          const Vec3 q{dot(p, vw) / det, dot(p, wu) / det, dot(p, uv) / det};
-          if (std::abs(q.x * q.x + q.y * q.y + (cylinder ? 0 : q.z * q.z) - 1) > 1e-8)
+      for (const auto *loop : loops(f)) {
+        for (const Coedge &use : *loop) {
+          const Edge &e = *index.edges.at(use.edge);
+          const Curve &c = *index.curves.at(e.curve);
+          // A verified parameter curve establishes this occurrence's support
+          // correspondence at its explicit world-space tolerance.
+          if (general && use.parameter_curve)
+            continue;
+          if (!general && support.kind == SurfaceKind::Sphere &&
+              c.kind != CurveKind::Conic && c.kind != CurveKind::RationalQuadratic)
+            goto invalid;
+          if (!curve_on_quadric(c, e, support))
             goto invalid;
         }
       }
@@ -758,6 +1129,11 @@ bool validate(const Model &m, std::string *error)
   return validate_impl(m, error);
 }
 
+bool validate_source(const Model &m, std::string *error)
+{
+  return validate_impl(m, error, nullptr, true);
+}
+
 static bool validate_extrusion_delta(const Profile &profile,
                                     const Model &result,
                                     std::string *error)
@@ -781,8 +1157,7 @@ static bool validate_extrusion_delta(const Profile &profile,
       goto invalid_source;
   for (size_t i = 0; i < source.curves.size(); ++i) {
     const Curve &a = source.curves[i], &b = result.curves[i];
-    if (a.id != b.id || a.kind != b.kind || a.origin != b.origin || a.u != b.u || a.v != b.v ||
-        a.w != b.w)
+    if (a != b)
       goto invalid_source;
   }
   for (size_t i = source.curves.size(); i < result.curves.size(); ++i)
@@ -799,12 +1174,7 @@ static bool validate_extrusion_delta(const Profile &profile,
       goto invalid_source;
   for (size_t i = 0; i < source.surfaces.size(); ++i) {
     const Surface &a = source.surfaces[i], &b = result.surfaces[i];
-    if (a.id != b.id || a.kind != b.kind || a.origin != b.origin || a.u != b.u || a.v != b.v ||
-        a.curve != b.curve || a.start != b.start || a.end != b.end || a.w != b.w ||
-        a.blend != b.blend || a.blend_cot != b.blend_cot ||
-        a.blend_v_start != b.blend_v_start || a.blend_v_end != b.blend_v_end ||
-        a.other_curve != b.other_curve || a.reverse_first != b.reverse_first ||
-        a.reverse_second != b.reverse_second)
+    if (a != b)
       goto invalid_source;
   }
   for (size_t i = source.surfaces.size(); i < result.surfaces.size(); ++i)
@@ -818,7 +1188,9 @@ static bool validate_extrusion_delta(const Profile &profile,
       if (a.size() != b.size())
         return false;
       for (size_t i = 0; i < a.size(); ++i)
-        if (a[i].edge != b[i].edge || a[i].reversed != b[i].reversed)
+        if (a[i].edge != b[i].edge || a[i].reversed != b[i].reversed ||
+            a[i].parameter_curve != b[i].parameter_curve ||
+            a[i].parameter_tolerance != b[i].parameter_tolerance)
           return false;
       return true;
     };
@@ -858,7 +1230,7 @@ invalid_source:
 std::optional<ValidatedModel> ValidatedModel::create(std::shared_ptr<const Model> model,
                                                       std::string *error)
 {
-  if (!model || !validate(*model, error))
+  if (!model || !validate_source(*model, error))
     return {};
   return ValidatedModel(std::move(model));
 }
@@ -868,7 +1240,7 @@ std::optional<Profile> prepare_profile(const Model &source,
                                        std::string *error,
                                        const bool allow_boundary_cap)
 {
-  if (!validate(source, error))
+  if (!validate_source(source, error))
     return {};
   Profile out;
   out.model = source;
@@ -953,7 +1325,12 @@ std::optional<Profile> prepare_profile(const Model &source,
   std::unordered_map<Id, double> conic_sweeps;
   for (const auto &use : boundary) {
     const Edge &e = *index.edges.at(use.edge);
-    if (index.curves.at(e.curve)->kind == CurveKind::Conic &&
+    const CurveKind kind = index.curves.at(e.curve)->kind;
+    if (kind == CurveKind::BSpline) {
+      fail(error, "Filling a sketch with B-spline edges requires general profile construction");
+      return {};
+    }
+    if (kind == CurveKind::Conic &&
         (conic_sweeps[e.curve] += std::abs(e.end - e.start)) > tau + 1e-12)
     {
       fail(error, "A closed profile cannot wind repeatedly around the same conic");
@@ -1080,9 +1457,14 @@ std::optional<Profile> prepare_profile(const Model &source,
   }
   const Id plane = out.model.next_id++;
   out.face = out.model.next_id++;
-  out.model.surfaces.push_back({plane, SurfaceKind::Plane, origin, u, v, 0});
+  // Cross products can produce negative zero in axis-aligned bases. Store
+  // geometric zeros consistently with affine replay's sums of vectors.
+  out.model.surfaces.push_back({plane, SurfaceKind::Plane, origin, u + Vec3{}, v + Vec3{}, 0});
   out.model.faces.push_back(
       {out.face, plane, std::move(boundary), {}, boundary_orientation ? boundary_orientation : 1});
+  if (source.affine_source) {
+    detail::remember_affine_profile_fill(source, out);
+  }
   return out;
 }
 
@@ -1131,6 +1513,11 @@ bool validate_body(const Model &model, Id seed, std::string *error)
   return validate(model, error) && validate_body_topology(model, seed, error);
 }
 
+bool validate_source_body(const Model &model, Id seed, std::string *error)
+{
+  return validate_source(model, error) && validate_body_topology(model, seed, error);
+}
+
 static std::optional<EditResult> extrude_impl(
     const Profile &profile,
     double distance,
@@ -1139,7 +1526,7 @@ static std::optional<EditResult> extrude_impl(
     bool check_body = true)
 {
   if (!std::isfinite(distance) || distance == 0 || !finite(profile.normal) ||
-      !(length(profile.normal) > 0) || (check_source && !validate(profile.model, error)))
+      !(length(profile.normal) > 0) || (check_source && !validate_source(profile.model, error)))
   {
     fail(error, "Extrusion needs a valid profile and finite nonzero distance");
     return {};
@@ -1154,14 +1541,32 @@ static std::optional<EditResult> extrude_impl(
     return {};
   }
   Index index(profile.model);
+  if (index.surfaces.at(source_face->surface)->kind != SurfaceKind::Plane) {
+    fail(error, "Extrusion needs a planar profile face");
+    return {};
+  }
   EditResult result;
   result.model = profile.model;
+  result.model.affine_source.reset();
   auto &out = result.model;
-  const Vec3 sweep = profile.normal * distance;
+  const Vec3 sweep = profile.normal * distance + Vec3{};
   std::unordered_map<Id, Id> vertices, curves, edges, rails;
   std::vector<Coedge> all = source_face->outer;
   for (const auto &hole : source_face->holes)
     all.insert(all.end(), hole.begin(), hole.end());
+  // Keep mapped geometry elsewhere in the model. The legacy sweep only
+  // constructs side walls for its supported profile borders.
+  for (const Coedge &use : all) {
+    const Curve &border = *index.curves.at(index.edges.at(use.edge)->curve);
+    if (use.parameter_curve || border.kind == CurveKind::BSpline) {
+      fail(error, "Extruding mapped or B-spline profile edges requires a general sweep");
+      return {};
+    }
+  }
+  if (profile.attached && source_face->group == source_face->id) {
+    fail(error, "Extrusion would remove the face group anchor");
+    return {};
+  }
   if (out.next_id > std::numeric_limits<Id>::max() - 4 - all.size() * 10) {
     fail(error, "Extrusion source identities exhausted");
     return {};
@@ -1221,6 +1626,7 @@ static std::optional<EditResult> extrude_impl(
                           {rails[e.vertices[0]], true}},
                          {},
                          sign});
+    result.face_sources.push_back({out.faces.back().id, source_face->id});
   }
   Surface support = *index.surfaces.at(source_face->surface);
   support.id = out.next_id++;
@@ -1246,6 +1652,9 @@ static std::optional<EditResult> extrude_impl(
   for (const auto &[old, id] : edges)
     result.selection.edges.push_back(id);
   out.faces.push_back(cap);
+  Affine cap_placement;
+  cap_placement.translation = sweep;
+  result.face_sources.push_back({cap.id, source_face->id, cap_placement});
   for (auto it = out.faces.begin(); it != out.faces.end(); ++it) {
     if (it->id != profile.face)
       continue;
@@ -1255,26 +1664,54 @@ static std::optional<EditResult> extrude_impl(
       it->orientation *= distance > 0 ? -1 : 1;
     break;
   }
-  if (check_body && !validate_body(out, cap.id, error))
+  if (check_body && !validate_source_body(out, cap.id, error))
     return {};
+  return result;
+}
+
+static std::optional<EditResult> extrude_with_source(const Profile &profile,
+                                                     double distance,
+                                                     std::string *error,
+                                                     bool check_source)
+{
+  auto result = extrude_impl(profile, distance, error, check_source);
+  if (!result || !profile.model.affine_source) {
+    return result;
+  }
+  auto frame = recover_affine_source(profile.model);
+  if (!frame) {
+    return result;
+  }
+  const auto sweep = detail::pullback_affine_vector(frame->transforms, profile.normal * distance);
+  if (!sweep) {
+    return result;
+  }
+  // The distance sign controls face orientation. The pullback supplies the
+  // complete authored displacement, which need not follow the authored normal.
+  const double sign = distance < 0 ? -1.0 : 1.0;
+  Profile local{std::move(frame->model), profile.face, *sweep * sign, profile.attached};
+  if (auto authored = extrude_impl(local, sign, nullptr, false)) {
+    detail::remember_replayed_extrusion(
+        *frame, profile.model.next_id, std::move(*authored), *result);
+  }
   return result;
 }
 
 std::optional<EditResult> extrude(const Profile &profile, double distance, std::string *error)
 {
-  return extrude_impl(profile, distance, error, true);
+  return extrude_with_source(profile, distance, error, true);
 }
 
 std::optional<PreparedExtrusion> PreparedExtrusion::create(Profile profile, std::string *error)
 {
-  if (!validate(profile.model, error))
+  if (!validate_source(profile.model, error))
     return {};
   return PreparedExtrusion(std::move(profile));
 }
 
 std::optional<EditResult> PreparedExtrusion::evaluate(double distance, std::string *error) const
 {
-  return extrude_impl(profile_, distance, error, false);
+  return extrude_with_source(profile_, distance, error, false);
 }
 
 std::optional<PreparedExtrusion::Preview> PreparedExtrusion::preview(
@@ -1328,7 +1765,8 @@ std::optional<PreparedExtrusion::Preview> PreparedExtrusion::preview(
   return Preview{std::move(model),
                  std::move(result->selection),
                  std::move(validation),
-                 std::make_shared<const DisplayMesh>(std::move(samples))};
+                 std::make_shared<const DisplayMesh>(std::move(samples)),
+                 std::move(result->face_sources)};
 }
 
 std::optional<std::vector<Id>> extrusion_cap_wall_surfaces(const Model &model,
@@ -1376,8 +1814,41 @@ std::optional<EditResult> transform_selected(const Model &model,
                                              const Affine &matrix,
                                              std::string *error)
 {
-  if (!validate(model, error))
+  const auto transform_complete = [&]() -> std::optional<EditResult> {
+    auto transformed = detail::transform_complete_geometry(model, matrix, error);
+    if (!transformed) {
+      return {};
+    }
+    detail::remember_affine_source(model, *transformed, matrix);
+    return EditResult{std::move(*transformed), std::move(selection)};
+  };
+  std::string legacy_error;
+  if (!validate(model, &legacy_error)) {
+    if (finite(matrix.translation) && validate_source(model, error)) {
+      selection = normalize_selection(model, std::move(selection));
+      const bool complete = selection.vertices.size() == model.vertices.size();
+      if (matrix.columns != Affine{}.columns) {
+        if (complete) {
+          return transform_complete();
+        }
+        return detail::transform_source_components(model, std::move(selection), matrix, error);
+      }
+      if (matrix.translation == Vec3{}) return EditResult{model, std::move(selection)};
+      if (!complete && model.affine_source) {
+        if (auto framed = detail::translate_affine_components(model, selection, matrix.translation)) {
+          return framed;
+        }
+      }
+      auto moved = detail::translate_source_components(
+          model, std::move(selection), matrix.translation, error);
+      if (moved && complete) {
+        detail::remember_affine_source(model, moved->model, matrix);
+      }
+      return moved;
+    }
+    if (error && error->empty()) *error = std::move(legacy_error);
     return {};
+  }
   auto direction = [&](Vec3 p) {
     return matrix.columns[0] * p.x + matrix.columns[1] * p.y + matrix.columns[2] * p.z;
   };
@@ -1388,14 +1859,21 @@ std::optional<EditResult> transform_selected(const Model &model,
     return {};
   }
   selection = normalize_selection(model, std::move(selection));
+  if (matrix.columns == Affine{}.columns && matrix.translation == Vec3{})
+    return EditResult{model,std::move(selection)};
   std::unordered_set<Id> selected(selection.vertices.begin(), selection.vertices.end());
   const bool translation = matrix.columns == Affine{}.columns;
   const auto cap_walls = translation ? extrusion_cap_wall_surfaces(model, selection) :
                                        std::nullopt;
   std::unordered_set<Id> swept_surfaces;
-  std::unordered_set<Id> curves, surfaces;
+  std::unordered_set<Id> curves, surfaces, fixed_surfaces;
   bool needs_refit = false;
   const bool complete = selected.size() == model.vertices.size();
+  if (complete) {
+    return transform_complete();
+  }
+  if (translation && model.affine_source)
+    if (auto framed = detail::translate_affine_components(model,selection,matrix.translation)) return framed;
   const Index index(model);
   for (const Face &f : model.faces) {
     if (complete) {
@@ -1427,17 +1905,33 @@ std::optional<EditResult> transform_selected(const Model &model,
     }
     if (all)
       surfaces.insert(f.surface);
+    else if (translation && !any)
+      fixed_surfaces.insert(f.surface);
   }
   struct CurveSelection { bool any = false, all = true; };
   std::unordered_map<Id, CurveSelection> curve_selection;
-  if (!complete)
-    for (const Edge &e : model.edges) {
-      auto &state = curve_selection[e.curve];
-      for (Id v : e.vertices) {
-        state.any |= selected.contains(v);
-        state.all &= selected.contains(v);
-      }
+  bool partial_edge = false;
+  for (const Edge &e : model.edges) {
+    const bool first = selected.contains(e.vertices[0]), second = selected.contains(e.vertices[1]);
+    auto &state = curve_selection[e.curve];
+    state.any |= first || second;
+    state.all &= first && second;
+    partial_edge |= first != second;
+  }
+  if (translation && !partial_edge) {
+    const bool shared_curve = std::any_of(curve_selection.begin(), curve_selection.end(),
+                                          [](const auto &entry) {
+      return entry.second.any && !entry.second.all;
+    });
+    const bool shared_surface = std::any_of(surfaces.begin(), surfaces.end(), [&](const Id id) {
+      return fixed_surfaces.contains(id);
+    });
+    if (shared_curve || shared_surface) {
+      // Different Boolean pieces can use one spatial support. Copy the
+      // moving uses at edit time while retaining the original fixed uses.
+      return detail::translate_source_components(model, std::move(selection), matrix.translation, error);
     }
+  }
   for (const Curve &c : model.curves) {
     if (complete) {
       curves.insert(c.id);
@@ -1452,6 +1946,7 @@ std::optional<EditResult> transform_selected(const Model &model,
       curves.insert(c.id);
   }
   EditResult result{model, std::move(selection)};
+  result.model.affine_source.reset();
   for (Vertex &v : result.model.vertices)
     if (selected.contains(v.id))
       v.position = point(v.position);

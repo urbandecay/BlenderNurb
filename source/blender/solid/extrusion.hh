@@ -17,9 +17,11 @@ class PreparedExtrusion {
     Selection selection;
     std::optional<ValidatedModel> validation;
     std::shared_ptr<const DisplayMesh> samples;
+    std::vector<EditedFaceSource> face_sources;
   };
   std::optional<Preview> preview(double distance, bool analytic, std::string *error = nullptr);
   Vec3 normal() const { return profile_.normal; }
+  bool has_source_frame() const { return bool(profile_.model.affine_source); }
   std::optional<EditResult> evaluate(double distance, std::string *error = nullptr) const;
 };
 
@@ -35,6 +37,7 @@ class PreparedFaceRegionExtrusion {
     Selection selection;
     std::optional<ValidatedModel> validation;
     std::shared_ptr<const DisplayMesh> samples;
+    std::vector<EditedFaceSource> face_sources;
   };
 
   PreparedFaceRegionExtrusion(PreparedFaceRegionExtrusion &&) noexcept;

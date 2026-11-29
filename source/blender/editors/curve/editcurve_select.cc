@@ -701,7 +701,8 @@ static bool native_select_mode_poll(bContext *C)
   const Curve &curve = *id_cast<Curve *>(CTX_data_edit_object(C)->data);
   return curve.editnurb != nullptr &&
          (curve.editnurb->nurbs_edit != nullptr ||
-          bke::nurbs::legacy_topology_source_check(curve.editnurb->nurbs));
+          bke::nurbs::legacy_topology_source_check(curve.editnurb->nurbs) ||
+          bke::nurbs::legacy_regular_surface_source_check(curve.editnurb->nurbs));
 }
 
 static wmOperatorStatus select_mode_exec(bContext *C, wmOperator *op)

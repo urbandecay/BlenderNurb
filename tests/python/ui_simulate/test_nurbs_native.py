@@ -12,6 +12,145 @@ or public native component API is used to make this test pass.
 import modules.ui_test_utils as ui
 
 
+def boolean_with_partial_component_selection():
+    """Partial vertex and edge selections identify both closed Boolean operands."""
+    import bmesh
+    import bpy
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from mathutils import Quaternion, Vector
+
+    _, t, window = ui.test_window()
+    area = ui.get_window_area_by_type(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    space = area.spaces.active
+    cases = (('VERT', ((-1, 0, 0), (2, 2.5, 2.5))),
+             ('EDGE', ((0, 0, 0), (1, 2.5, 2.5))))
+    for mode, positions in cases:
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            if bpy.context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            for obj in tuple(window.scene.objects):
+                bpy.data.objects.remove(obj, do_unlink=True)
+            window.scene.cursor.location = (0, 0, 0)
+            t.assertEqual(bpy.ops.curve.primitive_nurbs_curve_add(enter_editmode=True), {'FINISHED'})
+            for value in ((0, 2, 0), (0, 0, 2)):
+                t.assertEqual(bpy.ops.curve.extrude_move(TRANSFORM_OT_translate={'value': value}),
+                              {'FINISHED'})
+                bpy.ops.curve.select_all(action='SELECT')
+                bpy.ops.curve.select_mode(type='FACE')
+            bpy.ops.curve.duplicate_move(TRANSFORM_OT_translate={'value': (1, .5, .5)})
+            bpy.ops.curve.select_mode(type=mode)
+            bpy.ops.curve.select_all(action='DESELECT')
+            space.shading.show_xray = True
+            space.region_3d.view_rotation = Quaternion((1, 0, 0, 0))
+            space.region_3d.view_perspective = 'ORTHO'
+            space.region_3d.view_location = (.5, 1.25, 1)
+            space.region_3d.view_distance = 8
+            space.region_3d.update()
+            obj = bpy.context.object
+            for point in positions:
+                co = location_3d_to_region_2d(region, space.region_3d, obj.matrix_world @ Vector(point))
+                t.assertIsNotNone(co)
+                x, y = map(round, co)
+                t.assertEqual(bpy.ops.view3d.select_box(xmin=x - 5, xmax=x + 5,
+                                                      ymin=y - 5, ymax=y + 5, mode='ADD'),
+                              {'FINISHED'})
+            t.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID'), {'FINISHED'})
+            t.assertEqual(obj, bpy.context.object)
+            t.assertEqual(obj.mode, 'EDIT')
+            bpy.context.view_layer.update()
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            volume = bmesh.new()
+            try:
+                volume.from_mesh(evaluated.to_mesh())
+                t.assertAlmostEqual(volume.calc_volume(signed=True), 13.75, places=5)
+            finally:
+                volume.free()
+                evaluated.to_mesh_clear()
+        yield
+
+
+def boolean_on_rounded_bodies_with_shared_face():
+    """Join touching native bodies whose rounded rails meet the shared planar interface."""
+    import math
+
+    import bmesh
+    import bpy
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from mathutils import Vector
+
+    _, t, window = ui.test_window()
+    area = ui.get_window_area_by_type(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    space = area.spaces.active
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        if bpy.context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        for existing in tuple(window.scene.objects):
+            bpy.data.objects.remove(existing, do_unlink=True)
+        window.scene.cursor.location = (0, 0, 0)
+        t.assertEqual(bpy.ops.curve.primitive_nurbs_curve_add(enter_editmode=True), {'FINISHED'})
+        for value in ((0, 2, 0), (0, 0, 2)):
+            t.assertEqual(bpy.ops.curve.extrude_move(TRANSFORM_OT_translate={'value': value}),
+                          {'FINISHED'})
+            bpy.ops.curve.select_all(action='SELECT')
+            bpy.ops.curve.select_mode(type='FACE')
+
+        bpy.ops.curve.select_mode(type='EDGE')
+        bpy.ops.curve.select_all(action='DESELECT')
+        obj = bpy.context.object
+        space.shading.show_xray = True
+        space.region_3d.view_rotation = Vector((3, -4, 2.2)).to_track_quat('Z', 'Y')
+        space.region_3d.view_perspective = 'ORTHO'
+        t.assertEqual(bpy.ops.view3d.view_all(center=False), {'FINISHED'})
+        space.region_3d.update()
+        for x in (-1, 1):
+            for y in (0, 2):
+                co = location_3d_to_region_2d(region, space.region_3d,
+                                             obj.matrix_world @ Vector((x, y, 1)))
+                t.assertIsNotNone(co)
+                px, py = map(round, co)
+                t.assertEqual(bpy.ops.view3d.select_box(xmin=px - 3, xmax=px + 3,
+                                                      ymin=py - 3, ymax=py + 3, mode='ADD'),
+                              {'FINISHED'})
+        t.assertIn('Edges:4/12', window.scene.statistics(window.view_layer))
+        radius = .125
+        t.assertEqual(bpy.ops.curve.bevel(offset=radius, segments=1, surface_shape='CIRCULAR'),
+                      {'FINISHED'})
+        bpy.ops.curve.select_mode(type='FACE')
+        bpy.ops.curve.select_all(action='SELECT')
+        t.assertEqual(bpy.ops.curve.duplicate_move(TRANSFORM_OT_translate={'value': (2, 1.5, .25)}),
+                      {'FINISHED'})
+        bpy.ops.curve.select_all(action='SELECT')
+        t.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID'), {'FINISHED'})
+        t.assertEqual(bpy.context.object, obj)
+        t.assertEqual(obj.mode, 'EDIT')
+        t.assertTrue(obj.data.is_native_nurbs)
+        bpy.context.view_layer.update()
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        preview = bmesh.new()
+        try:
+            preview.from_mesh(evaluated.to_mesh())
+            t.assertGreater(len(preview.faces), 0)
+            t.assertTrue(all(edge.is_contiguous for edge in preview.edges))
+            first = next(iter(preview.faces))
+            visited = {first}
+            pending = [first]
+            while pending:
+                for edge in pending.pop().edges:
+                    for face in edge.link_faces:
+                        if face not in visited:
+                            visited.add(face)
+                            pending.append(face)
+            t.assertEqual(len(visited), len(preview.faces))
+            expected = 4 * (4 - (4 - math.pi) * radius**2)
+            t.assertAlmostEqual(preview.calc_volume(signed=True), expected, delta=.001)
+        finally:
+            preview.free()
+            evaluated.to_mesh_clear()
+    yield
+
+
 def separate_selection_workflow(cases=('VERT', 'EDGE', 'FACE', 'BOX', 'REGION', 'TAGGED')):
     """P makes independent source objects; undo restores both ownership and source selection."""
     import os
@@ -6630,3 +6769,166 @@ def bevel_face_released_ctrl_mesh_workflow():
     yield from bevel_connected_edges_workflow(mesh_reference=True, face_selection=True,
                                               mouse_input=True, hold_launch_ctrl=True,
                                               release_launch_ctrl=True)
+
+
+def boolean_trim_sheet_workflow():
+    import math
+    import os
+    import tempfile
+    import bmesh
+    import bpy
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from mathutils import Vector
+
+    e, t, window = ui.test_window()
+    area = ui.get_window_area_by_type(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    viewport = area.spaces.active
+    view = viewport.region_3d
+    yield e.cursor_position_set(*ui.get_area_center(area), move=True)
+
+    def components(obj=None):
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            window.view_layer.update()
+            if obj is None:
+                obj = window.view_layer.objects.active
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            mesh = evaluated.to_mesh()
+            preview = bmesh.new()
+            try:
+                preview.from_mesh(mesh)
+                remaining = set(preview.faces)
+                sizes = []
+                while remaining:
+                    pending = [remaining.pop()]
+                    area_sum = 0.
+                    boundaries = set()
+                    while pending:
+                        face = pending.pop()
+                        area_sum += face.calc_area()
+                        for edge in face.edges:
+                            if edge.is_boundary:
+                                boundaries.add(edge)
+                            for neighbor in edge.link_faces:
+                                if neighbor in remaining:
+                                    remaining.remove(neighbor)
+                                    pending.append(neighbor)
+                    rings = 0
+                    while boundaries:
+                        edges = [boundaries.pop()]
+                        rings += 1
+                        while edges:
+                            for vertex in edges.pop().verts:
+                                for edge in vertex.link_edges:
+                                    if edge in boundaries:
+                                        boundaries.remove(edge)
+                                        edges.append(edge)
+                    sizes.append((area_sum, rings))
+                return sorted(sizes)
+            finally:
+                preview.free()
+                evaluated.to_mesh_clear()
+
+    def draw_sheet(points, offset):
+        bpy.ops.curve.select_mode(type='EDGE')
+        bpy.ops.curve.select_all(action='DESELECT')
+        t.assertEqual(bpy.ops.curve.draw_line(points=points), {'FINISHED'})
+        extrude(offset)
+
+    def extrude(offset):
+        t.assertEqual(bpy.ops.curve.extrude_move(TRANSFORM_OT_translate={'value': offset}),
+                      {'FINISHED'})
+
+    for shape in ('FLAT', 'CURVED', 'HOLE', 'INSIDE'):
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            for obj in tuple(window.scene.objects):
+                bpy.data.objects.remove(obj, do_unlink=True)
+            t.assertEqual(bpy.ops.curve.primitive_nurbs_curve_add(enter_editmode=True),
+                          {'FINISHED'})
+            if shape == 'CURVED':
+                bpy.ops.curve.select_all(action='DESELECT')
+                t.assertEqual(bpy.ops.curve.draw_arc(
+                    mode='CENTER', points='0 0 0 1 0 0', sweep=1.5), {'FINISHED'})
+                extrude((0, 0, 2))
+                draw_sheet('-2 -1.5 .75\n2 -1.5 .75', (0, 3, 0))
+                view_location = (0, 0, 1)
+                direction = (3, 2, 1)
+                pick = (math.cos(.75), math.sin(.75), 1.5)
+                expected = [(1.875, 1)]
+            else:
+                extrude((0, 2, 0))
+                view_location = (0, 1, 0)
+                direction = (0, 0, 1)
+                if shape == 'FLAT':
+                    draw_sheet('-1 1 -1\n1 1 -1', (0, 0, 2))
+                    pick = (0, .5, 0)
+                    expected = [(2, 1), (4, 1)]
+                else:
+                    draw_sheet('-.5 .5 -.5\n.5 .5 -.5', (0, 1, 0))
+                    t.assertEqual(bpy.ops.curve.select_linked(), {'FINISHED'})
+                    bpy.ops.curve.select_mode(type='FACE')
+                    extrude((0, 0, 1))
+                    pick = (.8, 1, 0) if shape == 'HOLE' else (0, 1, 0)
+                    expected = [(3, 2)] if shape == 'HOLE' else [(1, 1), (6, 0)]
+            bpy.ops.curve.select_mode(type='FACE')
+            t.assertEqual(bpy.ops.curve.select_all(action='SELECT'), {'FINISHED'})
+            viewport.shading.show_xray = False
+            view.view_perspective = 'ORTHO'
+            view.view_rotation = Vector(direction).to_track_quat('Z', 'Y')
+            view.view_location = view_location
+            view.view_distance = 7
+            view.update()
+            obj = window.view_layer.objects.active
+            point = location_3d_to_region_2d(region, view, obj.matrix_world @ Vector(pick))
+            xy = (round(point.x) + region.x, round(point.y) + region.y)
+            t.assertEqual(bpy.ops.ed.undo_push(message='Before Trim Sheet'), {'FINISHED'})
+        original = components()
+        t.assertEqual(len(original), 2)
+        yield e.cursor_position_set(*xy, move=True)
+        if shape == 'FLAT':
+            with bpy.context.temp_override(window=window, area=area, region=region):
+                t.assertEqual(bpy.ops.curve.trim_sheet('INVOKE_DEFAULT'), {'RUNNING_MODAL'})
+            yield
+            pieces = components()
+            t.assertEqual([rings for _, rings in pieces], [1, 1])
+            for size, _ in pieces:
+                t.assertAlmostEqual(size, 2, places=5)
+            yield e.esc()
+            t.assertEqual(components(), original)
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(bpy.ops.curve.trim_sheet('INVOKE_DEFAULT'), {'RUNNING_MODAL'})
+        yield
+        pieces = components()
+        t.assertEqual(len(pieces), 2)
+        t.assertAlmostEqual(sum(size for size, _ in pieces), 3 if shape == 'CURVED' else 4,
+                            delta=.004)
+        if shape in {'CURVED', 'HOLE'}:
+            yield e.k()
+        yield e.leftmouse()
+        actual = components()
+        t.assertEqual(len(actual), len(expected))
+        for (area_sum, rings), (expected_area, expected_rings) in zip(actual, expected):
+            t.assertAlmostEqual(area_sum, expected_area, delta=.004)
+            t.assertEqual(rings, expected_rings)
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(bpy.ops.ed.undo(), {'FINISHED'})
+        yield
+        t.assertEqual(components(), original)
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(bpy.ops.ed.redo(), {'FINISHED'})
+        yield
+        t.assertEqual(components(), actual)
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        obj = window.view_layer.objects.active
+        t.assertEqual(bpy.ops.object.mode_set(mode='OBJECT'), {'FINISHED'})
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'trimmed-sheet.blend')
+            t.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=path, copy=True), {'FINISHED'})
+            with bpy.data.libraries.load(path) as (_, loaded):
+                loaded.objects = [obj.name]
+            reopened = loaded.objects[0]
+            window.scene.collection.objects.link(reopened)
+            t.assertTrue(reopened.data.is_native_nurbs)
+            t.assertEqual(components(reopened), actual)

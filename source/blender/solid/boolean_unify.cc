@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 Blender Authors
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "SOL_unify.hh"
+#include "native_curve_area.hh"
 
 #include "SOL_boolean.hh"
 #include "SOL_classify.hh"
@@ -150,6 +151,11 @@ long double loop_area(const Model &model, const std::vector<Coedge> &loop, const
       magnitude += triple_magnitude(origin, support.u, normal) * std::abs(cosine_delta) +
                    triple_magnitude(origin, support.v, normal) * std::abs(sine_delta) +
                    triple_magnitude(support.u, support.v, normal) * std::abs(delta);
+    }
+    else if (support.kind == CurveKind::RationalQuadratic) {
+      const Vec3 contribution = detail::rational_quadratic_area(support, a, b, reference);
+      integral += dot(contribution, normal);
+      magnitude += length(contribution);
     }
     else {
       throw std::runtime_error("Coplanar unification needs native Line/Conic trim integrals");

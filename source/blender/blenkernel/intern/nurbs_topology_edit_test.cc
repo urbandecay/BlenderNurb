@@ -19,6 +19,7 @@
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_mesh.hh"
+#include "BKE_nurbs_boolean.hh"
 #include "BKE_nurbs_construct.hh"
 #include "BKE_nurbs_curve_bevel.hh"
 #include "BKE_nurbs_edit.hh"
@@ -37,9 +38,12 @@
 #include "bmesh.hh"
 #include "bmesh_tools.hh"
 
+#include "nurbs_solid_geometry.hh"
 #include "nurbs_test_geometry.hh"
+#include "nurbs_topology_edit.hh"
 #include "testing/testing.h"
 #include "SOL_geometry.hh"
+#include "SOL_spline.hh"
 
 namespace blender::bke::nurbs::tests {
 
@@ -56,6 +60,129 @@ class NurbsTopologyEditTest : public BlenderGTestBase {
     BlenderGTestBase::TearDown();
   }
 };
+
+TEST_F(NurbsTopologyEditTest, RechartLegacySphericalTriangle)
+{
+  OwnedGeometry source(MEM_new<NurbsGeometry>(__func__));
+  const std::array axes{double3(1, 0, 0), double3(0, 1, 0), double3(0, 0, 1)};
+  auto cap = rational_octant_surface({}, axes, 1e-9);
+  ASSERT_TRUE(cap);
+  auto *surface = cap->surface.release();
+  surface->id = source->next_id++;
+  BLI_addtail(&source->surfaces, surface);
+  auto *face = MEM_new<NurbsTopologyFace>(__func__);
+  face->id = source->next_id++;
+  face->surface_id = surface->id;
+  face->material_index = 3;
+  BLI_addtail(&source->faces, face);
+  auto *loop = MEM_new<NurbsTopologyLoop>(__func__);
+  loop->id = source->next_id++;
+  BLI_addtail(&face->loops, loop);
+
+  const auto *a = add_vertex(*source, axes[0]);
+  const auto *b = add_vertex(*source, axes[1]);
+  const auto *c = add_vertex(*source, axes[2]);
+  const std::array from{a, b, a}, to{b, c, c};
+  const std::array fixed_axis{1, 0, 0};
+  const std::array fixed_parameter{0., 1., 0.};
+  const std::array start_uv{double3(0, 0, 0), double3(1, 0, 0), double3(0, 0, 0)};
+  const std::array end_uv{double3(1, 0, 0), double3(1, 1, 0), double3(0, 1, 0)};
+  for (int i = 0; i < 3; ++i) {
+    auto profile = surface_isocurve(*surface, fixed_axis[i], fixed_parameter[i], 1e-9);
+    ASSERT_TRUE(profile);
+    auto *spatial = profile->curve.release();
+    spatial->id = source->next_id++;
+    BLI_addtail(&source->curves, spatial);
+    const auto *edge = add_edge(*source, *from[i], *to[i], *spatial);
+    const auto *map = add_linear_curve(*source, start_uv[i], end_uv[i], 2);
+    auto *use = MEM_new<NurbsTopologyEdgeUse>(__func__);
+    use->id = source->next_id++;
+    use->edge_id = edge->id;
+    use->pcurve_id = map->id;
+    use->reversed = i == 2;
+    BLI_addtail(&loop->edge_uses, use);
+  }
+
+  const auto charted = detail::rechart_collapsed_octants(*source, {face->id}, 1e-9);
+  ASSERT_TRUE(charted);
+  const auto index = TopologyIndex::build(*charted);
+  ASSERT_TRUE(index);
+  const auto *result = index->face(face->id);
+  ASSERT_NE(result, nullptr);
+  EXPECT_NE(result->surface_id, surface->id);
+  EXPECT_EQ(result->material_index, face->material_index);
+  EXPECT_EQ(charted->edges.count(), source->edges.count());
+  EXPECT_EQ(face->surface_id, surface->id);
+
+  solid::Model old_chart;
+  old_chart.next_id = solid::Id(charted->next_id);
+  for (const auto &vertex : charted->vertices) {
+    old_chart.vertices.push_back({solid::Id(vertex.id),
+                                  {vertex.position[0], vertex.position[1], vertex.position[2]}});
+  }
+  for (const auto &edge : charted->edges) {
+    old_chart.edges.push_back({solid::Id(edge.id),
+                               solid::Id(edge.curve_id),
+                               {solid::Id(edge.vertex_ids[0]), solid::Id(edge.vertex_ids[1])},
+                               edge.parameter_range[0],
+                               edge.parameter_range[1]});
+  }
+  std::map<int64_t, std::shared_ptr<const solid::Curve>> maps;
+  for (const auto &curve : charted->curves) {
+    if (curve.dimension == 2) {
+      maps.emplace(curve.id, std::make_shared<const solid::Curve>(detail::solid_curve(curve)));
+    }
+    else {
+      old_chart.curves.push_back(detail::solid_curve(curve));
+    }
+  }
+  for (const auto &support : charted->surfaces) {
+    if (support.id == result->surface_id) {
+      EXPECT_EQ(support.texture_projection, NURBS_TEXTURE_CENTERED_TO_OCTANT);
+      EXPECT_EQ(surface_texture_domain(support), surface_texture_domain(*surface));
+      old_chart.surfaces.push_back(detail::solid_surface(support));
+    }
+  }
+  solid::Face saved_corner{solid::Id(result->id), solid::Id(result->surface_id)};
+  saved_corner.orientation = result->orientation;
+  const auto &old_loop = *static_cast<const NurbsTopologyLoop *>(result->loops.first);
+  for (const auto &use : old_loop.edge_uses) {
+    saved_corner.outer.push_back(
+        {solid::Id(use.edge_id), bool(use.reversed), maps.at(use.pcurve_id), use.tolerance});
+  }
+  old_chart.faces.push_back(saved_corner);
+  ASSERT_TRUE(solid::validate_source(old_chart));
+  const auto saved_bytes = solid::encode(old_chart, {});
+  solid::Model repaired;
+  ASSERT_TRUE(rechart_legacy_solid_round_corners(old_chart, repaired));
+  EXPECT_EQ(solid::encode(old_chart, {}), saved_bytes);
+  ASSERT_TRUE(solid::validate_source(repaired));
+  ASSERT_EQ(repaired.faces.size(), 1);
+  EXPECT_EQ(repaired.faces[0].id, saved_corner.id);
+  EXPECT_EQ(repaired.faces[0].orientation, saved_corner.orientation);
+  EXPECT_NE(repaired.faces[0].surface, saved_corner.surface);
+  ASSERT_EQ(repaired.faces[0].outer.size(), saved_corner.outer.size());
+  for (const size_t i : IndexRange(saved_corner.outer.size())) {
+    EXPECT_EQ(repaired.faces[0].outer[i].edge, saved_corner.outer[i].edge);
+    EXPECT_EQ(repaired.faces[0].outer[i].reversed, saved_corner.outer[i].reversed);
+  }
+  ASSERT_EQ(repaired.curves.size(), old_chart.curves.size());
+  for (const size_t i : IndexRange(old_chart.curves.size())) {
+    EXPECT_EQ(repaired.curves[i].id, old_chart.curves[i].id);
+    EXPECT_EQ(repaired.curves[i].spline, old_chart.curves[i].spline);
+  }
+  solid::Model untouched;
+  EXPECT_FALSE(rechart_legacy_solid_round_corners(repaired, untouched));
+  auto altered = std::make_shared<solid::RationalBSplineSurface>(*old_chart.surfaces[0].spline);
+  altered->poles[4].z += .01;
+  old_chart.surfaces[0].spline = std::move(altered);
+  EXPECT_FALSE(rechart_legacy_solid_round_corners(old_chart, untouched));
+
+  // A changed interior pole can keep all three boundaries. The full
+  // coefficient proof must still reject this as an old octant.
+  surface->points[4].position[2] += .01;
+  EXPECT_FALSE(detail::rechart_collapsed_octants(*source, {face->id}, 1e-9));
+}
 
 static OwnedGeometry planar_grid(const int nx,
                                  const int ny,

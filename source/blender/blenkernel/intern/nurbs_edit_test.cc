@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -34,10 +35,12 @@
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_mesh.hh"
+#include "BKE_nurbs_boolean.hh"
 #include "BKE_nurbs_construct.hh"
 #include "BKE_nurbs_edit.hh"
 #include "BKE_nurbs_evaluate.hh"
 #include "BKE_nurbs_legacy_edit.hh"
+#include "BKE_nurbs_topology.hh"
 #include "BKE_nurbs_transform.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
@@ -58,6 +61,7 @@
 #include "ED_undo.hh"
 #include "ED_util.hh"
 
+#include "SOL_boolean.hh"
 #include "WM_api.hh"
 
 #include "nurbs_test_geometry.hh"
@@ -926,6 +930,601 @@ TEST_F(NurbsNativeEditTest, EditorDeletionPreservesWireBoundariesAndCounterForOn
   EXPECT_EQ(edit.geometry().next_id, before.geometry().next_id);
 }
 
+TEST_F(NurbsNativeEditTest, ClosedBooleanKeepsMaterialsOnCoplanarSourceFaces)
+{
+  std::string error;
+  const OwnedGeometry sheet = make_planar_sheet();
+  ASSERT_NE(sheet, nullptr);
+  const int64_t sheet_face = static_cast<const NurbsTopologyFace *>(sheet->faces.first)->id;
+  const auto box = extrude_components(*sheet, {{}, {}, {sheet_face}}, {0, 0, 2}, 0, &error);
+  ASSERT_TRUE(box) << error;
+  Vector<int64_t> first_faces;
+  for (const NurbsTopologyFace &face : box->geometry->faces) {
+    first_faces.append(face.id);
+  }
+  auto copy = duplicate_components(*box->geometry, {{}, {}, first_faces}, &error);
+  ASSERT_TRUE(copy) << error;
+  Vector<int64_t> second_faces, second_vertices;
+  for (const int64_t id : first_faces) {
+    second_faces.append(copy->source_to_copy.lookup(id));
+  }
+  for (const NurbsTopologyVertex &vertex : box->geometry->vertices) {
+    second_vertices.append(copy->source_to_copy.lookup(vertex.id));
+  }
+  for (NurbsTopologyFace &face : copy->geometry->faces) {
+    face.material_index = second_faces.contains(face.id) ? 1 : 0;
+  }
+  const auto apart = translate_vertices(*copy->geometry, second_vertices, {3, 0, 0}, 0, &error);
+  ASSERT_TRUE(apart) << error;
+  const auto united = boolean_solid_components(*apart->geometry,
+                                               {first_faces, 1},
+                                               {second_faces, 1},
+                                               solid::BooleanOperation::Union,
+                                               false,
+                                               &error);
+  ASSERT_TRUE(united) << error;
+  ASSERT_EQ(united->faces.size(), 12);
+  const auto topology = TopologyIndex::build(*united->geometry, &error);
+  ASSERT_TRUE(topology) << error;
+  for (const NurbsTopologyFace &face : united->geometry->faces) {
+    const auto *loop = static_cast<const NurbsTopologyLoop *>(face.loops.first);
+    const auto *boundary = static_cast<const NurbsTopologyEdgeUse *>(loop->edge_uses.first);
+    const auto *edge = topology->edge(boundary->edge_id);
+    EXPECT_EQ(face.material_index, topology->vertex(edge->vertex_ids[0])->position[0] > 1.5);
+  }
+
+  const auto overlap = translate_vertices(*copy->geometry, second_vertices, {1, .5, 0}, 0, &error);
+  ASSERT_TRUE(overlap) << error;
+  const auto cut = boolean_solid_components(*overlap->geometry,
+                                            {first_faces, 1},
+                                            {second_faces, 1},
+                                            solid::BooleanOperation::Subtract,
+                                            false,
+                                            &error);
+  ASSERT_TRUE(cut) << error;
+  int cutter_faces = 0;
+  for (const NurbsTopologyFace &face : cut->geometry->faces) {
+    cutter_faces += face.material_index == 1;
+  }
+  EXPECT_EQ(cutter_faces, 2);
+}
+
+TEST_F(NurbsNativeEditTest, DisplayAndRejoinBooleanOnWarpedBilinearFace)
+{
+  std::string error;
+  const OwnedGeometry sheet = make_planar_sheet();
+  ASSERT_NE(sheet, nullptr);
+  const int64_t sheet_face = static_cast<const NurbsTopologyFace *>(sheet->faces.first)->id;
+  const auto box = extrude_components(*sheet, {{}, {}, {sheet_face}}, {0, 0, 2}, 0, &error);
+  ASSERT_TRUE(box) << error;
+  int64_t corner = 0;
+  for (const NurbsTopologyVertex &vertex : box->geometry->vertices) {
+    if (double3(vertex.position) == double3(1, 1, 2)) {
+      corner = vertex.id;
+    }
+  }
+  ASSERT_NE(corner, 0);
+  auto warped = translate_vertices(*box->geometry, {corner}, {0, 0, 1}, 0, &error);
+  ASSERT_TRUE(warped) << error;
+  Vector<int64_t> target_faces, cutter_faces;
+  for (const NurbsTopologyFace &face : warped->geometry->faces) {
+    target_faces.append(face.id);
+  }
+  const auto *a = add_vertex(*warped->geometry, {-2, -2, 2.25});
+  const auto *b = add_vertex(*warped->geometry, {2, -2, 2.25});
+  const auto *line = add_linear_curve(
+      *warped->geometry, double3(a->position), double3(b->position), 3);
+  const int64_t wire = add_edge(*warped->geometry, *a, *b, *line)->id;
+  const auto slab = extrude_edges(*warped->geometry, {wire}, {0, 4, 0}, 0, &error);
+  ASSERT_TRUE(slab) << error;
+  const int64_t slab_face = slab->edge_to_face.lookup(wire);
+  const auto operands = extrude_components(
+      *slab->geometry, {{}, {}, {slab_face}}, {0, 0, 2}, 0, &error);
+  ASSERT_TRUE(operands) << error;
+  for (const NurbsTopologyFace &face : operands->geometry->faces) {
+    if (!target_faces.contains(face.id)) {
+      cutter_faces.append(face.id);
+    }
+  }
+  const auto result = boolean_solid_components(*operands->geometry,
+                                               {target_faces, 1},
+                                               {cutter_faces, 1},
+                                               solid::BooleanOperation::Intersect,
+                                               false,
+                                               &error);
+  ASSERT_TRUE(result) << error;
+  auto options = preview_options();
+  options.boundary.segments_per_span = 32;
+  options.interior_subdivisions = 32;
+  const auto measure_volume = [&](const NurbsGeometry &geometry) -> std::optional<double> {
+    const auto preview = tessellate_surfaces(geometry, options, &error);
+    if (!preview) {
+      return std::nullopt;
+    }
+    double volume = 0;
+    for (const SurfacePreviewTriangle &triangle : preview->triangles) {
+      const double3 a = preview->position(triangle.points[0]);
+      const double3 b = preview->position(triangle.points[1]);
+      const double3 c = preview->position(triangle.points[2]);
+      volume += math::dot(a, math::cross(b, c)) / 6;
+    }
+    return volume;
+  };
+  const auto volume = measure_volume(*result->geometry);
+  ASSERT_TRUE(volume) << error;
+  // Integrate z=2+uv above the cutter at z=2.25 over u,v in [0,1].
+  EXPECT_NEAR(*volume, .1875 + .125 * std::log(4.0), .001);
+
+  const auto split_and_rejoin = [&](const NurbsGeometry &geometry)
+      -> std::optional<TopologyEditResult> {
+    const auto split = split_solid_components(
+        geometry, {target_faces, 1}, {cutter_faces, 1}, false, &error);
+    if (!split || split->faces.is_empty()) {
+      return std::nullopt;
+    }
+    const int64_t seed = split->faces.first();
+    const auto first_piece = find_linked_components(
+        *split->geometry, {{}, {}, {seed}}, LinkedConnectivity::FaceBoundaries, &error);
+    if (!first_piece) {
+      return std::nullopt;
+    }
+    Vector<int64_t> second_piece;
+    for (const int64_t id : split->faces) {
+      if (!first_piece->faces.contains(id)) {
+        second_piece.append(id);
+      }
+    }
+    return boolean_solid_components(*split->geometry,
+                                    {first_piece->faces, 1},
+                                    {second_piece, 1},
+                                    solid::BooleanOperation::Union,
+                                    false,
+                                    &error);
+  };
+  const auto joined = split_and_rejoin(*operands->geometry);
+  ASSERT_TRUE(joined) << error;
+  const auto joined_volume = measure_volume(*joined->geometry);
+  ASSERT_TRUE(joined_volume) << error;
+  EXPECT_NEAR(*joined_volume, 9.0, .001);
+
+  // The tall side is geometrically flat but has a non-affine parameterization.
+  const NurbsSurfaceGeometry *wall = nullptr;
+  for (const NurbsSurfaceGeometry &surface : warped->geometry->surfaces) {
+    const Span points(surface.points, surface.points_num);
+    if (points.size() == 4 &&
+        std::ranges::all_of(points, [](const auto &point) { return point.position[0] == 1; }) &&
+        std::ranges::any_of(points, [](const auto &point) { return point.position[2] == 3; }))
+    {
+      wall = &surface;
+      break;
+    }
+  }
+  ASSERT_NE(wall, nullptr);
+  bool kept_chart = false;
+  for (const NurbsSurfaceGeometry &surface : joined->geometry->surfaces) {
+    kept_chart |= surface.points_num == wall->points_num && surface.order_u == wall->order_u &&
+                  surface.order_v == wall->order_v &&
+                  std::memcmp(surface.points, wall->points, 4 * sizeof(NurbsControlPoint)) == 0;
+  }
+  EXPECT_TRUE(kept_chart);
+
+  auto shear = double4x4::identity();
+  shear[2][0] = .25;
+  shear[0][1] = -.5;
+  const auto transformed = transform_geometry(*operands->geometry, shear, 0, &error);
+  ASSERT_TRUE(transformed) << error;
+  const auto sheared_join = split_and_rejoin(*transformed->geometry);
+  ASSERT_TRUE(sheared_join) << error;
+  const auto sheared_volume = measure_volume(*sheared_join->geometry);
+  ASSERT_TRUE(sheared_volume) << error;
+  EXPECT_NEAR(*sheared_volume, 9.0, .001);
+}
+
+TEST_F(NurbsNativeEditTest, BooleanBetweenWarpedBodiesWithShiftedCharts)
+{
+  std::string error;
+  const auto sheet = make_planar_sheet();
+  ASSERT_NE(sheet, nullptr);
+  const int64_t sheet_face = static_cast<const NurbsTopologyFace *>(sheet->faces.first)->id;
+  auto box = extrude_components(*sheet, {{}, {}, {sheet_face}}, {0, 0, 2}, 0, &error);
+  ASSERT_TRUE(box) << error;
+  const auto corner = [](const NurbsGeometry &geometry, double3 position) -> int64_t {
+    for (const NurbsTopologyVertex &vertex : geometry.vertices) {
+      if (double3(vertex.position) == position) {
+        return vertex.id;
+      }
+    }
+    return 0;
+  };
+  const int64_t corner_a = corner(*box->geometry, {1, 1, 2});
+  ASSERT_NE(corner_a, 0);
+  auto first = translate_vertices(*box->geometry, {corner_a}, {0, 0, 1}, 0, &error);
+  ASSERT_TRUE(first) << error;
+  Vector<int64_t> first_faces, second_faces;
+  for (const NurbsTopologyFace &face : first->geometry->faces) {
+    first_faces.append(face.id);
+  }
+
+  const auto *left = add_vertex(*first->geometry, {-.5, -1, 0});
+  const auto *right = add_vertex(*first->geometry, {1.5, -1, 0});
+  const auto *line = add_linear_curve(
+      *first->geometry, double3(left->position), double3(right->position), 3);
+  const int64_t wire = add_edge(*first->geometry, *left, *right, *line)->id;
+  const auto base = extrude_edges(*first->geometry, {wire}, {0, 2, 0}, 0, &error);
+  ASSERT_TRUE(base) << error;
+  const int64_t base_face = base->edge_to_face.lookup(wire);
+  const auto second = extrude_components(*base->geometry, {{}, {}, {base_face}}, {0, 0, 2}, 0, &error);
+  ASSERT_TRUE(second) << error;
+  const int64_t corner_b = corner(*second->geometry, {-.5, 1, 2});
+  ASSERT_NE(corner_b, 0);
+  const auto operands = translate_vertices(*second->geometry, {corner_b}, {0, 0, 1}, 0, &error);
+  ASSERT_TRUE(operands) << error;
+  for (const NurbsTopologyFace &face : operands->geometry->faces) {
+    if (!first_faces.contains(face.id)) {
+      second_faces.append(face.id);
+    }
+  }
+  ASSERT_EQ(first_faces.size(), 6);
+  ASSERT_EQ(second_faces.size(), 6);
+
+  auto options = preview_options();
+  options.boundary.segments_per_span = 32;
+  options.interior_subdivisions = 32;
+  const auto check_volume = [&](const NurbsGeometry &geometry, double expected) {
+    const auto preview = tessellate_surfaces(geometry, options, &error);
+    ASSERT_TRUE(preview) << error;
+    double volume = 0;
+    for (const SurfacePreviewTriangle &triangle : preview->triangles) {
+      const double3 a = preview->position(triangle.points[0]);
+      const double3 b = preview->position(triangle.points[1]);
+      const double3 c = preview->position(triangle.points[2]);
+      volume += math::dot(a, math::cross(b, c)) / 6;
+    }
+    EXPECT_NEAR(volume, expected, .001);
+  };
+  const auto check_wall_charts = [&](const NurbsGeometry &geometry) {
+    int preserved = 0;
+    for (const NurbsSurfaceGeometry &source : operands->geometry->surfaces) {
+      const Span points(source.points, source.points_num);
+      if (points.size() != 4 ||
+          !std::ranges::all_of(points, [](const auto &point) { return point.position[1] == 1; }) ||
+          !std::ranges::any_of(points, [](const auto &point) { return point.position[2] == 3; }))
+      {
+        continue;
+      }
+      for (const NurbsSurfaceGeometry &surface : geometry.surfaces) {
+        if (surface.points_num == source.points_num && surface.order_u == source.order_u &&
+            surface.order_v == source.order_v &&
+            std::memcmp(surface.points, source.points, 4 * sizeof(NurbsControlPoint)) == 0)
+        {
+          ++preserved;
+          break;
+        }
+      }
+    }
+    EXPECT_EQ(preserved, 2);
+  };
+
+  // On the common footprint, integrate the lower of the two bilinear roofs.
+  // They switch at x = .25 and share the rim at y = -1.
+  constexpr double overlap = 6.65625;
+  using Operation = solid::BooleanOperation;
+  for (const auto &[operation, expected] : {std::pair{Operation::Intersect, overlap},
+                                           std::pair{Operation::Subtract, 9 - overlap},
+                                           std::pair{Operation::Union, 18 - overlap}})
+  {
+    SCOPED_TRACE(int(operation));
+    const auto result = boolean_solid_components(
+        *operands->geometry, {first_faces, 1}, {second_faces, 1}, operation, false, &error);
+    ASSERT_TRUE(result) << error;
+    check_volume(*result->geometry, expected);
+    if (operation == Operation::Union) {
+      check_wall_charts(*result->geometry);
+    }
+  }
+  const auto split = split_solid_components(
+      *operands->geometry, {first_faces, 1}, {second_faces, 1}, false, &error);
+  ASSERT_TRUE(split) << error;
+  check_volume(*split->geometry, 9);
+
+  Vector<LinkedComponents, 3> pieces;
+  Set<int64_t> assigned_faces;
+  for (const int64_t face : split->faces) {
+    if (assigned_faces.contains(face)) {
+      continue;
+    }
+    auto piece = find_linked_components(
+        *split->geometry, {{}, {}, {face}}, LinkedConnectivity::FaceBoundaries, &error);
+    ASSERT_TRUE(piece) << error;
+    assigned_faces.add_multiple(piece->faces);
+    pieces.append(std::move(*piece));
+  }
+  ASSERT_EQ(pieces.size(), 3);
+  const auto pair = boolean_solid_components(
+      *split->geometry, {pieces[0].faces, 1}, {pieces[2].faces, 1}, Operation::Union, false, &error);
+  ASSERT_TRUE(pair) << error;
+  const auto rejoined = boolean_solid_components(
+      *pair->geometry, {pair->faces, 1}, {pieces[1].faces, 1}, Operation::Union, false, &error);
+  ASSERT_TRUE(rejoined) << error;
+  ASSERT_FALSE(rejoined->faces.is_empty());
+  const int64_t seed = rejoined->faces.first();
+  const auto joined_piece = find_linked_components(
+      *rejoined->geometry, {{}, {}, {seed}}, LinkedConnectivity::FaceBoundaries, &error);
+  ASSERT_TRUE(joined_piece) << error;
+  EXPECT_EQ(joined_piece->faces.size(), rejoined->faces.size());
+  check_volume(*rejoined->geometry, 9);
+
+  for (const float angle : {27.f, 90.f}) {
+    SCOPED_TRACE(angle);
+    const double sin_angle = std::sin(DEG2RADF(angle));
+    const double cos_angle = std::cos(DEG2RADF(angle));
+    double4x4 matrix = double4x4::identity();
+    matrix[0][0] = matrix[2][2] = cos_angle;
+    matrix[0][2] = -sin_angle;
+    matrix[2][0] = sin_angle;
+    const double3 center{.25, 0, 1.5};
+    matrix.location() = center - double3{cos_angle * center.x + sin_angle * center.z,
+                                         center.y,
+                                         -sin_angle * center.x + cos_angle * center.z};
+    Vector<VertexTransform> transforms;
+    for (const NurbsTopologyVertex &vertex : operands->geometry->vertices) {
+      transforms.append({vertex.id, matrix});
+    }
+    const auto rotated = transform_vertices(*operands->geometry, transforms, 1e-12, &error);
+    ASSERT_TRUE(rotated) << error;
+    const auto rotated_union = boolean_solid_components(
+        *rotated->geometry, {first_faces, 1}, {second_faces, 1}, Operation::Union, false, &error);
+    ASSERT_TRUE(rotated_union) << error;
+    check_volume(*rotated_union->geometry, 18 - overlap);
+  }
+
+  // Only the second body changes. Its side wall now needs an inverse map
+  // for a curved rim, and the two roofs no longer have aligned UV axes.
+  double4x4 shear = double4x4::identity();
+  shear[1][0] = .25;
+  shear[3][1] = .5;
+  Vector<VertexTransform> transforms;
+  for (const NurbsTopologyVertex &vertex : operands->geometry->vertices) {
+    if (vertex.position[0] == -.5 || vertex.position[0] == 1.5) {
+      transforms.append({vertex.id, shear});
+    }
+  }
+  ASSERT_EQ(transforms.size(), 8);
+  const auto sheared = transform_vertices(*operands->geometry, transforms, 0, &error);
+  ASSERT_TRUE(sheared) << error;
+  // Match the editor's sampling for a Surface Resolution of 32.
+  options.boundary.segments_per_span = 63;
+  options.interior_subdivisions = 63;
+  // Integrate the lesser roof height over y in [-.5, 1], x in [y/4-.625, 1].
+  // The overlap's dividing curve x(y) crosses the left edge at (11-sqrt(161))/4.
+  constexpr double sheared_overlap = 5.1324219751297075;
+  for (const auto &[operation, expected] : {std::pair{Operation::Intersect, sheared_overlap},
+                                           std::pair{Operation::Subtract, 9 - sheared_overlap},
+                                           std::pair{Operation::Union, 18 - sheared_overlap}})
+  {
+    SCOPED_TRACE(int(operation));
+    const auto result = boolean_solid_components(
+        *sheared->geometry, {first_faces, 1}, {second_faces, 1}, operation, false, &error);
+    ASSERT_TRUE(result) << error;
+    check_volume(*result->geometry, expected);
+  }
+  const auto check_split_rejoin = [&](const NurbsGeometry &source, bool recut = false) {
+    const auto split = split_solid_components(
+        source, {first_faces, 1}, {second_faces, 1}, false, &error);
+    ASSERT_TRUE(split) << error;
+    check_volume(*split->geometry, 9);
+    ASSERT_FALSE(split->faces.is_empty());
+    const auto linked_piece = [&](const NurbsGeometry &geometry, int64_t seed) {
+      return find_linked_components(
+          geometry, {{}, {}, {seed}}, LinkedConnectivity::FaceBoundaries, &error);
+    };
+    const auto first_piece = linked_piece(*split->geometry, split->faces.first());
+    ASSERT_TRUE(first_piece) << error;
+    const Set<int64_t> first_piece_faces(first_piece->faces);
+    Vector<int64_t> second_piece_faces;
+    for (const int64_t face : split->faces) {
+      if (!first_piece_faces.contains(face)) {
+        second_piece_faces.append(face);
+      }
+    }
+    ASSERT_FALSE(second_piece_faces.is_empty());
+    const auto rejoined = boolean_solid_components(
+        *split->geometry, {first_piece->faces, 1}, {second_piece_faces, 1}, Operation::Union, false,
+        &error);
+    ASSERT_TRUE(rejoined) << error;
+    ASSERT_FALSE(rejoined->faces.is_empty());
+    const auto complete_piece = linked_piece(*rejoined->geometry, rejoined->faces.first());
+    ASSERT_TRUE(complete_piece) << error;
+    EXPECT_EQ(complete_piece->faces.size(), rejoined->faces.size());
+    check_volume(*rejoined->geometry, 9);
+    if (!recut) {
+      return;
+    }
+
+    double4x4 translation = double4x4::identity();
+    translation.location() = double3{.125, .375, .25};
+    {
+      SCOPED_TRACE("Round recut through both saved side-wall rims");
+      auto round_stock = transform_geometry(*rejoined->geometry, translation, 1e-12, &error);
+      ASSERT_TRUE(round_stock) << error;
+      auto circle = circular_arc({0, 0, 0}, {1, 0, 0}, {0, 0, 1}, 2 * M_PI, &error);
+      ASSERT_TRUE(circle) << error;
+      NurbsGeometry &geometry = *round_stock->geometry;
+      constexpr double radius = .25;
+      const double3 center{.625, 1.375, 2.375};
+      for (int i = 0; i < circle->points_num; ++i) {
+        const double3 p(circle->points[i].position);
+        const double3 q = center + double3{-radius * p.y, radius * p.x, 0};
+        std::copy_n(&q.x, 3, circle->points[i].position);
+      }
+      circle->id = geometry.next_id++;
+      const NurbsCurveGeometry &outline = *circle;
+      BLI_addtail(&geometry.curves, circle.release());
+      constexpr int segments = 32;
+      std::array<const NurbsTopologyVertex *, segments> points;
+      std::array<double, segments + 1> parameters;
+      for (int i = 0; i < segments; ++i) {
+        const double angle = 2 * M_PI * i / segments;
+        const int quarter = i / (segments / 4);
+        const double local = angle - quarter * (M_PI / 2);
+        const double sine = std::sin(local / 2);
+        parameters[i] = (quarter + sine / (sine + std::sin((M_PI / 2 - local) / 2))) / 4;
+        const auto sample = evaluate_curve(outline, parameters[i], &error);
+        ASSERT_TRUE(sample) << error;
+        points[i] = add_vertex(geometry, sample->position);
+      }
+      parameters.back() = 1;
+      Vector<int64_t> edges;
+      for (int i = 0; i < segments; ++i) {
+        NurbsTopologyEdge &edge = *add_edge(geometry, *points[i], *points[(i + 1) % segments], outline);
+        edge.parameter_range[0] = parameters[i];
+        edge.parameter_range[1] = parameters[i + 1];
+        edges.append(edge.id);
+      }
+      const auto profile = fill_components(geometry, {{}, edges, {}}, &error);
+      ASSERT_TRUE(profile) << error;
+      ASSERT_EQ(profile->created_faces.size(), 1);
+      const auto cutter = extrude_components(*profile->geometry, {{}, {}, profile->created_faces},
+                                              {0, 0, 1}, 0, &error);
+      ASSERT_TRUE(cutter) << error;
+      const Set<int64_t> stock_faces(rejoined->faces);
+      Vector<int64_t> cutter_faces;
+      for (const NurbsTopologyFace &face : cutter->geometry->faces) {
+        if (!stock_faces.contains(face.id)) {
+          cutter_faces.append(face.id);
+        }
+      }
+      ASSERT_EQ(cutter_faces.size(), segments + 2);
+      const auto cut = boolean_solid_components(*cutter->geometry, {rejoined->faces, 1},
+                                                {cutter_faces, 1}, Operation::Intersect, false,
+                                                &error);
+      ASSERT_TRUE(cut) << error;
+      ASSERT_FALSE(cut->faces.is_empty());
+      // Integrate the moved bilinear roof over the half disk inside y <= 1.375.
+      const double overlap = .625 * M_PI * radius * radius / 2 - .25 * radius * radius * radius;
+      check_volume(*cut->geometry, overlap);
+
+      const auto split = split_solid_components(
+          *cutter->geometry, {rejoined->faces, 1}, {cutter_faces, 1}, false, &error);
+      ASSERT_TRUE(split) << error;
+      ASSERT_FALSE(split->faces.is_empty());
+      const auto first = linked_piece(*split->geometry, split->faces.first());
+      ASSERT_TRUE(first) << error;
+      const Set<int64_t> assigned(first->faces);
+      const auto second_seed = std::ranges::find_if(
+          split->faces, [&](int64_t face) { return !assigned.contains(face); });
+      ASSERT_NE(second_seed, split->faces.end());
+      const auto second = linked_piece(*split->geometry, *second_seed);
+      ASSERT_TRUE(second) << error;
+      ASSERT_EQ(first->faces.size() + second->faces.size(), split->faces.size());
+      const auto joined = boolean_solid_components(*split->geometry, {first->faces, 1},
+                                                    {second->faces, 1}, Operation::Union, false,
+                                                    &error);
+      ASSERT_TRUE(joined) << error;
+      ASSERT_FALSE(joined->faces.is_empty());
+      const auto whole = linked_piece(*joined->geometry, joined->faces.first());
+      ASSERT_TRUE(whole) << error;
+      EXPECT_EQ(whole->faces.size(), joined->faces.size());
+      check_volume(*joined->geometry, 9);
+    }
+    auto moved = transform_geometry(*rejoined->geometry, translation, 1e-12, &error);
+    ASSERT_TRUE(moved) << error;
+    const auto *left = add_vertex(*moved->geometry, {-4, -4, 2.375});
+    const auto *right = add_vertex(*moved->geometry, {4, -4, 2.375});
+    const auto *line = add_linear_curve(
+        *moved->geometry, double3(left->position), double3(right->position), 3);
+    const int64_t wire = add_edge(*moved->geometry, *left, *right, *line)->id;
+    const auto slab = extrude_edges(*moved->geometry, {wire}, {0, 8, 0}, 0, &error);
+    ASSERT_TRUE(slab) << error;
+    const int64_t slab_face = slab->edge_to_face.lookup(wire);
+    const auto recut_operands = extrude_components(
+        *slab->geometry, {{}, {}, {slab_face}}, {0, 0, 2}, 0, &error);
+    ASSERT_TRUE(recut_operands) << error;
+    const Set<int64_t> rejoined_faces(rejoined->faces);
+    Vector<int64_t> slab_faces;
+    for (const NurbsTopologyFace &face : recut_operands->geometry->faces) {
+      if (!rejoined_faces.contains(face.id)) {
+        slab_faces.append(face.id);
+      }
+    }
+    ASSERT_EQ(slab_faces.size(), 6);
+    // Integrate max(uv - .125, 0) over u,v in [0,1] on the moved roof.
+    constexpr double height = .125;
+    const double overlap = (1 - height * height) - 4 * height * (1 - height) +
+                           2 * height * height * std::log(1 / height);
+    for (const auto &[operation, expected] : {std::pair{Operation::Intersect, overlap},
+                                             std::pair{Operation::Subtract, 9 - overlap},
+                                             std::pair{Operation::Union, 137 - overlap}})
+    {
+      SCOPED_TRACE(int(operation));
+      const auto recut_result = boolean_solid_components(
+          *recut_operands->geometry, {rejoined->faces, 1}, {slab_faces, 1}, operation, false, &error);
+      ASSERT_TRUE(recut_result) << error;
+      ASSERT_FALSE(recut_result->faces.is_empty());
+      const auto recut_piece = linked_piece(*recut_result->geometry, recut_result->faces.first());
+      ASSERT_TRUE(recut_piece) << error;
+      EXPECT_EQ(recut_piece->faces.size(), recut_result->faces.size());
+      check_volume(*recut_result->geometry, expected);
+    }
+  };
+  {
+    SCOPED_TRACE("Sheared split and rejoin");
+    check_split_rejoin(*sheared->geometry);
+  }
+
+  // Rotate the second body independently about its vertical axis. The
+  // roof cut ends where both chart borders meet at a nonrepresentable point.
+  constexpr float angle = .47123889803846897f;
+  const double sine = std::sin(angle), cosine = std::cos(angle);
+  double4x4 yaw = double4x4::identity();
+  yaw[0][0] = yaw[1][1] = cosine;
+  yaw[0][1] = sine;
+  yaw[1][0] = -sine;
+  yaw[3][0] = .5 * (1 - cosine);
+  yaw[3][1] = -.5 * sine;
+  for (VertexTransform &transform : transforms) {
+    transform.matrix = yaw;
+  }
+  const auto turned = transform_vertices(*operands->geometry, transforms, 1e-12, &error);
+  ASSERT_TRUE(turned) << error;
+  // Integrating the lesser roof height across the intersecting footprints.
+  constexpr double turned_overlap = 6.2151311632600965;
+  const double turned_volume = 9 * (cosine * cosine + sine * sine);
+  for (const auto &[operation, expected] : {std::pair{Operation::Intersect, turned_overlap},
+                                           std::pair{Operation::Subtract, 9 - turned_overlap},
+                                           std::pair{Operation::Union,
+                                                     9 + turned_volume - turned_overlap}})
+  {
+    SCOPED_TRACE(int(operation));
+    const auto result = boolean_solid_components(
+        *turned->geometry, {first_faces, 1}, {second_faces, 1}, operation, false, &error);
+    ASSERT_TRUE(result) << error;
+    check_volume(*result->geometry, expected);
+  }
+  {
+    SCOPED_TRACE("Yawed split and rejoin");
+    check_split_rejoin(*turned->geometry);
+  }
+
+  // A tilt changes the preferred classification ray of only one roof.
+  constexpr float tilt_angle = .3839724354387525f;
+  const double tilt_sine = std::sin(tilt_angle), tilt_cosine = std::cos(tilt_angle);
+  double4x4 tilt = double4x4::identity();
+  tilt[0][0] = tilt[2][2] = tilt_cosine;
+  tilt[0][2] = -tilt_sine;
+  tilt[2][0] = tilt_sine;
+  tilt.location() = double3{.125, .25, .125};
+  for (VertexTransform &transform : transforms) {
+    transform.matrix = tilt;
+  }
+  const auto tilted = transform_vertices(*operands->geometry, transforms, 1e-12, &error);
+  ASSERT_TRUE(tilted) << error;
+  {
+    SCOPED_TRACE("Tilted split, rejoin and recut");
+    check_split_rejoin(*tilted->geometry, true);
+  }
+}
+
 TEST_F(NurbsNativeEditTest, EditorExtrusionAndDeletionRejectInvalidRequestsWithoutDirtying)
 {
   Main *bmain = BKE_main_new();
@@ -1638,6 +2237,80 @@ TEST_F(NurbsNativeEditTest, TaggedModeEntryPreservesSourceAndInstallsOneAuthorit
   const auto stored = selection_from_storage(curve->nurbs_geometry->stored_selection);
   ASSERT_TRUE(stored.has_value());
   EXPECT_EQ(stored->mode, SelectionMode::Edge);
+}
+
+TEST_F(NurbsNativeEditTest, RegularSurfaceEntryRetainsWeightedUnclampedSpline)
+{
+  Main *bmain = BKE_main_new();
+  BLI_SCOPED_DEFER([&]() { BKE_main_free(bmain); });
+  Curve *curve = BKE_curve_add(bmain, "Regular rational patch", OB_SURF);
+  Nurb *nurb = MEM_new<Nurb>(__func__);
+  nurb->type = CU_NURBS;
+  nurb->flag = CU_SMOOTH;
+  nurb->pntsu = nurb->pntsv = nurb->orderu = nurb->orderv = 4;
+  nurb->mat_nr = 2;
+  nurb->bp = MEM_new_array<BPoint>(16, __func__);
+  for (int j = 0; j < 4; ++j) {
+    for (int i = 0; i < 4; ++i) {
+      BPoint &point = nurb->bp[4 * j + i];
+      point.vec[0] = float(i) - 1.5f;
+      point.vec[1] = float(j) - 1.5f;
+      point.vec[2] = i > 0 && i < 3 && j > 0 && j < 3 ? .5f : 0.0f;
+      point.vec[3] = 1.0f + .125f * float((7 * i + 3 * j) % 5);
+    }
+  }
+  nurb->bp[5].f1 = SELECT;
+  BKE_nurb_knot_calc_u(nurb);
+  BKE_nurb_knot_calc_v(nurb);
+  BLI_addtail(&curve->nurb, nurb);
+  curve->editnurb = MEM_new<EditNurb>(__func__);
+  BKE_nurbList_duplicate(&curve->editnurb->nurbs, &curve->nurb);
+  curve->actnu = 0;
+  curve->actvert = 5;
+
+  std::string error;
+  auto prepared = curve_edit_prepare_tagged(
+      *curve, SelectionMode::Face, &error, /*allow_regular_surfaces=*/true);
+  ASSERT_TRUE(prepared) << error;
+  EXPECT_EQ(curve->nurbs_geometry, nullptr);
+  const NurbsGeometry &geometry = prepared->edit->geometry();
+  ASSERT_EQ(geometry.surfaces.count(), 1);
+  ASSERT_EQ(geometry.faces.count(), 1);
+  EXPECT_EQ(geometry.edges.count(), 4);
+  const auto &face = *static_cast<const NurbsTopologyFace *>(geometry.faces.first);
+  EXPECT_EQ(face.material_index, 2);
+  const auto selected = prepared->edit->selection();
+  EXPECT_TRUE(selected.faces.contains(face.id));
+  ASSERT_TRUE(selected.active);
+  EXPECT_EQ(selected.active->id, face.id);
+  const auto &support = *static_cast<const NurbsSurfaceGeometry *>(geometry.surfaces.first);
+  for (int i = 0; i < 8; ++i) {
+    EXPECT_EQ(support.knots_u[i], nurb->knotsu[i]);
+    EXPECT_EQ(support.knots_v[i], nurb->knotsv[i]);
+  }
+  for (int i = 0; i < 16; ++i) {
+    for (int axis = 0; axis < 3; ++axis) {
+      EXPECT_EQ(support.points[i].position[axis], nurb->bp[i].vec[axis]);
+    }
+    EXPECT_EQ(support.points[i].weight, nurb->bp[i].vec[3]);
+  }
+
+  // Compare the native evaluator to Blender's legacy surface evaluator at the same parameters.
+  std::array<float, 8 * 8 * 3> legacy{};
+  BKE_nurb_makeFaces(nurb, legacy.data(), 0, 2, 2);
+  for (int u = 0; u < 8; ++u) {
+    for (int v = 0; v < 8; ++v) {
+      const auto point = evaluate_surface(
+          support, {std::lerp(support.knots_u[3], support.knots_u[4], u / 7.0),
+                    std::lerp(support.knots_v[3], support.knots_v[4], v / 7.0)}, &error);
+      ASSERT_TRUE(point) << error;
+      for (int axis = 0; axis < 3; ++axis) {
+        EXPECT_NEAR(point->position[axis], legacy[3 * (8 * u + v) + axis], 4e-6);
+      }
+    }
+  }
+  ASSERT_TRUE(curve_edit_commit_tagged(*curve, std::move(*prepared), &error)) << error;
+  EXPECT_TRUE(curve_validate_source(*curve, &error)) << error;
 }
 
 TEST_F(NurbsNativeEditTest, TaggedModeEntryAllowsEmptySelectionAndRejectsUnmappedAttributes)

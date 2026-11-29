@@ -47,6 +47,16 @@ struct LegacyTopologyEdit {
 /** Whether the complete list belongs to the tagged endpoint/line/patch prototype. */
 bool legacy_topology_source_check(const ListBaseT<Nurb> &source);
 
+/** Untagged finite NURBS surface stock eligible for native source entry. */
+bool legacy_regular_surface_source_check(const ListBaseT<Nurb> &source);
+
+/** Preserve the original rational tensor-product support and construct its finite isocurve
+ * borders, sharing topology across declared periodic seams. A selected legacy control marks
+ * every face of its owning surface for topology selection. */
+std::optional<EditSnapshot> legacy_regular_surface_import_edit(const ListBaseT<Nurb> &source,
+                                                                int active_spline,
+                                                                std::string *r_error = nullptr);
+
 /** Exact source/selection import for component-mode entry. Reject unsupported attributes and
  * mixed source types before dropping any legacy storage. Empty selections are valid.
  */

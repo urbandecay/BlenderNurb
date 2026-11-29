@@ -49,6 +49,8 @@ struct MeshEvaluation {
   double max_float_position_deviation = 0.0;
   /** Index-collapsed boundary segments omitted from the display mesh, retained in source data. */
   int skipped_repeated_point_segments = 0;
+  /** Coincident consecutive samples on a native edge mapped to their shared display point. */
+  Map<int, int> display_edge_sample_aliases;
   /** Computed degenerate source frames; zero custom normals request Blender's display fallback. */
   int undefined_normal_corners = 0;
   /** The UV triangulation came from a matching prior preview; positions were re-evaluated
@@ -85,8 +87,10 @@ SurfacePreviewOptions curve_preview_options(const Curve &curve, bool for_render 
 /**
  * Build a derived float Mesh from an immutable NURBS source. Shares boundary samples by source
  * identity and retains per-triangle face/UV provenance in the accompanying preview. Exactly
- * collinear float triangles are counted and omitted from the Mesh, with an explicit map back to
- * the unchanged double preview. No area epsilon or coordinate welding is used. Rejects float
+ * collinear float triangles can be repaired by flipping an interior preview diagonal within the
+ * same UV region. Remaining collinear triangles are counted and omitted from the Mesh, with an
+ * explicit map back to the double preview. Consecutive samples of one edge can share a display
+ * point at the same float position. Distinct source vertices retain their identities. Rejects float
  * overflow; reports measured float quantization. Derived diagonals are not source topology.
  * The mesh renderer's optimal-display mask keeps U/V wires on rectangular charts and triangle
  * wires on other trims, independently for each source face. Boundary and loose source edges
@@ -110,10 +114,11 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
  * deformations fall back to ordinary evaluation. The caller must use the same preview settings as
  * previous.
  * The independent display_mesh must correspond to previous (its mesh may have been transferred
- * to the renderer). Reject changes in float triangle visibility, undefined source normals and
- * overflow; callers use ordinary evaluation in those cases. Rounded sample transport is only
- * an interactive preview, not a fresh source evaluation or geometric-error certificate. The
- * editor must discard it on confirmation and cancellation. */
+ * to the renderer). Reassemble display connectivity when rounding changes which samples
+ * coincide along an edge. Unsupported changes in display visibility, undefined source normals
+ * and overflow fall back to ordinary evaluation. Rounded sample transport is only an interactive
+ * preview, not a fresh source evaluation or geometric-error certificate. The editor must discard
+ * it on confirmation and cancellation. */
 std::optional<MeshEvaluation> translate_mesh_preview(const ReadSnapshot &source,
                                                      const ObjectEvaluation &previous,
                                                      const Mesh &display_mesh,

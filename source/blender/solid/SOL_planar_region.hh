@@ -10,7 +10,7 @@ namespace blender::solid {
 
 /** Subtract contained, interior-disjoint planar regions from one bounded face.
  * Each region model contains exactly one planar face, with optional holes.
- * All trim curves must be native Line/Conic, and every boundary intersection
+ * Trim curves may be lines, ellipses or rational quadratics. Every boundary intersection
  * must already occur among the supplied vertices. Existing spans are split
  * jointly at those vertices; no new curve intersections are constructed.
  * Analytic interval bounds certify the resulting arrangement and reject

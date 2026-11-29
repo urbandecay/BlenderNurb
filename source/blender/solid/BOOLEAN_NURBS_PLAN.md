@@ -1,5 +1,31 @@
 # Solid and NURBS Boolean analysis and implementation plan
 
+The shared UV boundary-cycle stage is implemented and used by the existing
+native planar Boolean assembler. It preserves native arc identities/intervals,
+follows both sides of partitioned graph arcs, and rejects ambiguous junctions.
+This replaces a separate boundary walk; curved operation coverage is unchanged.
+See `UV_ARRANGEMENT.md` for the input contract and remaining face-splitting work.
+Automatic regular-search checks now include a discovered interior sphere loop,
+known straight cuts, unresolved coincidences and work-budget exhaustion.
+
+Automatic regular-intersection search is now connected in `surface_search.cc`:
+conservative candidate cells feed bounded UV/UV seed trials and tracing on the
+original charts. Seed provenance, unsuccessful cells, processed coverage and work
+limits are retained. Near-trace associations are unverified suggestions; the
+search returns Partial/Unresolved rather than claiming all branches are found.
+Only an empty Complete conservative cover can establish separation. This is not
+yet the complete intersection graph or an operator implementation.
+
+Current representation progress: native B-spline curves and optional per-coedge
+parameter curves now have bounded source storage. Ordinary geometry keeps the
+version 6 layout; richer data uses version 9 (including a reader for version 8's
+spline-only UV data). Face parameter curves retain all native curve kinds, with
+exact parameter-preserving planar projection and complete-interval correspondence
+bounds. Planar spline/parameter correspondence
+is validated; curved faces, stored NURBS surfaces and general operation publication
+remain unfinished. See `SPLINE_SOURCE.md`. The legacy editing/display validation
+gate intentionally rejects the new data while those stages are incomplete.
+
 Date: 2026-11-10. Based on the working tree, including its uncommitted Solid work.
 This is a code review and proposed architecture, not completed implementation or
 a new runtime diagnosis of the user's scene. No Blender session was changed.
@@ -11,7 +37,24 @@ ownership and general curved partitioning remain subsequent milestones. The
 original user scene has not yet been captured and replayed, so Phase 0 remains
 in progress.
 
-Verified this milestone in the existing `build_linux` directory: all 15 native
+The subsequent shared parametric geometry milestone is now implemented in
+`SOL_parametric.hh` / `parametric.cc`: native and standalone NURBS surface
+evaluation, local inversion, intersection seed correction and bounded regular
+branch tracing. See `PARAMETRIC_INTERSECTIONS.md` for measured checks and limits.
+It does not change Boolean dispatch or implement general Boolean results;
+branch discovery, stored intersection curves/UV trims and face arrangements
+remain required. The target is repeated operations on arbitrary supported
+trimmed faces, not a cylinder-specific chain path.
+
+Conservative native-chart interval bounds, rational B-spline active-control-hull
+bounds and bounded four-parameter candidate subdivision are now implemented in
+`surface_bounds.cc`. These supply a conservative cover for intersection seed
+discovery; a nonempty cover is not a solved intersection graph. Loose bounds and
+exhausted work return unresolved/limit states rather than an empty-intersection
+claim. Storage/editing audit still shows that introducing general curve and face
+trim kinds requires updating the existing editing assumptions together.
+
+The earlier Phase 0 milestone was verified in the existing `build_linux` directory: all 15 native
 Solid test executables pass, the two new host contract checks pass (including
 failed-case capture and command-line replay), and seven existing Boolean host
 tests pass (including volumes, source selection, result selection and reload).
@@ -292,3 +335,3252 @@ claim of FreeCAD/OCCT parity. Use passed end-to-end milestones as the measure.
 This plan preserves the Blender object/Outliner workflow. Achieving equally
 natural component editing requires dedicated kernel operations and editor
 integration; it does not follow automatically from the B-rep format.
+
+## Shared edge partition transaction
+
+`SOL_edge_partition.hh` now provides one native transaction for already resolved
+edge-intersection events. It preserves source curve parameters and per-occurrence
+UV data, remaps all adjacent outer/hole/seam uses, returns edge ancestry and checks
+output validity. Both body/plane section preparation and full-wrap chart
+preparation use it. This removes two separate implementations of shared-edge
+subdivision. See `EDGE_PARTITION.md` for scope and representation limits.
+
+This does not complete general surface intersections or curved-face region
+reconstruction. In particular, the previously reported union-result plus another
+cylinder still needs those stages; no cylinder-chain special case was added.
+
+## Quadratic support boundary validation
+
+Sphere and cylinder boundary validation now share a full-support algebraic
+checker, including clamped rational B-spline Bezier spans. General source sphere
+faces support arbitrary edge counts and holes; the shared edge transaction can
+partition them repeatedly. Spline trims on these two support families can be
+stored and partitioned when membership is established. The legacy sphere
+editing/display gate remains until arbitrary trim display is implemented.
+See `QUADRIC_BOUNDARIES.md` for numerical policy and explicit remaining limits.
+This removes the five-point sphere check, which could accept an off-support
+ellipse between its sampled points. General curved/curved Boolean reconstruction,
+stored NURBS surfaces and curved-face UV correspondence remain unfinished.
+
+## Shared material-boundary grouping
+
+`group_uv_regions` now assigns classified simple UV boundaries to outer loops,
+holes and nested islands. It uses curve-interval enclosures and winding, preserves
+native geometry and bounds the work globally. The native planar Boolean assembler
+uses it in place of its independent hole assignment. Rational quadratic and
+B-spline interval enclosures now tighten within spans, including non-clamped
+spline ends. See `UV_REGIONS.md` for the input contract and unresolved cases.
+Raw arrangement cycles still need face/material classification and reconciliation;
+this stage does not complete curved-face reconstruction or general Boolean chains.
+
+## Native face reconstruction from resolved material boundaries
+
+`SOL_face_regions.hh` now builds actual native planar faces from classified
+edge loops, using shared UV projection and material-region grouping. It retains
+source supports/parameters and optional per-occurrence UV curves. Batch requests
+copy/validate the model once and publish no partial result on later failure;
+face IDs and request offsets are returned for downstream history mapping.
+The native planar Boolean assembler now uses this batch builder. The legacy
+adapter omits newly stored UV curves until editing/display supports them.
+
+Tilted/sheared spline face checks also fixed a false rejection caused by the
+planar validator checking unused analytic fields after validating spline poles.
+See `FACE_REGIONS.md` for contracts, checks and explicit remaining limits.
+General curved-face reconstruction and Boolean chains remain unfinished.
+
+## Curved UV correspondence and bounded native chart construction
+
+Stored face parameter curves now use whole-interval native correspondence checks,
+with sixth-order Taylor/interval bounds and explicit knot partitioning. The
+shared face builder accepts supplied UV boundaries on bounded regular sphere
+and cylinder charts, including holes and subsequent native edge splits.
+Per-occurrence seam data survives persistence, but full-wrap chart stitching,
+sphere poles, stored NURBS surfaces and the complete curved Boolean pipeline
+remain unfinished. See `CURVED_PARAMETER_CURVES.md` for numerical assumptions,
+contracts, checks and explicit limits. No primitive-chain special case was added.
+
+## Shared intersection graph and native cut incidences
+
+`SOL_intersection_graph.hh` now reconciles resolved edge/vertex events, retaining
+canonical event keys, native vertex aliases and original parameter occurrences.
+Native cut curves can become one shared edge with checked UV occurrences on two
+or more source faces, including closed branches and native spline/rational data.
+The existing face/plane splitter now uses the shared event graph instead of
+allocating cut vertices separately for each boundary occurrence.
+See `INTERSECTION_GRAPH.md` for prerequisites and limits. Graph construction
+success does not certify intersection completeness or publish a Boolean body;
+face arrangements, classification and shell reconstruction remain required.
+
+## Bounded regions and native faces from the resolved cut graph
+
+`partition_uv_regions` groups raw directed graph cycles into all bounded regions,
+including adjacent regions with shared cut arcs and disconnected nested borders.
+`build_face_partition` constructs the resulting native planar or bounded regular
+sphere/cylinder faces, retaining shared edges, original curves and UV incidences.
+This bridges the intersection graph's edge topology to actual face pieces.
+It does not select source material or Boolean material: all bounded regions,
+including source-hole interiors, are intermediate candidates. Slits, nonsimple
+cycles, periodic charts and unresolved crossings remain explicit limitations.
+See `UV_REGIONS.md` and `FACE_REGIONS.md` for contracts and checks. Complete
+intersection discovery, source-trim/other-body classification, NURBS surface
+storage and shell reconstruction are still required before operator integration.
+
+## Source-face trim classification
+
+`partition_trimmed_uv_regions` now propagates source material through the region
+adjacency graph, starting at the unbounded exterior. Source trim arcs toggle
+inside/outside; other cuts preserve it. Absolute outer/hole side checks reject
+contradictory declared source boundaries. This removes the need to guess source
+material from an interior sample for an already resolved arrangement.
+`split_face_regions` and the batch source-face option construct only surviving
+source material while retaining shared native cuts and UV curves. Existing holes
+remain void even when cuts continue through them. Opposite-body classification,
+complete intersection discovery, periodic/singular charts, stored NURBS surfaces,
+attribute transfer and shell reconstruction remain unfinished. Operator coverage
+and the cylinder-chain case are not expanded by this intermediate stage.
+
+## Optional interior witnesses on surviving pieces
+
+Resolved native face construction can now produce verified interior UV points and
+analytic world positions, preserving face identity as transient metadata. Native
+curve interval winding checks outer borders and every hole; request and batch
+budgets include all search trials. This provides points for the future other-body
+classifier. It does not establish uniform membership by itself: complete cut
+arrangements, coincidence handling and general body classification remain needed.
+Stored NURBS surfaces, full periodic/singular charts and shell publication remain
+unfinished. The general cylinder-chain Boolean remains unsupported.
+
+## Opposite-body witness classification connection
+
+Generated native face witnesses can now query a selected opposite closed body
+through `classify_face_witnesses`. Face identities/order and individual point
+Inside/Outside/Boundary/Uncertain states are preserved, with atomic failure for
+invalid construction metadata or unsupported opposite geometry. Batched native
+point classification prepares supports/closure once and retains existing ray
+parity behavior. This is the actual point-query connection, not whole-face
+selection: complete intersection arrangements and coincidence handling remain
+prerequisites. General opposite surface/trim support, stored NURBS faces, periodic
+charts and shell publication still need implementation. Cylinder-chain operator
+coverage is unchanged.
+
+## Native whole-region selection rules
+
+`select_boolean_face_regions` now implements union/intersection/subtraction keep
+rules for already partitioned, uniformly classified regions. Subtraction reverses
+retained cutter-face orientation to bound cavities. Native IDs, curves, UV payloads,
+holes and metadata survive selection. Whole-region labels are distinct from point
+states; no automatic witness-to-face promotion or completeness assertion exists.
+Coincident/boundary and unresolved labels fail atomically. See `FACE_SELECTION.md`
+for contracts and independent containment/disjoint-body checks. General cut
+discovery, uniform classification, coincidence handling and sewing remain required
+before enabling a general operator path or the cylinder-chain example.
+
+## Native shared-topology face assembly
+
+`assemble_native_faces` now constructs retained native geometry from shared IDs,
+checks opposite edge incidences and connected corner fans, groups edge-connected
+shells and removes unused geometry while retaining surface profile curves. It
+preserves spline supports, per-occurrence UV data and native IDs, without legacy
+proximity welding/reparameterization. Selection and assembly now rebase a logical
+face group's anchor if filtering removes its former anchor. Closed/open topology
+checks are separate; shell connectivity does not prove embedding or cavity
+ownership. See NATIVE_ASSEMBLY.md for contracts and checks. General intersection
+completion, uniform whole-region classification, coincidence/periodic handling,
+stored NURBS face surfaces and geometric publication checks remain required.
+
+## Signed planar-shell volume diagnostics
+
+`measure_native_shell_volumes` now measures topologically closed planar shells
+through native Line/Conic/Cubic/degree-one-spline boundary integrals, retaining
+curve parameters and accounting for face/coedge orientation. Local-reference
+long-double arithmetic reduces world-origin cancellation. Zero/near-zero estimates
+remain unresolved under explicit numerical and caller volume allowances. These
+allowances are engineering estimates, not formal geometric certificates. Signed
+volume is not sufficient for shell embedding or cavity ownership and is not used
+to enable operator publication. Curved-shell volume, general rational integration,
+shell containment and the remaining general Boolean stages remain unfinished.
+See SHELL_VOLUME.md for limits and independent checks.
+
+## General native planar trimming in point classification
+
+The point classifier can now read all native planar curve kinds through immutable
+prepared UV trimming regions, with source validation, native projection fallback,
+holes and conservative query uncertainty. Closed-body point queries now work on
+supported bodies with spline/cubic planar borders; stored/derived parameter curves
+and native identities remain intact. Legacy analytic borders keep their existing
+route. General curved-support trim classification, sphere/NURBS support, complete
+intersection discovery and whole-region membership still need implementation.
+See GENERAL_TRIM_CLASSIFICATION.md for contracts and checks; no general Boolean
+operator or cylinder-chain coverage is claimed.
+
+## General border classification on bounded Cylinder charts
+
+Native Cylinder patches with explicit spatial/UV correspondence can now use the
+shared general trim classifier, including spline borders and holes. Inverse-frame
+angle unwrapping uses a finite chart spanning less than a full wrap, with explicit
+failure for missing maps and discontinuous/full wraps. Coordinate charts shifted
+by a complete turn retain their meaning. Existing line/conic spatial inputs keep
+the analytic route. Positive weighted B-spline bounds now also use active-pole
+convex hulls to tighten rational interval enclosures. Tests cover bounded patches
+and a complete pre-partitioned cylinder with a real weighted spline meridian.
+This does not discover missing intersection branches, classify whole pieces or
+enable the general Boolean operator. Sphere/NURBS support and the remaining
+intersection/coincidence/chart/shell work remain unfinished.
+
+## Sphere point/trim classification on regular charts
+
+Native Sphere supports now enter the prepared UV trim and body-ray classifier,
+including affine ellipsoids, checked outer/hole curves and regular bounded
+longitude/latitude charts. Tests cover a complete capped spherical band and a
+tolerance-verified spline meridian on a sphere patch. Pole/full-wrap charts and
+missing maps remain explicit unsupported cases. Support uncertainty includes the
+quadric remainder. Equal-weight spline validation now preserves the exact
+polynomial-span denominator and derivative identities, retaining the existing
+geometry tolerance and knot partitions while reducing excess subdivision.
+No new general Boolean dispatcher or cylinder-chain coverage is enabled. Pole
+atlas construction, stored NURBS surfaces, complete intersections, coincidence
+handling, uniform region membership and shell containment remain unfinished.
+
+## Verified generation of missing auxiliary face maps
+
+`fit_parameter_curve` now derives verified auxiliary maps from native 3D edges on
+Plane/Cylinder/Sphere supports within a caller-supplied regular chart. Straight
+and adaptive cubic B-spline candidates retain the original edge parameters and
+must pass complete-interval correspondence checks at the requested world tolerance.
+Original source knots and one-sided derivatives are respected; no partial curve
+is returned on failed checks or budgets. Native face construction can opt in to
+missing-map generation, with fits/grouping/witnesses sharing explicit visit caps
+and source/output validation retained. Tests include nonlinear oblique cylinder
+maps, curved faces with holes, point queries and save/reload while preserving
+3D geometry. See PARAMETER_FIT.md. This does not provide complete intersections,
+chart atlas construction, whole-region classification or a general operator path.
+
+## Analytic Plane/Sphere cuts and paired intersection maps
+
+Plane/Sphere supports (including affine ellipsoids) now produce native conics,
+isolated exact-contact points or separation using expansion discriminant signs.
+Near-contact bands and unrepresentable constructions remain explicitly uncertain.
+Already-trimmed cuts can receive two verified auxiliary maps in one transaction,
+with shared fitting caps and no first-map publication after a later failure.
+Tests connect an actual analytic support cut through generated maps to shared
+native intersection-graph edges and persistent source data. See
+ANALYTIC_CUT_MAPS.md for contracts and checks. This does not trim arbitrary face
+pairs, prove general intersection completeness, handle periodic charts or enable
+the general Boolean/cylinder-chain dispatcher.
+
+## Spline border discovery against planes
+
+Positive-weight native B-spline borders now enter the edge/plane intersector
+through bounded homogeneous Bernstein root isolation, including unclamped and
+repeated original knots through degree 32. All requested knot spans must resolve
+before roots are returned; approximate roots retain isolating original-parameter
+brackets, exact knot contacts retain identity, and uncertain/limited or partly
+coplanar searches return no partial result. A source-face batch stage discovers
+outer/hole events, solves shared edges once and shares spline work caps globally.
+Tests connect actual discovery to shared native edge subdivisions on neighboring
+faces and holes, preserving original spatial splines, occurrence maps and stored
+data. See SPLINE_PLANE_BORDERS.md. This still does not trim arbitrary face pairs,
+connect all cut intervals, establish whole-region membership or enable the general
+Boolean operator/repeated cylinder case. General NURBS face storage/display/edit
+support, complete curved-pair discovery and shell containment remain unfinished.
+
+## Planar source-face material sections
+
+`section_planar_face` now connects accepted complete border discovery to intervals
+of the native plane/plane line. Shared native corner/seam identities retain all
+edge attachments, uncertain ordering and tangent/coincident borders fail, and
+prepared batch trim queries exclude source holes. Actual spline-border tests
+check three expected material spans, native event reconciliation and unchanged
+source geometry. See PLANAR_SECTIONS.md for numerical/source-trim assumptions.
+This does not clip to a bounded opposing face, assign paired cut incidences,
+split/publish Boolean faces or enable the general curved Boolean dispatcher.
+
+## Bounded planar face-pair cut proposals
+
+`intersect_planar_faces` now intersects accepted sections of two bounded native
+planar faces and retains only line intervals inside both source trim regions.
+Both faces' holes participate. Paired checked maps and original border event
+attachments feed shared native cut-edge construction. Tests verify four expected
+intervals for a spline-border face and an opposing face, each with a hole,
+including operand-order determinism, native storage and atomic failures. See
+PLANAR_FACE_PAIRS.md. The batch collector now sorts caller-selected pairs, gives
+their event/cut records unique IDs, and shares work/output budgets. Reordered
+pair lists produce the same graph in regression coverage. It still does not
+choose candidate pairs, resolve crossing or overlapping cut interiors, publish
+Boolean solids or enable general curved/NURBS dispatcher coverage.
+
+## Shared cut graph to native face pieces
+
+`split_intersection_faces` gathers original remapped borders/holes and shared cut
+incidences into one face-region batch, preserving source orientation and geometry.
+Requests must cover every incident face once; inconsistent cut records, repeated
+seam uses and later construction failures return no partial result. Regression
+coverage turns native line/cubic/rational-quadratic/B-spline cut graphs into four
+face pieces on two crossing planes while retaining one shared cut edge. Output
+matches explicit region requests and preserves witnesses and save/reload. See
+FACE_REGIONS.md. Complete mutually partitioned face graphs are still required
+upstream: isolated pair proposals may leave dangling cuts. Whole-region
+classification, shell containment, curved-pair completeness and stored general
+NURBS face support remain unfinished; no new editor dispatch is enabled here.
+
+## Cut-fragment incidence propagation
+
+`partition_intersection_graph` applies already-resolved crossing events to native
+cut edges and carries every resulting fragment into its incident face records.
+Spatial supports/maps/traversal survive unchanged; output fragments retain links
+to original cut identities. A crossing fixture produces four cut fragments at
+one shared junction and four face quadrants per incident planar occurrence.
+Native spline and rational cut subdivisions also feed face reconstruction.
+See INTERSECTION_GRAPH.md for local ID/history contracts and limits. Crossing
+discovery remains upstream, including general curved-pair intersections,
+tangencies and overlaps. This does not enable a new Boolean editor path.
+
+## Automatic interior crossings of planar line cuts
+
+`discover_planar_cut_crossings` now discovers transverse interior intersections of
+native Line cuts sharing planar source faces. Interval-enclosed projected roots,
+finite-trim checks and world-space agreement supply original-parameter events
+to cut fragmentation and face reconstruction automatically. Tests produce the
+same known junction/quadrants as explicit root input, including oblique 3D frames,
+descending trims and deterministic record order. Ambiguous endpoints, multiway
+junctions, near-parallel/overlapping candidates and later work limits return no
+partial events. See PLANAR_CUT_CROSSINGS.md for numerical assumptions and caps.
+This supplies ordinary planar interior cut discovery; general curved cuts,
+overlap/tangency reconciliation and whole-body completeness remain unfinished.
+
+## Established endpoint incidences and planar T junctions
+
+Planar line crossing discovery now checks endpoint-on-line relations using bounded
+expansion predicates over original native coefficients/parameters in 3D. Exact
+local incidences can reuse a stored endpoint for a T junction or explicitly join
+two previously distinct endpoint identities. Nearness/rounded equality alone
+remain unresolved. Stored vertex positions and root enclosures must agree too.
+Tests connect a native parameter-.5 T through automatic discovery, fragmentation
+and three reconstructed regions per planar occurrence, including oblique frames,
+descending trims, input ordering, aliases and native save/reload. A cancellation
+case rejects an apparent contact created only by rounded `1 - 10 * .1` evaluation.
+See PLANAR_CUT_CROSSINGS.md. Multiway junctions, collinear overlap handling,
+curved-pair completeness and the general Boolean editor path remain unfinished.
+
+## Established multiway planar junctions
+
+Repeated roots on a shared native cut can now be reconciled transitively when
+expansion predicates establish equality of every original curve/parameter point.
+Reports keep native parameters, merge per-edge attachments, reuse the lowest
+existing endpoint when present, and check world agreement without proximity
+welding. A bounded attachment-visit budget covers reconciliation work. Final
+event/attachment caps apply after merging, allowing two temporary components to
+become one event at an exact output cap. Tests reconstruct six regions per
+occurrence from three concurrent cuts, preserve stored endpoints in a mixed
+junction, and join four cuts through sparse face incidences. Exact native double
+parameter witnesses are required; e.g. true 1/3-parameter junctions can still be
+unresolved. See PLANAR_CUT_CROSSINGS.md. General curved intersections, collinear
+overlaps, unrestricted junction identity and the editor Boolean remain unfinished.
+
+## Exact rational line-root witnesses for junction identity
+
+Planar line discovery now retains bounded expansion numerator/denominator
+witnesses over the original equations. Repeated edges compare exact root ratios;
+cross-curve junction checks clear denominators in all three coordinates. Native
+double parameters and curves remain intact and retain their numerical
+construction checks. This removes the earlier requirement for exactly represented
+double parameters in these identity predicates: 1/3 and mixed 1/3, 1/5, 1/7
+junctions now enter fragmentation and face reconstruction. Tests reject distinct
+roots with equal rounded keys and projected-only 3D coincidences, and preserve
+source/storage and affine/order invariance. See PLANAR_CUT_CROSSINGS.md.
+Different nearby stored keys still need representative reconciliation. Collinear
+overlaps, curved intersections and general Boolean publication remain unfinished.
+
+## Certified nearest representatives of exact line roots
+
+Line discovery now selects native double root representatives by exact
+adjacent-cell midpoint predicates over rational witnesses. A bounded estimate/
+correction procedure chooses the nearest finite parameter, with ties toward the
+smaller numerical value and normalized interior zero. Equivalent roots therefore
+have one canonical stored representative before report reconciliation. All
+existing root/world/trim checks remain mandatory; distinct nearby exact roots
+are not joined. Tests cover positive/negative midpoint ties, odd lower
+significands, native subdivision/persistence, record order and strict tolerance
+failure. See PLANAR_CUT_CROSSINGS.md. General curved intersections, overlaps and
+final Boolean publication remain unfinished.
+
+
+## Adjacent collinear cut fragments
+
+Planar line-cut discovery now accepts two finite collinear trims whose only
+common point is one already shared native endpoint. Exact expansion predicates
+check direction parallelism and original endpoint equality, while trim ordering
+and direction signs prove opposite sides. Stored-vertex world tolerances still
+apply. Rediscovery can therefore preserve an already split X instead of rejecting
+its adjacent fragments as a potential overlap. Different support scales/origins,
+reversed trims, affine 3D frames, reconstruction and native persistence are covered
+by regressions. Overlaps, unshared identities and near-parallel or coefficient
+mismatches remain unresolved. General curved discovery, NURBS surface storage and
+the general Boolean editor integration remain unfinished.
+
+
+## Finite collinear separation under world tolerance
+
+Planar cut discovery can now prove separation of collinear finite trims when
+coarse coordinate bounds are inconclusive. Exact coefficient predicates establish
+parallelism, common support and nearest-endpoint order, then compare the exact
+squared gap against world tolerance squared. Only a strict larger-than result
+excludes the pair, with no shared native endpoint identity. Equal/short gaps,
+overlap and insufficient arithmetic remain unresolved. A diagonal 3-4-5 gap
+fixture checks equality and adjacent double tolerances, ordering, affine frames,
+persistence, source preservation and coexistence with another transverse crossing.
+General overlap merging, curved discovery and editor dispatch remain unfinished.
+
+
+## Separation of exactly parallel supports
+
+Planar native line-cut discovery now proves separation of parallel support lines
+whose world bounds overlap. An exact direction predicate precedes an expansion
+comparison of cross-product norm squared against tolerance squared times direction
+norm squared. Strictly positive separation and no shared native endpoint are
+required; equality/short gaps, near-parallel directions and arithmetic uncertainty
+remain unresolved. Regression coverage checks an exact perpendicular 3-4-5 gap
+at neighboring tolerances, direction scale/sign, trim and support order, affine
+3D placement, persistence and a mixed graph with two surviving transverse roots.
+This advances planar graph discovery; curved intersections, overlap merging and
+general editor Boolean integration remain unfinished.
+
+
+## Explicit collinear endpoint identities in shared junctions
+
+Native planar cut discovery now establishes exact endpoint contacts between
+collinear finite trims with distinct vertex identities. Exact parallelism,
+opposite outgoing trim directions and equality of the original 3D coefficient
+expressions are required before using the ordinary junction event pipeline.
+Original endpoint parameters become denominator-one rational witnesses, allowing
+collinear and transverse contacts at one point to reconcile through the existing
+bounded multiway logic. Returned partitioning explicitly aliases old endpoints;
+source geometry remains immutable. Shared contacts still produce no extra event.
+Regressions reconstruct four quadrants per occurrence from an X with duplicated
+center endpoints, check one event/alias and four native fragments, and cover
+ordering, descending trims, affine placement, persistence, small-gap/overlap
+rejection and exhausted reconciliation work. Overlap merging, complete curved
+intersection discovery and general Boolean operator integration remain unfinished.
+
+
+## General finite parallel trim distance
+
+The collinear-only finite gap helper is replaced by a finite parallel-trim
+minimum-distance policy. Exact projection ordering selects the nearest endpoints
+when longitudinal ranges are disjoint, otherwise the existing perpendicular
+support distance predicate applies. This handles coincident and distinct parallel
+supports together, including nearby lines whose finite ends are farther apart.
+Shared vertex identity and strict world tolerance policy remain enforced.
+Regressions cover endpoint versus support distance, exactly touching projections,
+neighboring tolerance values, direction/trim/order changes, affine placement,
+source preservation and persistence. Curved discovery, overlapping-cut merging
+and general Boolean editor integration remain unfinished.
+
+
+## Exhaustive planar operand face-pair selection
+
+A new `intersect_planar_face_groups` entry point enumerates every cross pair of
+two supplied native face lists and feeds the existing bounded batch collector.
+Group identities are validated up front; duplicate/shared IDs are invalid and
+curved supports are unresolved. A Cartesian pair cap is enforced before any
+intersection work. Shared spline/output caps and deterministic ID ordering are
+retained, including operand reversal and later empty pairs at exact output caps.
+Batch diagnostics now retain queried pair counts. Tests compare one-by-three and
+two-by-two selection with explicit independent pair lists, including persisted
+native graph output, source preservation, budget failures and late ambiguity.
+This provides pair selection for planar operand lists; it does not verify body
+closure, resolve overlapping cuts or enable the general Boolean editor path.
+
+
+## Complete internal planar collection-to-region transaction
+
+`split_planar_face_groups` composes exhaustive face-pair collection, shared event
+and cut construction, line crossing discovery, native graph subdivision and
+incident face reconstruction in one atomic API. It preserves separate boundary
+and cut-junction provenance, final shared cut/fragment mappings and source-face
+ownership of new region intervals. World tolerances must match across stages;
+all existing work/output caps apply, including the final fragment cap. Empty
+collections return the unchanged model. Integration tests expect eight face
+pieces from two sections crossing on three planar patches, compare independent
+stage calls, and check source/order/storage/witnesses plus failures at later
+stages. This constructs intermediate planar face topology; complete curved pair
+discovery, overlap handling, whole-face opposite-body membership, old-face
+retirement, closed-shell assembly and general editor dispatch remain unfinished.
+
+
+## Complete operand ownership after planar reconstruction
+
+Planar face-group results now provide complete candidate lists for both operands,
+including untouched native faces and all replacement pieces with original source
+face IDs. Replaced originals are excluded from those lists while remaining in
+the intermediate model. Source ordering is deterministic, operand reversal swaps
+ownership, and empty intersections preserve both input lists. An aggregate face
+cap counts new and untouched candidates and fails atomically. Tests cover exact
+and exhausted limits, ancestry for eight reconstructed pieces, mixed untouched
+geometry, operand reversal and invalid/empty-path caps. These lists are inputs
+for later body membership and assembly, not a membership proof or final Boolean.
+
+
+## Closed planar operand partition validation
+
+The planar group pipeline has an opt-in closed-operand mode using native topology
+assembly checks before and after partitioning. Each operand retains paired edges,
+consistent orientation and one corner fan per vertex, with unchanged connected
+shell counts. Post-partition shell/component face lists are returned without
+replacing the shared intermediate region model. Closed tetrahedron regressions
+exercise three crossing sections, eight reconstructed regions and complete
+five/seven-face operand lists; volume diagnostics compare known original volumes.
+Disjoint inputs, reversed operands, missing faces, inconsistent orientation,
+persistence and immutable source checks are included. This advances actual
+closed-operand partitioning but does not certify geometric embedding, whole-face
+membership, cavity ownership or final Boolean assembly.
+
+
+## Whole-region membership from planar boundary exclusion
+
+A conservative planar classifier now uses complete native border bounds, checked
+connected face material and outward interval plane/box exclusion against every
+opposite bounded face. Only after boundary clearance establishes uniformity can
+an interior point seed Inside/Outside membership. Ambiguous, touching or crossing
+bounds stay Unresolved, distinct from simple witness classification. Opposite
+closed topology, request/arc/pair/region budgets and immutable source are enforced.
+Contained and separated tetrahedron regressions feed proved states into native
+selection and assembly for union/intersection/subtraction with known volumes.
+Crossing faces remain unresolved and cannot reach selection. General cut-boundary
+classification, geometric embedding, curved intersections, cavity ownership and
+general editor Boolean dispatch remain unfinished.
+
+### Open-interior membership at straight cut borders
+
+Added an opt-in exact native Line halfspace proof to planar region classification.
+Original line coefficients and trim parameters prove support incidence and a
+common endpoint halfspace, excluding the connected region's open interior from
+an opposite support while allowing its cut edges on that plane. This permits
+some actual intersecting-body cut pieces to receive whole-region Inside/Outside,
+without inferring that status from a point alone. General wrapping fragments,
+coincident faces, curved discovery and editor integration remain unfinished.
+
+### Preserve representable planar intersection incidence
+
+Native plane/plane cuts now prefer exactly certified coordinate-anchored Lines;
+Line/plane border roots prefer exactly certified representable parameters. Both
+use the original coefficients and retain numerical fallback when certification
+fails. This removes avoidable unit-normal rounding from some native cut geometry.
+The overlapping planar tetrahedron regression now classifies eleven of twelve
+candidate pieces through the opt-in halfspace path; the wrapping face with a hole
+still requires a bounded-face interior exclusion proof. No general Boolean editor
+route, arbitrary rational storage, NURBS faces or cylinder-chain support is added.
+
+The exact planar construction preference is enabled explicitly by the new native
+planar discovery stages. Existing intersector callers retain their prior numeric
+parameterization after a curved Boolean regression revealed a loop-closure
+dependency. This compatibility boundary is an explicit API option, default off.
+
+### Bounded plane contact inside a candidate void
+
+Added exact straight-border contact containment in a verified convex candidate
+hole. Opposing material must stay on one closed side of the candidate plane;
+its zero-endpoint contact hull must lie inside one convex hole. This resolves the
+remaining wrapping piece in the overlapping tetrahedron case. All twelve pieces
+now drive native union/intersection/subtraction selection and closed-shell
+assembly with analytically checked volumes. General curved and coincident cases,
+nonconvex/multiple-hole contact proofs and the editor Boolean hookup remain open.
+
+### Atomic planar Boolean entry point and already-Booleaned input
+
+Connected the supported native planar stages through `boolean_planar_face_groups`:
+closed operand checks, complete pair discovery, graph/face partition, proved whole
+open-face membership, operation selection and pruned closed assembly. All stage
+limits apply; invalid operations/policies, unresolved geometry or output closure
+failure return no partial model. Empty results are intentional successes. This
+entry point remains internal, with no general editor or curved-body dispatch.
+
+The native regression now reuses a pruned planar union result against a third
+solid for union/intersection/subtraction, checking analytic volumes, closed
+shells, persistence and immutable input. Nested/disjoint/empty and input/limit
+failure cases exercise the same entry point. Chaining is demonstrated for these
+planar inputs; the original curved cylinder-chain case remains unsupported.
+
+### Reachable supported planar regions through the existing Solid solver
+
+Connected the internal planar operation to `boolean_bodies_result` for existing
+map-free, straight-border planar editor inputs, before the established planar
+fallback. Successful new solves trace as `planar_regions`; derived affine output
+parameter maps are omitted only in this limited editor adapter, preserving native
+geometry and leaving the rich internal operation unchanged. Existing final
+representation/closure checks still gate publication. General curved cylinder
+chains, stored general NURBS surfaces and unrestricted editing remain unfinished.
+
+### General straight polygon voids in boundary-contact classification
+
+Replaced the convex-hole contact-hull requirement with exact containment checks
+for actual one-sided plane-contact vertices and edges. This supports holes with
+inward corners and independent contacts in separate holes. Segment membership
+requires complete proper-crossing and interior-hole-vertex checks, followed by
+an exact midpoint seed; endpoints alone never establish containment. Source
+geometry remains immutable and all added predicates use the existing shared work
+cap. Ambiguous vertex contacts, nonrepresentable midpoint/endpoint constructions,
+curved borders and general curved Boolean intersections remain unresolved.
+
+### Curved discovery: native straight-border intersections with quadrics
+
+Added internal Line/affine-Sphere and Line/affine-Cylinder trimmed intersections.
+Homogeneous exact frame/implicit coefficients and discriminant predicates decide
+crossing, exact tangency and coincidence. Certified adjacent-double root cells
+preserve finite-trim ownership, while collapsed roots and rounded false endpoint
+incidences stay unresolved. This supplies a curved boundary-intersection building
+block; bounded face clipping, full surface cuts, curved face reconstruction and
+cylinder-chain editor support remain unfinished. No primitive-chain shortcut or
+OCCT dependency was introduced.
+
+### Face-border events against curved supports
+
+Connected exact native Line/quadric intersections to shared face-border discovery
+through `intersect_face_boundaries_quadric`. Outer/hole boundaries and shared-edge
+occurrences retain native parameters and endpoint identities; tangent and whole
+coincident-generator records remain explicit. Discovered crossings now feed the
+existing graph/edge partition transaction and update both neighbouring face uses.
+All unique-edge/event caps and late failures are atomic. This is boundary discovery
+only: closed intersection loops inside a face, bounded curved-face clipping and
+complete curved Boolean reconstruction remain unfinished.
+
+### Native curved sections: planar material against an affine sphere
+
+Added `section_planar_face_sphere`: exhaustive native straight-border events now
+partition the complete analytic intersection conic, with cyclic ordering and
+prepared outer-minus-holes trim queries selecting retained arcs. A complete
+circle/ellipse inside a face survives even when there are no boundary events;
+loops outside material or inside holes are discarded. Wrapping arcs retain
+unwrapped parameters, and whole loops explicitly defer seam topology. Numerical
+conditioning/ordering checks and budgets fail atomically. This remains an
+internal discovery stage; bounded curved-face trims, full curved face splitting,
+paired maps, stored NURBS surfaces and cylinder-chain Boolean publication are
+still unfinished.
+
+### Bounded Plane/Sphere pair clipping and mapped graph connection
+
+Added `section_planar_sphere_faces`. Both faces' complete accepted border event
+sets partition one analytic periodic conic; prepared trim queries retain only arcs
+inside both faces, including spherical holes. Planar borders remain Line-only;
+spherical borders use accepted native edge/plane intersectors and require checked
+maps in a regular chart. Shared event/edge budgets and all late failures are
+atomic. A native regression connects discovered arcs through existing paired map
+fitting and shared graph construction, retaining Conic edges and original border
+parameters through persistence. Production map/direction orchestration, curved
+region reconstruction, general surface pairs and the cylinder-chain Boolean
+remain unfinished.
+
+### Atomic native Plane/Sphere mapped graph stage
+
+Connected bounded conic discovery, both verified parameter maps and shared native
+edge construction through `build_planar_sphere_graph`. All arcs share map budgets;
+late failures return no graph. A whole interior conic receives one explicit seam
+identity, preserving its native support and interval. Empty cuts leave source
+geometry untouched. Charts remain caller-supplied regular domains; incidence
+flags are arrangement placeholders. Open slits from incomplete multi-face graphs
+must still be completed before reconstruction. General multi-face curved
+partitioning, full-wrap/pole handling, Boolean membership, closed body assembly
+and stored NURBS faces remain pending.
+
+The mapped closed-loop stage also passed shared face reconstruction: a small
+Plane/Sphere circle inside both regular charts produces two regions per face,
+with shared opposite edge uses, preserved source orientation and persistence.
+This verifies internal face partitioning, not curved solid Boolean publication.
+That regression initially passed at 1e-6 map tolerance. Sparse interval arithmetic
+identities subsequently made the full regression pass at 1e-9, including paired
+maps, both face splits and persistence; the quadric test program took 10.84 s.
+
+### Multi-pair curved graph collection
+
+Added `build_planar_sphere_graph_batch`, sharing the single-pair mapping pipeline.
+All pairs reference one source model and enter one event reconciliation/edge
+transaction, so neighbouring planar faces' arcs can share exact native attachment
+identities on a curved face. Deterministic request sorting, global event/cut/map
+budgets and atomic late failures are covered. A two-pair regression joins arcs at
+one common vertex and reconstructs two regions of a spherical face, preserving
+shared native conics and persistence. Complete planar-face boundaries still need
+other operand faces. General cut/cut intersections, overlaps, complete group
+coverage, whole-region membership and curved Boolean body assembly remain pending.
+
+### Transverse conic crossings on shared spherical faces
+
+Added `discover_spherical_cut_crossings` for native Plane-generated Conic cuts
+sharing a Sphere face. Checked edge/plane roots and conditioned conic inversion
+produce current-edge parameter attachments for the existing graph partitioner.
+A crossing equator/meridian regression partitions two conics into four native
+fragments at one shared vertex, reconstructs four spherical regions with opposite
+shared uses, and preserves native storage. Existing shared endpoints, finite-trim
+exclusion, deterministic ordering and atomic work/late failures are covered.
+Unknown endpoint contacts, tangencies, overlaps and uncertified nearby/multiway
+meetings stay unresolved. The arithmetic is numerical, not an exact curved-junction witness.
+General curved pairs, complete operand coverage, Boolean membership and final
+closed-solid assembly remain unfinished. See `SPHERICAL_CUT_CROSSINGS.md`.
+
+### Common support witnesses for multiway curved junctions
+
+Added bounded exact `point_quadric_sign` for affine Sphere/Cylinder points and a
+common-point path for spherical crossing events sharing a native cut branch.
+Exact Line/plane identities, exact Sphere incidence, all incident plane equations
+and support-root uniqueness must establish one representable common point before
+pair events join. Otherwise nearby roots remain unresolved. Native cut parameters
+are retained, with no positional weld or averaging. The three-way regression now
+partitions three conics at one junction and reconstructs six spherical regions;
+near misses and nonrepresentable common points remain explicit failures. General
+algebraic witnesses, curved body classification and Boolean publication are pending.
+
+### Shared Plane/Cylinder conic clipping and reconstruction
+
+Extended periodic section clipping, paired-map generation, atomic graph batches
+and cut-crossing discovery to native Cylinder faces through the shared Sphere/
+Cylinder implementation. Cylinder charts keep angular wrap limits but permit
+finite axial ranges outside spherical latitudes. New cylinder entry points retain
+native elliptical spatial cuts, including oblique sections and material holes.
+Two cuts reconstruct four cylindrical regions; three exactly witnessed cuts
+reconstruct six with shared edge uses and persistence. Affine frame, empty result,
+budget, kind and chart restrictions are checked. Axial generator-Line sections,
+Cylinder/Cylinder support intersections, full-wrap stitching and final curved
+Boolean body assembly remain pending. See `CYLINDER_SECTIONS.md`.
+
+
+### Mixed Sphere/Cylinder graph transactions
+
+Added `build_planar_quadric_graph_batch` for collecting supported Plane/Sphere
+and Plane/Cylinder conic pairs in one native graph transaction. Stored support
+kinds select section/chart rules; typed wrappers retain their restrictions.
+Deterministic face-ID ordering and event/cut/map budgets span both surface kinds.
+A mixed model regression checks boundary partitioning, reconstruction of both
+curved source faces, native persistence, request reversal, aggregate failures and
+source immutability. This does not establish cross-kind surface intersections,
+complete operand coverage, curved region classification or a published Boolean.
+
+
+### One crossing transaction across Sphere and Cylinder faces
+
+Added `discover_quadric_cut_crossings` to process supported conic crossings on
+both curved kinds together, with deterministic event IDs, shared aggregate work
+limits and all-or-nothing failure. Typed entry points use the same core. Mixed
+regressions cover native partitioning, four regions per curved face, opposite
+shared uses, persistence, record reordering and later unresolved contacts.
+This does not cover conic crossings sharing only a Plane, general surface-pair
+discovery, complete graph clearance, curved region classification or final Boolean
+assembly. See `SPHERICAL_CUT_CROSSINGS.md`.
+
+### Mixed straight/elliptic cuts on planar faces
+
+Added `discover_planar_line_conic_crossings` for native Line/Conic pairs sharing
+a Plane. Exact shared-plane coefficient checks and the conic's own affine radial
+equation reuse the bounded Line/quadric solver, independently of the cut's source
+object type. Checked periodic inversion retains native parameters; unresolved
+contacts and budgets clear all events. Regressions cover two analytic crossings,
+six native fragments, four planar regions, opposite uses, persistence, affine
+ellipses, finite trim exclusion, tangency, ordering and atomic failure. Conic/
+Conic crossings, complete mixed-graph orchestration and final curved Booleans
+remain pending. See `PLANAR_LINE_CONIC_CROSSINGS.md`.
+
+### Elliptic cut/cut crossings on planar faces
+
+Added bounded `intersect_coplanar_conics` and graph-level
+`discover_planar_conic_crossings`. Whole-trim interval residual/derivative bounds
+isolate up to four transverse ellipse crossings under explicit numerical trig
+assumptions. Exact plane incidence and conditioned trim checks reject ambiguity;
+root refinement also meets existing native endpoint accuracy. The shared planar
+elliptic graph core retains original curves/maps and aggregate budgets. Dedicated
+regressions cover zero/two/four roots, affine frames, finite trims, contacts,
+ordering, atomic failure, ten native fragments, six planar regions and storage.
+General surface-pair discovery, complete mixed graph orchestration, curved region
+classification and final Boolean publication remain pending.
+See `PLANAR_CONIC_CROSSINGS.md`.
+
+### Aggregate planar Line/Conic crossing orchestration
+
+Added `discover_planar_mixed_cut_crossings` to coordinate all three supported
+planar cut-pair kinds against one immutable graph. Native maps and identities
+are validated before pair enumeration; aggregate candidate, event and visit
+budgets span every stage. Local event IDs are deterministic. Later failure clears
+all output, and nearby cross-stage junctions remain unresolved without a common
+identity proof. A two-Line/two-ellipse regression finds thirteen junctions and
+reconstructs sixteen planar regions with native maps, opposite shared uses and
+persistence. This does not resolve curved-face-only crossings or establish whole
+operand coverage, curved classification or final Boolean publication.
+See `PLANAR_MIXED_CROSSINGS.md`.
+
+### Atomic supported cut-face resolution
+
+Added `resolve_analytic_cut_faces` to orchestrate supported planar and quadric
+crossings, native cut partitioning and reconstruction of all incident faces.
+Preflight enforces complete request coverage, supported charts, matching tolerances
+and shared crossing quotas. Output retains source IDs, request offsets, cut
+fragments and junction provenance. Later chart/slit/map/budget failures return no
+partial faces. Tests cover the full planar mixed fixture, closed Plane/Sphere
+splitting, orientation, storage, omitted faces, limits and unresolved planar slits
+in a mixed curved graph. Input surface cuts must already exist; branch discovery,
+whole-region membership and published Boolean assembly remain pending.
+See `ANALYTIC_CUT_FACES.md`.
+
+### Separated whole-region membership on analytic curved faces
+
+Added `classify_separated_analytic_regions` for connected Plane/Sphere/Cylinder
+regions, with explicit regular curved charts and checked native maps. Whole
+support-chart bounds cover curved interiors; only complete exclusion of every
+opposite boundary permits a witness to seed uniform material membership. Bounds
+that overlap remain unresolved. Tests cover inside/outside patches, the existing
+three Boolean selection rules, a closed curved opposite body, an interior bulge
+missed by border bounds, missing charts/maps, closure and work limits. This stage
+has no curved contact proof or published body assembly and does not complete
+curved Booleans. See `ANALYTIC_REGION_CLASSIFICATION.md`.
+
+### Adaptive exclusion of broad analytic face bounds
+
+Whole-region analytic classification now refines overlapping spatial boxes with a
+conservative rectangular cover of either curved support chart. All child pairs
+must be separated; possible contact remains Unresolved. The original chart, trims
+and geometry remain unchanged. Depth is bounded per pair, and one global visit
+quota fails the request atomically on exhaustion. Regression cases distinguish
+coarse overlap from actual separation around a box corner and beside a spherical
+band, including refinement of the opposite curved face. This improves exclusion,
+not cut-boundary ownership, curved intersection discovery or editor dispatch.
+
+### Tight whole-region covers from native UV borders
+
+Analytic classification now bounds the complete surface image of the rectangle
+enclosing all complete native UV border curves, instead of unused caller chart
+margins. Preparation still validates the original chart and trim topology. This
+preserves interior bulges and correspondence padding while allowing inside and
+outside decisions for small faces whose loose charts cross an opposing boundary.
+Refinement starts from these tighter covers on either side. This does not add
+cut-boundary ownership, surface-pair discovery, NURBS storage or editor dispatch.
+
+### Conservative exclusion of empty UV tiles
+
+Prepared native trim classifiers now establish whole-rectangle membership only
+after excluding every complete trim border with conservative curve interval
+bounds. Existing winding then supplies uniform material membership. Analytic
+region classification can skip tiles proven outside their own face, including
+holes, on either curved side. Ambiguous border contact stays unresolved. One
+request-wide trim query budget fails atomically. A cylinder support intersection
+inside a UV hole now resolves Outside; filling the hole restores unresolved real
+intersection. Direct NURBS trim-curve cases cover hole/material/exterior rectangles
+and reject border crossings, contact, bad rectangles and work exhaustion. Curved
+Boolean assembly, surface-pair discovery and stored NURBS surfaces remain pending.
+
+### Optional exact affine chart halfspace proof at planar contacts
+
+Analytic region classification now has an opt-in rule for boundary-only contact
+with opposite Planes. Where the support-plane equation is affine in UV, exact
+coefficient/endpoint signs establish one-sided open material across straight UV
+borders. Plane charts and radially orthogonal Cylinder charts are supported;
+non-affine cases remain unresolved. Defaults stay conservative. Every opposite
+boundary pair must still be excluded, and one global predicate quota fails the
+request atomically. Cap/floor contact, real crossings, tiny nonzero tilts, affine
+transforms, remaining loose boundary pairs and source immutability are covered.
+General curved contacts, edge ownership, Boolean assembly and editor dispatch
+remain pending.
+
+### Strict native plane exclusion of padded surface tiles
+
+Analytic classification now excludes padded tile bounds from a native Plane using
+exact signs at all eight box corners. Uniform nonzero signs prove the whole box
+is strictly clear of the unbounded plane. Both pair directions and refinement
+levels use the test; no boundary contact is accepted by it. The shared global
+halfspace quota fails atomically. Slanted-box sphere and cylinder cases now
+resolve despite overlapping spatial boxes, and a flat candidate clears a curved
+opposite body via the reverse test. Disabled policy and true crossings retain
+Unresolved states. Source geometry and editor dispatch are unchanged.
+
+### Exact one-sided control hulls for curved parameter borders
+
+The opt-in affine chart contact proof now accepts positive-weight native NURBS
+and rational quadratic borders by checking their complete original control hulls
+with exact scalar signs. Straight Line borders retain exact endpoint parameter
+arithmetic. Active spline domains and rational [0,1] trims are required. Tests
+include genuinely curved borders touching a box cap, borders whose middles cross
+the cap despite same-side endpoints, equivalent cylindrical NURBS maps, storage
+round trips, source immutability and predicate limits. Entire original spline
+control hulls can remain too loose, conservatively leaving Unresolved. General
+NURBS surface storage, curved surface-pair discovery and Boolean assembly are
+still pending; no editor dispatch or storage schema changed.
+
+### Exact restricted cubic border halfspaces
+
+Native Cubic parameter curves now participate in the opt-in affine chart contact
+proof. Exact scalar polynomial composition and restricted Bernstein ordinates
+cover the actual edge interval, including shifted/descending trims, without
+rounded control-point conversion or sampled replacement curves. Bounds require
+one weak side across all border ordinates; crossing and unresolved loose bounds
+remain Unresolved. Unit, shifted and reversed versions of cap-contact and
+interior-crossing fixtures preserve states and storage. Global work limits and
+source immutability remain checked. Conic parameter contact, nonlinear support
+equations, curved intersections and complete Boolean assembly remain pending.
+
+### Native Conic parameter-border halfspaces
+
+The opt-in affine chart contact proof now bounds complete circular/elliptical
+parameter curves using exact scalar C +/- A +/- B signs, covering all sine/cosine
+values without sampling or rounded synthetic controls. One-sided weak bounds
+permit boundary-only contact under the existing open-region argument. Mixed
+signs, loose rectangles and arithmetic failure remain unresolved. Tests cover
+circle/ellipse contacts, sheared axes, reversed parameters, outside floor contact,
+real crossings, tiny overshoot, deliberately loose bounds, persistence, source
+immutability and quota exhaustion. All stored curve kinds now have a conservative
+route in this affine proof; nonlinear support contacts, general curved Boolean
+assembly and stored NURBS surfaces remain pending.
+
+### Convex implicit-interior exclusion of curved boundaries
+
+Analytic classification now proves complete padded boxes inside affine Sphere or
+Cylinder supports using exact original-coefficient corner signs and convexity.
+This excludes those boxes from curved support boundaries, symmetrically, without
+accepting contact. Positive/outside corners never certify separation. A global
+quadric predicate quota fails atomically. Small Sphere/Cylinder patches inside a
+spherical band, a reverse exterior Cylinder case and a common affine shear now
+resolve despite broad box overlaps; an equatorial face whose corners are outside
+remains Unresolved. The older cylinder/box corner case gains a direct proof; its
+adaptive test disables the alternative to retain independent coverage. Full
+curved discovery, result ownership/assembly and stored NURBS surfaces remain pending.
+
+### Exact convex lower bounds for curved-support exterior exclusion
+
+A new native box/quadric primitive proves complete padded boxes outside affine
+Sphere/Cylinder supports with a convex-quadratic tangent lower bound. Exact
+positive lower-plane corner signs exclude every interior box point; positive
+quadric corner signs alone remain insufficient. Contact, crossings, loose lower
+bounds and arithmetic failure cannot establish separation. The classifier uses
+this after its strict interior proof on either pair side and charges a fixed
+maximum of eight corner-budget units per attempt. Direct kernel and integration
+cases cover both supports, diagonal exterior patches, affine frames, exact and
+adjacent-double contact decisions, invalid geometry and enclosing/crossing boxes.
+Older independent plane/subdivision regressions disable the stronger alternative.
+General curved Boolean assembly and editor dispatch remain pending.
+
+### Closed no-cut analytic Boolean pipeline
+
+A new internal coordinator classifies both complete closed analytic operands,
+requires resolved whole-face membership, selects native faces for Union/Intersect/
+Subtract and assembles/prunes closed result shells atomically. Strictly separated
+boundaries only: explicit contact permission is rejected, and unresolved cases
+publish no model. Classification limits apply separately per operand pass.
+Disjoint and nested spherical-band solids now produce complete tested native
+results, including empty intersection and a subtraction cavity, with material
+point queries, shell counts, storage and identity preservation checked. Open,
+missing-chart, shared-ownership, intersecting and tangent cases fail safely.
+This requires caller charts and remains internal; cutting curved operands,
+editor integration and the overlapping cylinder chain are still pending.
+See `SEPARATED_ANALYTIC_BOOLEAN.md`.
+
+### Complete analytic operand ownership after supplied cuts
+
+`prepare_analytic_operand_regions` now reconstructs incident faces from a supplied
+cross-operand graph and collects both complete candidate operand lists. Each
+source contributes every replacement or itself when untouched, preserving source
+identity and chart. Default pre/post closed topology checks require unchanged
+shell counts. Every cut must join one face from each disjoint operand; generated
+and untouched faces share one output cap. Boundary and junction transaction
+changes remain distinct. This is ownership/coverage of the supplied source face
+lists, not proof of complete geometric intersection discovery or material
+membership. General curved Boolean assembly and editor integration remain
+pending. See `ANALYTIC_OPERAND_REGIONS.md`.
+
+### Planar open interiors meeting convex curved supports
+
+Analytic classification gains an opt-in boundary contact proof for planar faces
+whose complete native Line/Conic borders lie in the closed convex Sphere/solid
+Cylinder. Exact original-parameter endpoint signs and conservative exact Fourier
+coefficient bounds prove whole-border containment. Convex hull containment and
+the quadric's lack of a two-dimensional nullspace then exclude the entire open
+planar interior from the curved support. Witness classification follows only
+after all opposing boundaries are excluded. Shared quadric work limits apply;
+strict/default classification still excludes contact. This handles a class of
+planar cut pieces with curved rims, not general curved candidate contact or
+completed curved Boolean assembly. See `ANALYTIC_REGION_CLASSIFICATION.md`.
+
+### Closed analytic cut-graph Boolean orchestration
+
+`boolean_analytic_cut_graph` connects supplied cross-operand cuts, complete closed
+operand reconstruction, whole-open-region analytic classification, native face
+selection and closed pruned shell assembly. Closed checks and supported contact
+proofs are mandatory; all membership must resolve, with matched distance policies
+and per-pass classification limits. Empty results are intentional. This connects
+previous ownership and classification stages to final internal native results,
+without adding surface-pair discovery or editor routing. General curved cut
+contact and the cylinder chain remain unfinished. See `ANALYTIC_GRAPH_BOOLEAN.md`.
+
+The graph Boolean integration exposed two further planar contact limits. Exact
+original spatial Line endpoints now support straight-plane one-sided proofs
+without requiring derived maps. A shared native border proof additionally
+excludes a one-sided opposite polygon whose remaining contacts are all candidate
+boundary vertices/edges; all endpoint incidence and stored vertex coordinates
+must agree exactly. This enables the tested box entering one side of a solid,
+including a nonconvex face with a hole and an untouched curved operand shell.
+Two L-shaped pieces both straddling opposite support planes remain explicitly
+Unresolved and require a more general finite contact-interval proof. Geometrically
+identical but unjoined opposing edges also remain unresolved. Native operation,
+volume, material, identity, pruning and persistence checks passed; no new editor
+Boolean capability is claimed.
+
+### Finite contact intervals for straight planar nonconvex pieces
+
+Analytic classification now enumerates all exact border/plane contacts, orders
+the common-line partition and checks exact polygon winding at every event and
+every complete intervening open interval. Original parameter roots and world
+coordinates must be exactly representable. Candidate open material must avoid
+the entire opposite face; shared borders require native common identities and
+whole-interval coverage. Work shares the halfspace quota. The formerly unresolved
+two-L-shaped-box-face fixture now passes all operations, with volume/closure,
+axis permutation and affine shear checks. Nonrepresentable roots, coincidence,
+unjoined contacts and general curved contact remain unresolved. The cylinder
+chain and editor routing remain unfinished.
+
+### Cylinder cut pieces meeting oblique planes
+
+Regular Cylinder candidates can now exclude a Plane from their whole open
+interior when the plane has an exactly nonzero axial derivative and complete
+native spatial borders share one weak side. Exact Line/Conic scalar bounds and
+positive spline control hulls establish borders; the absence of interior
+stationary points establishes the entire patch. This adds oblique cutting-plane
+contact beyond the old affine-in-UV proof. Shared predicate quotas and strict
+fallbacks apply. Tests distinguish inside, outside and crossing patches with
+verified fitted cut maps and a common affine shear. General curved Boolean
+assembly, Cylinder/Cylinder discovery, stored NURBS surfaces and editor routing
+remain pending.
+
+### Reduce repeated arithmetic in curved map verification
+
+Profiling the slow oblique-cylinder regression identified interval Taylor-jet
+arithmetic in map fitting and repeated model validation. Finite jet products now
+skip structurally zero derivatives, and finite constant-denominator quotients
+avoid zero recursive terms. Nonfinite paths, rounding, derivative order, limits
+and acceptance policy retain their original behavior. A focused map benchmark
+showed roughly 40% less time with identical status, visits, segments and reported
+bound. This is performance groundwork for the native curved pipeline; no new
+surface pair, editor routing or cylinder-chain support is claimed.
+
+### Shared exact cubic bounds for spatial and UV borders
+
+Native Cubic spatial borders now participate in the oblique Cylinder/Plane
+open-interior proof. Exact scalar power coefficients feed the same original-trim
+Bernstein helper as UV cubic halfspaces, preserving arithmetic guards and
+predicate quotas. All five currently stored curve kinds now have conservative
+routes in that proof. The curved-cut fixture uses genuine monotone cubic
+parameterizations with nonzero cubic terms, exact endpoints and reversed trims.
+This is curve-type coverage in a support-level proof; general curved Boolean
+assembly, NURBS surface storage and editor integration remain unfinished.
+
+### Sphere cut pieces meeting planes away from stationary points
+
+The complete native border proof can now classify regular Sphere patches when
+both plane-distance extrema on the affine sphere are exactly excluded from the
+candidate's padded material box. Algebraic comparisons avoid rounded roots and
+check signs before squared comparisons. The same five curve-kind border routes
+are reused; certified short Conic sign strips permit latitude/meridian contact
+without sampling. Extrema inside or on the box give no proof. Shared predicate
+quotas and strict mode remain enforced. This expands internal spherical cut-piece
+classification without adding curved/curved discovery or editor routing.
+
+
+### Spherical extrema with a safe plane sign
+
+Extended the optional whole-piece sphere/plane classifier: a stationary point
+inside the material bound is now admissible when its exact plane value is
+strictly on the already-proved border side. Values C +/- sqrt(H) use original
+coefficient signs and C^2-H comparisons. A zero or wrong-side extremum still
+needs strict exclusion from the complete padded box. Complete border proof and
+shared predicate quotas remain required. See ANALYTIC_REGION_CLASSIFICATION.md.
+General curved discovery/assembly, the cylinder chain and stored NURBS surface
+support remain unfinished; this does not change editor routing or storage.
+
+Verification: rebuilt Blender and four native test programs. Quadric checks
+passed; face-selection checks passed in 235.99 s, including contact-enabled
+hidden bulge, original/sheared spherical cases, strict mode and quota failure.
+Face-region and Boolean CTests passed in 1.51 s. Ten background Blender checks
+passed in 1.646 s (the cylinder-chain check still expects the unsupported
+operation error). `git diff --check` passed. Executable remains
+`/home/molotovgirl/Desktop/build_linux/bin/blender`. Nothing pushed.
+
+
+### Exact correlated Conic boundary sides
+
+Added an exact full-support Conic/Plane weak-side predicate based on
+C^2-A^2-B^2, used by the optional curved/plane face classifier before its
+trimmed rectangle fallback. It admits safe elliptic borders that independent
+sin/cos ranges could not prove and preserves exact tangent boundary contact.
+It supplies no strict face membership by itself; complete borders and safe or
+excluded stationary points remain required. Quotas and invalid arithmetic fail
+closed. See ANALYTIC_REGION_CLASSIFICATION.md for contracts and regressions.
+The general curved solver and cylinder chain remain unfinished.
+
+Verification: rebuilt Blender and all four affected/related native test programs.
+Quadric tests passed; face-selection passed in 246.08 s, including contact-enabled
+hidden-bulge and original/sheared sphere/cylinder cases, strict mode and quotas.
+Face-region and Boolean CTests passed in 1.71 s. Ten background Blender checks
+passed in 2.931 s; the cylinder-chain check still expects unsupported operation.
+Executable: `/home/molotovgirl/Desktop/build_linux/bin/blender`.
+`git diff --check` passed. No editor routing/schema change. Nothing pushed.
+
+
+### Strict cylinder/plane support separation
+
+Reused correlated Conic bounds for a strict entire-cylinder plane proof when
+the axial projection is exactly zero. Integrated in both operand orientations
+under `use_plane_bounds`, including default strict mode, with shared work quota.
+The whole-face diagonal-prism regression checks coarse overlap, proof disable,
+common shear, persistence and atomic quota failure. This improves classification;
+curved support intersection discovery and the cylinder chain remain unfinished.
+See ANALYTIC_REGION_CLASSIFICATION.md for the mathematical contract.
+
+Verification: Blender and four native test programs rebuilt without compiler
+warnings. Quadric checks passed. The new whole-face regression also passed in
+isolation (including common shear, disabled proof and quota rejection), then the
+full face-selection program passed in 173.93 s. Face-region and Boolean CTests
+passed in 1.19 s; ten background Blender checks passed in 1.402 s. The
+cylinder-chain host check still expects unsupported operation. Build:
+`/home/molotovgirl/Desktop/build_linux/bin/blender`. `git diff --check` passed.
+Nothing pushed; general curved Booleans remain unfinished.
+
+
+### Shared exact quadric/plane support bound
+
+Generalized the strict cylinder/plane helper to Sphere and Cylinder, replacing
+the earlier cylinder-specific API with `quadric_plane_support_strict_side`.
+Conic border bounds and quadric support bounds share exact squared-norm/sign
+arithmetic while retaining weak boundary versus strict support semantics. The
+whole-face diagonal prism test now covers both types, including shear, proof
+disable, quotas and persistence. Sphere uses all three frame axes; an unbounded
+Cylinder cannot inherit its bounded axial clearance. General curved discovery,
+complete assembly, stored NURBS surfaces and the cylinder chain are unfinished.
+
+Verification: rebuilt Blender and four native test programs without compiler
+warnings. Quadric tests passed, including three-axis sphere tangency/clearance
+and unchanged cylinder/Conic contracts. Both whole-face diagonal-prism fixtures
+passed in isolation, including sheared geometry, disabled proof and quota checks.
+Full face-selection passed in 178.29 s. Face-region/Boolean CTests passed in
+1.85 s; ten background Blender checks passed in 2.523 s. The cylinder-chain host
+check still expects unsupported operation. Executable remains
+`/home/molotovgirl/Desktop/build_linux/bin/blender`. `git diff --check` passed.
+Nothing pushed. General curved Booleans remain unfinished.
+
+
+### Exact curved/curved support clearance
+
+Added a shared witness-axis support separation predicate for affine
+Sphere/Sphere, Sphere/Cylinder and Cylinder/Cylinder pairs. Exact nested-root
+inequalities prove a strict projected gap; any Cylinder must have exact zero
+axial projection. Classification proposes a center-difference axis and reserves
+shared quadric work budget before finite-box refinement. A closed curved-body
+whole-face fixture checks the Outside result, proof disable, quota failure and
+persistence. The witness is conservative and does not discover intersections.
+General curved Booleans, stored NURBS surfaces and the cylinder chain remain
+unfinished. See ANALYTIC_REGION_CLASSIFICATION.md for contracts and checks.
+
+Verification: Blender and four native test programs rebuilt without compiler
+warnings. Quadric tests passed, including exact and adjacent-double projected
+gaps, both supported types, poor/reversed axes and transformed affine witness.
+The new whole-face curved/curved fixture passed in isolation. Full face-selection
+passed in 160.58 s, retaining hidden-bulge, original/sheared contact, strict mode,
+quota and persistence regressions. Face-region/Boolean CTests passed in 1.52 s;
+ten background Blender checks passed in 1.459 s. The cylinder-chain check still
+expects unsupported operation. `git diff --check` passed. Executable:
+`/home/molotovgirl/Desktop/build_linux/bin/blender`. Nothing pushed.
+General curved Booleans remain unfinished.
+
+
+### Exact axial Plane/Cylinder support generators
+
+Added exact original-coefficient axial-parallel and discriminant decisions for
+Plane/Cylinder sections, yielding separated support, one tangent Line or two
+crossing Lines. Direct algebraic coordinate construction replaces trig inversion
+in this opt-in native path. Rounded Lines require the existing complete support
+check; numeric failure/collapsed branches fail atomically. Routed through
+`intersect_surfaces(..., prefer_exact_planar=true)` for stored Cylinders. Tests
+cover adjacent-double contact, shear, branch collapse, invalid data and operand
+reversal. Bounded generator clipping, event/map/graph integration and the
+cylinder-chain Boolean remain unfinished. See CYLINDER_SECTIONS.md.
+
+Verification: rebuilt Blender plus quadric, surface-intersection, face-region and
+intersection-graph test programs. Quadric and surface-intersection programs
+passed; face-region/graph CTests passed in 1.21 s. Ten background Blender checks
+passed in 1.101 s, with the cylinder-chain case still expecting unsupported
+operation. The build reported existing Coedge-copy warnings in boolean_face.cc;
+no generator/intersector compiler warnings occurred. `git diff --check` passed.
+Executable rebuilt at `/home/molotovgirl/Desktop/build_linux/bin/blender`.
+Nothing pushed. Bounded generator clipping and general curved Booleans remain
+unfinished.
+
+
+### Bounded Plane/Cylinder generator intervals
+
+Added a multi-branch axial section API that clips both exact-decision support
+Lines against both bounded source trims, including holes. Complete border
+contacts precede interval material queries. Events retain native edge parameters;
+only shared native vertex identity merges endpoints. Ambiguous branch/order,
+coincident/tangent contacts, missing maps and shared quota failures clear all
+partial geometry. Tests cover one generator, holes in both faces, affine shear,
+attachments, quotas and persistence/source contracts. Existing periodic-Conic
+graph routes are unchanged. Map/graph integration, general curved assembly and
+the cylinder chain remain unfinished. See CYLINDER_SECTIONS.md.
+
+Generator clip validation explicitly requires maps on every curved border and
+one resolved face reconstructed in the supplied regular chart. An initial
+regression exposed that the older analytic-cylinder classifier can bypass map
+validation; the new path now performs its own chart preparation before emitting
+any intervals. That legacy shortcut cannot authorize an unchecked result here.
+
+Verification: rebuilt Blender and the quadric, face-region and intersection-graph
+programs. Expanded quadric checks passed after fixing explicit chart/map
+preparation exposed by the missing-map regression. New clipping tests retain
+one generator and three material stretches with holes in both source faces;
+source attachments, ambiguity, tangency, separation, shared limits and common
+shear passed. Face-region/graph CTests passed in 1.14 s. Ten background Blender
+checks passed in 1.062 s; the cylinder-chain check still expects unsupported
+operation. Existing Coedge-copy warnings in boolean_face.cc remain. Build:
+`/home/molotovgirl/Desktop/build_linux/bin/blender`. `git diff --check` passed.
+Nothing pushed. Map/graph/editor integration and general curved Booleans remain
+unfinished.
+
+
+### Generator Lines in the paired-map/shared-graph pipeline
+
+Extended the common Plane/quadric mapper to choose exact axial generator
+clipping for stored Cylinders, preserving spatial Line supports and verified
+maps on both faces. Single, typed batch and generic quadric batch graph APIs
+share interval mapping, deterministic allocation and aggregate fitting/event/cut
+limits. Tests cover one/three native Line cuts, persistence, common shear,
+Line/Conic batch collection, late rejection and single-face Cylinder splitting
+into opposite uses of one shared cut edge. Complete paired-face reconstruction
+still needs the other operand cuts; curved-face Line/Conic crossing discovery,
+whole operand coverage, editor integration and the cylinder chain are unfinished.
+See CYLINDER_SECTIONS.md for the precise scope.
+
+Verification: rebuilt Blender and the quadric, face-region and intersection-graph
+programs. Expanded quadric tests passed: native Line cuts retain verified paired
+maps, reload, survive common shear, share deterministic typed/generic mixed
+batch allocation, reject fitting/late-contact failures and split the Cylinder
+wall into two opposite uses of one shared native cut edge. The initial test
+incorrectly used complete-graph reconstruction with only one incident face;
+it was corrected to the intended per-face reconstruction API, preserving the
+complete-batch coverage requirement. Face-region/graph CTests passed in 1.73 s;
+ten background Blender checks passed in 2.495 s, with the cylinder chain still
+expecting unsupported operation. `git diff --check` passed. Executable:
+`/home/molotovgirl/Desktop/build_linux/bin/blender`. Nothing pushed.
+Curved-face mutual crossing discovery, complete operand reconstruction/assembly
+and editor Boolean integration remain unfinished.
+
+
+### Generator/Conic junction discovery on Cylinder faces
+
+Extended curved-cut crossing discovery to generator Lines against Conics,
+retaining exact Line/Plane roots and conditioned native Conic trim inversion.
+Shared Line parameters participate in the existing exact common-support multiway
+witness checks. Parallel generator supports and separated identical-parameter
+trims can be excluded by exact gap predicates; unresolved ownership stays closed.
+Tests cover four-region and six-region native Cylinder reconstruction, separated
+Lines and late quota failure. This does not discover Cylinder/Cylinder supports
+or complete operand Boolean assembly/editor integration. See CYLINDER_SECTIONS.md.
+
+Verification: rebuilt Blender and the quadric, face-region and intersection-graph
+programs. Expanded quadric checks passed, including a generator/Conic junction
+partitioned into four fragments/four reconstructed Cylinder regions; a shared
+three-cut witness partitioned into six fragments/six regions; common affine
+shear; typed/generic discovery; separated collinear trims; distinct parallel
+branches; and atomic late pair-budget failure. Counts describe test fixtures,
+not an algorithmic maximum. Face-region/graph CTests passed in 1.27 s; ten
+background Blender checks passed in 1.243 s. The cylinder-chain host case still
+expects unsupported operation. `git diff --check` passed. Executable:
+`/home/molotovgirl/Desktop/build_linux/bin/blender`. Nothing pushed. General
+support intersection discovery, full operand assembly and editor use remain
+unfinished.
+
+
+### Finite Line trims with independent native parameters
+
+Generator cut exclusion now proves coordinate clearance from original Line
+coefficients and finite trim parameters, accepting shifted origins, independent
+speeds and reversed parameter directions. It requires a strict gap exceeding
+four world tolerances using exact product sums; rounded endpoints establish no
+identity or separation. Shared endpoint and parallel-support proofs remain, and
+near/coincident ownership still fails closed under the same work budget.
+
+Expanded quadric checks passed with three independently parameterized cuts,
+both input orders, common shear, insufficient-clearance and visit-limit failures,
+verified paired maps and unchanged source bytes. Intersection-graph CTest and ten
+background Blender checks passed. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+The cylinder-chain host check still expects unsupported operation. Full curved
+support discovery, operand assembly and editor integration remain unfinished.
+Nothing pushed.
+
+
+### Existing generator endpoint identity across native parameters
+
+Line cut pieces with independent origins, speeds and reversed native parameters
+can now retain an existing shared endpoint without a new event. Exact endpoint
+incidence at the same stored vertex plus opposite open coordinate slabs proves
+that the interiors cannot overlap. This replaces the identical-parameter-only
+shortcut; numerical proximity and a shared vertex ID alone do not establish
+that proof. Existing pair work limits and atomic failures remain.
+
+Expanded quadric checks passed with both cut orders and common shear, including
+reconstruction of a two-piece cut into two Cylinder wall regions. Coincident
+separate vertex identities, tiny nonexact endpoint incidence within general
+source tolerance, and overlapping pieces remain unresolved. The reconstruction
+fixture was corrected to reuse original cut-to-border vertex IDs, preserving
+the native identity requirement. Intersection-graph CTest and ten background
+Blender checks passed. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+The cylinder-chain host case still expects unsupported operation. Complete
+curved support discovery, operand assembly and editor use remain unfinished.
+Nothing pushed.
+
+
+### Identical Conic trim windows across angular zero
+
+Removed the positive-angle-only restriction on identical native Conic trims.
+A common injective window is now checked with original-parameter product sums
+and an unused angular guard of twice the larger conditioning allowance.
+Separated native intervals or exactly adjacent intervals with an already shared
+endpoint ID need no event. Unknown/near contacts and ambiguous periodic overlap
+stay unresolved; no normalization changes source curves or parameters.
+
+Expanded quadric checks passed with zero-angle adjacency, reversed cut/edge
+order, finite separation, two-region native Cylinder wall reconstruction and
+common shear. Negative checks cover separate coincident vertices, tiny gaps,
+same-turn overlap and physical overlap after either plus or minus a full-turn
+parameter shift. Input bytes stay unchanged. Intersection-graph CTest and ten
+background Blender checks passed. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+The cylinder-chain host check still expects unsupported operation. Full curved
+support discovery, operand assembly and editor integration remain unfinished.
+Nothing pushed.
+
+
+### Conic cuts with an exactly reversed angle direction
+
+Common-frame finite trim comparison now recognizes identical original centers
+and cosine axes with exactly opposite sine axes, using b(t)=a(-t). Sign-
+reversed interval bounds and original endpoint parameter lookup preserve
+native geometry, maps and IDs. The existing guarded injective window and
+shared endpoint/strict gap rules apply; this is not arbitrary Conic coincidence
+or phase-rotation resolution.
+
+Expanded quadric checks passed with existing shared endpoints, clear gaps,
+either reference frame, affine shear, immutable source bytes and two native
+Cylinder wall regions reconstructed from oppositely parameterized cut pieces.
+Unknown coincident IDs, near gaps, overlap, shifted periodic overlap and a
+one-double-step change to the frame stay unresolved. Intersection-graph CTest
+and ten background Blender checks passed. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+The cylinder-chain host check still expects unsupported operation. Complete
+curved support discovery, operand assembly and editor integration remain
+unfinished. Nothing pushed.
+
+
+### Unified Plane/Plane and Plane/quadric supplied-pair collection
+
+Added `build_analytic_graph_batch` so flat-to-flat cuts can participate in the
+same boundary-attachment graph transaction as Plane/Sphere and Plane/Cylinder
+Conics/generators. Face order is canonicalized with matching chart order, and
+reversed duplicate pairs fail. One shared collector retains aggregate raw event,
+cut and curved fitting budgets, deterministic allocation and atomic failure.
+Plane/Plane uses the existing bounded native section and planar map path.
+Curved/curved pairs remain unsupported. This fills a collection gap; complete
+operand pair discovery, cross-scope junction identity proofs, reconstruction,
+Boolean assembly and curved editor use still require further work.
+
+Expanded quadric checks passed for a three-cut mixed flat/curved/generator batch,
+verified paired maps, request/operand reversal, native persistence and two-region
+planar reconstruction. Reversed duplicates, later cut-budget failure, invalid
+faces and unsupported pairs reject without partial output. All-empty collection
+preserves source bytes, and the existing mixed Sphere/Cylinder graph allocates
+identically through the new entry point. Two related native CTests and ten
+background Blender checks passed. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+The cylinder-chain host check still expects unsupported operation. Nothing pushed.
+
+### Supplied analytic pairs through complete incident-face reconstruction
+
+Added `split_analytic_face_pairs` to connect unified collection, supported cut
+crossing resolution, native partitioning and ALL incident face reconstruction
+atomically. Requests are derived in sorted source-ID order. One curved face
+requires one consistent regular chart across pair occurrences. Stages require
+matching positive tolerances, valid work/cut policies and a total output-face
+cap. Boundary changes remain distinct from junction changes; originals remain
+in the intermediate model. Empty discovery preserves the source and returns no
+replacement faces. Shared cut-policy validation now also covers empty discovery.
+
+Expanded quadric checks passed: a Plane/Sphere supplied pair matches the direct
+graph resolver, and a mixed curved/planar pair batch reconstructs four incident
+faces into eight native pieces with stable allocation under pair/operand reversal.
+Persistence and immutable source checks pass. Face limits, conflicting charts,
+incomplete slits, mismatched tolerances and invalid empty-stage policy reject
+without partial output. Two related native CTests and ten background Blender
+checks passed. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+Complete operand pair coverage, cross-scope junction identity proofs, membership
+classification, Boolean shell assembly and curved editor integration remain
+unfinished. The cylinder-chain host case still expects unsupported operation.
+Nothing pushed.
+
+
+### Exact native junction identity across discovery stages
+
+Added bounded `reconcile_exact_cut_events`: already discovered interior events
+can share identity through an identical native edge/parameter attachment only
+when original-coefficient predicates put every attachment at one exact represented
+point. Lines at finite interior parameters and Conics at native angle zero are
+covered. Arbitrary angles, approximate coefficient agreement, differing shared
+parameters, endpoint aliases and unrepresentable witnesses remain unresolved.
+The helper is used within repeated planar Line/Conic roots, mixed planar stages
+and planar-versus-curved discovery scopes. Joined events count once toward
+aggregate output event limits, including a one-event quota. Scans consume the
+caller work budget and all later failures remain atomic.
+
+Planar Line/Line discovery now verifies opposite Sphere/Cylinder maps but only
+compares cuts sharing Plane incidences. This removes an earlier generator-Line
+restriction that blocked a genuinely planar crossing before the common identity
+proof could run. Other unsupported incidence types still fail.
+
+Expanded quadric checks passed with a three-cut cross-scope junction at (1,0,0),
+six native fragments, one junction vertex and four Cylinder wall regions. A
+second exact Line checks repeated Line/Conic roots and four native attachments
+under one mixed-stage event. Changed shared parameters and exhausted visit work
+reject without events; source bytes remain unchanged. Complete face resolution
+reaches its expected remaining planar slit failure. Three native test programs
+and ten background Blender checks passed. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+General junction identity, complete operand pair coverage, full curved Boolean
+assembly and editor use remain unfinished. The cylinder-chain host case still
+expects unsupported operation. Nothing pushed.
+
+
+### Nonzero Conic angles anchored by a shared exact Line
+
+Exact event reconciliation now selects a shared native Line before a shared
+Conic when available. Every Line attachment still needs exact original-
+coefficient incidence at the represented witness. Nonzero-angle Conics can use
+exact incidence on their original plane and implicit ellipse; their stored
+angles remain numerically checked correspondences under the prevalidated
+discovery branch/range contract. No geometry, parameter or topology is rewritten.
+Each implicit proof reserves 32 shared visit units. Conic-only nonzero-angle
+identity and differing shared parameters remain unresolved.
+
+Expanded quadric checks passed at represented point (3,4,0) on a radius-five
+Conic with an angle away from zero: planar and curved events share one identity,
+three attachments and six fragments, reconstructing four Cylinder wall regions.
+A one-double-step axis perturbation, incorrect native angle and insufficient
+proof budget reject without an event. Source bytes remain unchanged. Two
+related native CTests and ten background Blender checks passed. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+General junction identity, complete operand cut coverage, full curved Boolean
+assembly and editor use remain unfinished. The cylinder-chain host check still
+expects unsupported operation. Nothing pushed.
+
+
+### Independent exact Line anchors on a shared nonzero-angle Conic
+
+Generalized the event witness selection: if EACH already validated event has a
+Line attachment, the shared native edge/parameter can be the Conic. A native
+Line supplies the witness, every attached Line is checked exactly against it,
+and all Conics retain exact plane/ellipse incidence plus numerical angle
+correspondence. A common Line is preferred; otherwise the lowest-ID Line is
+selected deterministically. Missing Line evidence in either event still blocks
+nonzero-angle identity. Proximity and shared angle alone establish no identity.
+Existing visit accounting, event limits and source immutability remain.
+
+Expanded quadric checks passed at (3,4,0): independent Lines join through one
+nonzero-angle Conic attachment in either event order, while a nearby different
+Line point rejects. Repeated Line/Conic discovery yields one event with three
+attachments; mixed discovery retains four under a one-event cap. Native
+partitioning yields eight fragments and one junction, with persistence and
+unchanged source bytes verified. Two related native CTests and ten background
+Blender checks passed. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+Complete operand cut coverage, general Conic-only identity, full curved Boolean
+assembly and editor integration remain unfinished. The cylinder-chain host
+check still expects unsupported operation. Nothing pushed.
+
+
+### Automatic complete operand cross-pair discovery and internal Boolean entry
+
+Added `build_analytic_operand_graph` to enumerate all cross-pairs of disjoint
+face groups under shared collection caps. Plane/Plane and Plane/Sphere or
+Cylinder families use the existing bounded native section pipeline; unsupported
+curved/curved pairs fail rather than disappearing from coverage. Original
+regular charts remain required on curved faces. Missing Plane charts are
+derived from native trim projections/bounds, including holes, with a bounded
+border scan. Chart padding establishes no incidence or identity.
+
+Added `boolean_analytic_face_groups`, connecting automatic discovery to closed
+operand reconstruction, whole-region membership, selection and pruned native
+shell assembly. Matching distances and all prior stage restrictions remain.
+This is internal and introduces no new editor dispatch or storage schema.
+
+Expanded quadric checks passed for derived Plane charts, all-pair enumeration
+including a separated pair, operand reversal, budget/ownership/chart failures
+and explicit rejection of unsupported curved pairs. Face-selection checks prove
+that automatic planar discovery reproduces the known native graph and a closed
+box union with expected volume and one shell. The full face-selection CTest
+passed in 164.87 s; two related native CTests and ten background Blender checks
+passed. Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`;
+`git diff --check` passed. Curved/curved surface intersection discovery, general
+NURBS support, complete curved Boolean coverage and editor integration remain
+unfinished. The cylinder-chain host check still expects unsupported operation.
+Nothing pushed.
+
+
+### Checked complete-face separation in automatic curved operand discovery
+
+Removed blanket rejection of two groups containing curved faces. A bounded
+preparation pass verifies simple connected native trim regions, complete UV map
+coverage and charts before using padded outward complete-face bounds. Curved
+bounds cover the full surface image of the trim rectangle, including bulges.
+Strict box gaps can exclude any pair; remaining Sphere/Cylinder pairs may use
+the exact support-separation predicate with the center-difference witness axis.
+Unproved curved pairs remain unsupported, and touching/overlap is not solved.
+Every original pair still counts against the cross-product cap. Policies are
+validated even for all-excluded output, and no temporary prepared geometry is
+published or substituted for source data.
+
+Expanded tests passed for two separated closed curved bands: automatic graph
+collection preserves source bytes in either order, and group union matches the
+existing separated native Boolean. Missing maps/invalid work still reject.
+Diagonal Sphere supports with overlapping face boxes are excluded by exact
+support proof, while tangent supports remain unresolved. Four native programs
+and ten background Blender checks passed; the full face-selection CTest took
+165.94 s. Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`;
+`git diff --check` passed. Actual curved/curved intersection solving, general
+NURBS support, complete curved Boolean assembly and editor use remain unfinished.
+The cylinder-chain host check still expects unsupported operation. Nothing pushed.
+
+
+### Parallel affine Cylinder/Cylinder support intersection
+
+Added `intersect_parallel_cylinders` for exactly matching radial frames and
+exactly parallel nonzero axial directions. Original determinant expansions
+decide coincidence and the sign of 4*D^2-(Nx^2+Ny^2), yielding separation, a
+tangent generator or two unbounded native Lines. Coordinate construction is
+rounded and must pass both support checks; collapsed/nonfinite results clear
+all curves. Canonical origin/axis order preserves coefficients on operand
+reversal. Axial scaling/sign changes are supported. Other valid radial frames
+and nonparallel axes remain Uncertain; invalid inputs/arithmetic return no
+result. Opt-in surface dispatch uses the primitive without changing legacy
+behavior. No finite face clipping, graph publication or Boolean result is added.
+
+Three native test programs and ten background Blender checks passed. Expanded
+quadric checks cover exact branch/tangent decisions at adjacent-double offsets,
+coincidence under axial shifts, support incidence on both Cylinders, exact
+represented 3-4-5 roots after common affine shear/translation, reversed axial
+direction, unsupported skew/near-frame cases and collapsed construction.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`;
+`git diff --check` passed. Actual bounded Cylinder/Cylinder cuts, paired maps,
+complete graph/face reconstruction, general curved intersection and editor
+integration remain unfinished. The cylinder-chain host check still expects
+unsupported operation. Nothing pushed.
+
+
+### Bounded matching-frame parallel Cylinder/Cylinder sections
+
+Added an exactly verified radical Plane constructor: rounded midpoint and
+direction proposals must satisfy original homogeneous equal-power equations
+for the origin and both axes. Unrepresentable proposals remain unresolved.
+Added `section_parallel_cylinder_faces`, verifying both source charts/maps and
+complete trims before collecting all boundary events in one native Plane query.
+A shared generator-material helper partitions both native support branches by
+every event and retains only inside/inside intervals, including holes. It
+reuses original edge/vertex identity, strict ordering and atomic budget/contact
+rules from Plane/Cylinder clipping; no position weld is introduced.
+
+Four native programs and ten background Blender checks passed. Fixtures retain
+two finite spans of total native length eight, or three spans of length 7.5
+when a hole splits one branch. Operand reversal and common affine shear preserve
+material, every span retains original attachments, and source bytes stay
+unchanged. Exact radical incidence, missing maps, event/interval limits,
+coincident/tangent supports, separated empty output and unrepresentable midpoint
+rejection pass. Prior Plane/Cylinder generator tests pass after extracting the
+shared clipping helper. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+Paired Cylinder maps, shared graph collection, general branch/border identity,
+complete curved Boolean assembly and editor integration remain unfinished. The
+cylinder-chain host check still expects unsupported operation. Nothing pushed.
+
+
+### Paired Cylinder maps and shared native intersection graph
+
+Connected bounded matching-frame parallel Cylinder sections to the unified
+analytic graph collector. Every finite Line interval receives verified maps on
+both incident Cylinders under shared fitting budgets, then original boundary
+events create one native shared edge in the graph transaction. Pair IDs/charts
+normalize together. Automatic operand collection now forwards unexcluded
+Cylinder pairs into this path. Unsupported frames/contacts/radical planes still
+fail; other unsupported curved families remain unresolved.
+
+Cylinder-only Line/Line incidences can now use the existing strict separation
+proof without an incident Plane. Line/Conic and multiway Plane restrictions
+remain. Complete incident-face graphs are still required; interior slits do not
+become valid partitions merely because paired maps exist.
+
+Four native programs and ten background Blender checks passed. Two/three native
+Line cuts retain verified paired maps, stable allocation under reversal, common
+affine shear, persistence and source immutability. Automatic discovery matches
+the supplied graph. A wall spanned by the cuts reconstructs three native regions
+with or without a generator-crossing hole. Fitting limits fail atomically.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`;
+`git diff --check` passed. Full solid cut coverage, contact identity, complete
+curved Boolean assembly and editor dispatch remain unfinished. The cylinder-
+chain host case still expects unsupported operation. Nothing pushed.
+
+
+### Cylinder-only generator/Conic crossings and cross-face junction identity
+
+Generator Lines now need only the opposing Conic's original Plane for crossing
+discovery; Cylinder/Cylinder Lines no longer require an unrelated Plane use.
+Repeated discoveries first use the exact native-attachment witness. The original
+common-support fallback can obtain its two Planes from available Conic/Plane
+attachments; a Line lacking a Plane must instead pass exact original-coordinate
+incidence at the represented witness. Existing angular correspondence, trim,
+transversality and unique-support-root checks remain.
+
+Junctions discovered through distinct curved faces may share identity only
+through the bounded exact-attachment proof. All added work consumes the caller
+visit budget; unknown identity, several nearby events and later limits still
+fail atomically. No source geometry/parameters are rewritten.
+
+Four native programs and ten background Blender checks passed. A five-cut graph
+with Cylinder-only Lines and Conics on both faces shares three represented
+junctions with four/three/two attachments, partitions into fourteen fragments
+and reconstructs nine native first-wall regions. Persistence, cut reordering,
+source immutability and a late event limit pass. Full resolution reaches its
+expected remaining slit failure. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+Complete solid cut coverage, general contact/endpoint identity, full curved
+Boolean assembly and editor dispatch remain unfinished. The cylinder-chain host
+case still expects unsupported operation. Nothing pushed.
+
+
+### Exact common generator-border endpoints for matching face extents
+
+Added a bounded border-event identity proof. A Conic border Plane gives a
+proposed generator parameter whose original Plane equation must vanish exactly
+with nonzero slope. The represented generator point must satisfy exact native
+coordinate incidence and every attached border constraint: Conic Plane/ellipse
+incidence plus angular correspondence, or original Line coordinates. Nearness
+only selects candidates. Different existing vertex IDs remain unaliased; any
+retained native vertex must equal the witness coordinates. Original attachments
+are combined and local IDs compacted before interval classification.
+
+BoundaryPlaneOptions has a separate max_junction_visits cap, default 1048576;
+zero disables this proof. Limit/unsupported identity failures clear output. No
+source geometry/parameters/vertex positions are changed.
+
+Four native programs and ten background Blender checks passed. Represented
+3-4-5 Cylinder branch points at equal cap heights coalesce eight contacts into
+four endpoints, retain both attachments and reconstruct both walls into six
+regions, also after affine shear. Operand reversal, maps, source immutability
+and persistence pass. A 1e-10 height mismatch, disabled/starved proof work and
+incomplete opposite hole-wall cuts reject without partial output. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+General algebraic/unrepresented witnesses, vertex alias ownership, complete
+closed-solid cut coverage/assembly and editor integration remain unfinished.
+The cylinder-chain host check still expects unsupported operation. Nothing pushed.
+
+
+### Common Cylinder cap identity without exact radial point coordinates
+
+Added an alternate border-identity certificate for matching parallel Cylinders.
+If the rounded generator point is not exactly on the original ellipses, verify
+the original Conics are exact radial sections of their owning Cylinders: identical
+radial axes, exactly axial center offsets, one common transverse Plane, both face
+owners present, and exact generator incidence in the verified radical Plane.
+The existing unique generator-branch assignment isolates the common root. Native
+angle/trim correspondence and exact Line/cap incidence still apply; numerical
+nearness alone never establishes event identity. Unsupported constraints remain
+unresolved, with all added work bounded by max_junction_visits.
+
+Radius-one fixtures at offsets 1, 1.25 and 1.5 exercise nonrepresentable radial
+roots explicitly, retaining four paired endpoints and reconstructing both walls
+into six regions. Tests include reversed operands, automatic collection, maps,
+persistence and immutable inputs. A 1e-10 cap-height mismatch and one-ULP radial
+axis mismatch reject atomically. General algebraic witnesses, rotated/reparameterized
+cap frames, full closed-solid cut coverage/assembly and editor dispatch remain
+unfinished. The cylinder-chain host check still expects unsupported operation.
+
+Four native test programs and ten background Blender checks passed. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; `git diff --check` passed.
+Nothing pushed.
+
+### Native Conic/quadric border discovery and cap reconstruction
+
+Added bounded native elliptic-Conic intersection against full affine Sphere and
+Cylinder supports. Original-frame interval coefficients feed the root-search
+machinery shared with coplanar Conic/Conic intersection; no reconstructed opposing
+ellipse or artificial section seam is needed. The complete original trim is
+searched, and accepted transverse roots retain strictly interior parameters and
+checked world uncertainty. Sphere uses all three local coordinates. This keeps
+platform-libm numerical assumptions explicit; tangent/coincident/endpoint and
+unresolved conditioning cases fail atomically rather than inventing identities.
+
+The boundary collector now handles Line/Conic outer and hole edges, with a new
+shared max_conic_visits policy (default 131072, upper bound 1048576, zero disables
+Conic work). Diagnostic work survives failures. Periodic and generator section
+results retain consumed work; graph batches charge even queries with no retained
+cuts. Existing Line predicates and endpoint rules remain intact.
+
+Tests exercise four roots, reversal, trim exclusion, tilted Conic/Sphere geometry,
+common affine reflection/shear, separated/tangent/coincident cases and work/root
+limits. Circular cap borders produce retained bounded Cylinder arcs; a Conic hole
+removes material correctly. Two cap pairs enter the native mapped graph, and a cap
+splits into two native faces with save/reload, deterministic allocation and
+immutable input. Aggregate pair and late event exhaustion reject atomically.
+Coincident cap regions, border/cut overlap ownership, full closed-solid assembly,
+NURBS surface storage and curved editor dispatch remain unfinished. The original
+cylinder-chain host check still expects unsupported operation. Nothing pushed.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Exact generator endpoint meeting a Conic interior
+
+Curved cut discovery can now retain an existing generator endpoint as a junction
+in the interior of a transverse Conic cut. The root must equal an original Line
+trim endpoint exactly, its stored native vertex must equal the represented root,
+and original Line coordinate predicates must vanish. The point must also satisfy
+the original Conic Plane and implicit ellipse exactly; the retained Conic angle
+still needs the existing checked interior/range/correspondence rules. Near-end
+interior roots are never snapped, and proximity alone supplies no identity.
+
+The emitted event explicitly retains the Line endpoint vertex. Native graph
+partitioning leaves that Line intact and splits the Conic using the same vertex,
+without allocating a duplicate point. Work is charged to the shared junction
+budget and later failure clears earlier events. A multiway candidate involving
+an endpoint remains unresolved pending a joint attachment proof; it cannot enter
+the older interior-event merge path and silently lose endpoint ownership.
+
+Regression coverage uses the represented (3,4,0) point on a radius-five Cylinder,
+with a Cylinder/Cylinder generator and a Plane/Cylinder Conic. It checks one
+endpoint junction, three retained cut fragments, no extra vertex, persistence,
+reversed Line traversal/cut order, immutable source, near-end interior rejection,
+a one-ULP off-Conic endpoint rejection and bounded work. General unrepresented
+endpoint witnesses, multiway endpoint identity, complete closed-solid assembly
+and curved editor dispatch remain unfinished. The original cylinder-chain host
+case still expects unsupported operation.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Generator endpoint identity from original surface constraints
+
+The endpoint-to-Conic proof now has an alternate route when the stored point's
+radial coordinates are rounded. The generator must have two incident Cylinder
+supports, including the current shared face support. Recomputing their supported
+parallel intersection must yield two transverse branches; the native Line must
+have exactly one branch's original origin and direction coefficients. Numerical
+proximity cannot substitute for this correspondence.
+
+The entire native Conic must be a section of the shared Cylinder: differences
+between its center/radial axes and the Cylinder's original center/radial axes must
+be exactly parallel to the Cylinder axis. Original-coefficient cross-product
+predicates verify this, without rounded subtraction. Axial terms in both radial
+axes are allowed, covering supported oblique sections as well as flat caps.
+Together the original branch and section constraints identify their common root
+without requiring its stored radial coordinates to satisfy an exact ellipse
+equation. This retains the support intersector's checked rounded-construction
+policy; it does not add a general algebraic-point representation.
+
+The preceding native endpoint equality, exact Line-coordinate and Conic-Plane
+incidence, numerical angular correspondence, strict interior Conic ownership and
+transversality checks remain required. All extra predicate and reconstruction
+work uses the existing junction budget. Multiway endpoint joins and unsupported
+surface/parameter frames remain unresolved.
+
+Regression fixtures use radius-one Cylinders at offsets 1, 1.25 and 1.5, each with
+flat and slanted sections. They explicitly exercise rounded radial points, reuse
+the original endpoint, partition the Conic into two pieces without a new vertex,
+and check persistence, reversed cut order/Line traversal and source immutability.
+A one-ULP change to the native generator is rejected. Complete solid assembly,
+arbitrary endpoint identities, general NURBS surface storage and curved editor
+dispatch remain unfinished. The cylinder-chain host case remains unsupported.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Multiway endpoint junctions with one existing native vertex
+
+Several individually proved generator-endpoint/Conic-interior discoveries can
+now form one junction. Each incoming discovery first passes the existing exact
+point or original surface-branch proof. Joining requires the same nonzero native
+vertex ID and identical retained position. A bounded union retains every native
+edge/parameter attachment and rejects any different parameter on a repeated edge.
+Distinct vertex IDs and mixtures with an unproved interior event remain unresolved;
+proximity still only finds candidates. This does not add vertex aliasing.
+
+Repeated discoveries consume proof/attachment work but count as one output event.
+The existing partition transaction uses that endpoint for every incident fragment.
+Late budget exhaustion clears all earlier events. The older interior-event merge
+path remains separate and cannot discard a known endpoint identity.
+
+Six rounded-coordinate fixtures (three cylinder offsets, flat and oblique caps)
+now include two generator trims sharing an original endpoint and a transverse
+Conic. They exercise three original attachments at one event under max_events=1,
+four joined native fragments, no duplicated vertex, persistence and discovery
+order reversal. With cuts continued to the wall borders, the same graph rebuilds
+the complete first wall into four native regions. Coincident but distinct native
+vertex IDs reject, and a late proof-work limit returns no partial data. Source
+geometry remains immutable. Whole closed-solid cut coverage/assembly, unknown
+endpoint aliases, general NURBS surface storage and curved editor dispatch remain
+unfinished; the original cylinder-chain host case is still unsupported.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Preserving an existing endpoint across discovery scopes
+
+The shared reconcile_exact_cut_events routine now accepts a proved native
+endpoint alongside interior cut attachments. It still requires an identical
+edge/parameter shared by the discoveries. Endpoint IDs are collected from exact
+native trim bounds, and an explicitly supplied event vertex must be backed by
+such an attachment in that event. More than one endpoint ID rejects; no alias
+is invented. The existing vertex position must equal the represented witness.
+
+Every Line/Conic attachment still passes original-coefficient point incidence.
+For a known endpoint, a Line in either discovery can supply the exact point for
+Conic Plane/ellipse checks at nonzero angles; the ordinary interior-only route
+retains its two-Line-discovery requirement. Native parameters stay in their
+original trims, and numerical Conic-angle correspondence remains checked. The
+result preserves both the first event ID and the existing endpoint vertex.
+All validation and attachment scans use the shared visit budget.
+
+This connects the existing planar mixed-stage and planar/curved scope joins to
+native endpoint partitioning. The regression fixture uses a represented (3,4,0)
+Cylinder point at a nonzero Conic angle, with one generator trimmed to end there.
+Both scopes discover the junction, reconcile three original attachments and
+partition five native fragments without duplicating its vertex. Coverage includes
+inferred endpoint identity, invalid unbacked vertex IDs, persistence, work limits
+and source immutability. The complete incident-face pipeline must reach its
+remaining reconstruction/slit rejection under a one-event quota; this does not
+publish an incomplete solid. General rounded witnesses across scopes, unknown
+endpoint aliases, full closed-solid assembly, NURBS surface storage and curved
+editor dispatch remain unfinished. The cylinder-chain host case remains unsupported.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Rounded endpoint identity across planar and curved discoveries
+
+The shared cut-event join can now use the same original generator/section proof
+as curved endpoint discovery when a represented point is not exactly on its
+ellipse. The proof was moved to the internal generator_identity.hh helper so the
+two paths use one implementation. It retains exact original radial/axial
+constraints, matching regenerated Cylinder branch coefficients and bounded work.
+
+This route requires one known native endpoint and an attached generator ending
+at that vertex. Its two incident Cylinders must include the attached Conic's
+Cylinder support. Every other attachment is still checked: exact Line coordinate
+incidence, exact Conic Plane incidence, original trim ownership and numerical
+angular correspondence. Different parameters on a repeated attachment or distinct
+endpoint IDs remain unresolved. Each attached Conic must independently pass its
+point or section proof; knowing one vertex does not exempt later curves.
+
+Six fixtures use three ordinary unit-cylinder overlaps with flat and oblique
+sections. Planar and curved discovery run separately on the supplied graph, then
+join three attachments at the original rounded endpoint and partition five native
+fragments without an extra vertex. Tests cover event order, persistence, late
+work exhaustion, altered generator coefficients and immutable input. The added
+planar Line has paired planar maps; no source surfaces are approximated or stored
+curves converted. This is limited to matching original branch/section constraints.
+General surface/curve families, unknown endpoint aliases, complete closed-solid
+assembly and curved editor use remain unfinished. The original cylinder-chain
+host case is still unsupported.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Exact corner aliases in complete Plane/quadric sections
+
+Periodic Plane/Sphere and Plane/Cylinder section clipping can now join distinct
+native corner vertices through a proved common intersection. First, all events
+with the same existing vertex ID are collected, preserving every original border
+attachment. A second bounded pass considers events at identical represented
+positions. Both existing vertex positions must equal that point, and exact
+original Plane and quadric predicates must put it on both cutting supports.
+
+Every attachment must be a native Line trim endpoint whose stored vertex also
+has that position. Exact original-coordinate expressions must agree at each
+retained parameter. Unsupported borders, nonrepresentable constraints or any
+mismatch reject instead of joining. Candidate position equality alone establishes
+no identity. The canonical event retains all original endpoint attachments, so
+the existing graph reconciliation transaction records/remaps the proved native
+vertex aliases and checks against collapsing an original edge. Source geometry
+is immutable, and failures clear the complete section output.
+
+The optional proof shares BoundaryPlaneOptions.max_junction_visits across all
+corner joins; zero disables new aliases and exhaustion returns Limit. Raw border
+edge/event caps remain in force before coalescence. Regular material clipping,
+paired map verification and complete incident-face reconstruction remain required.
+No overlap, tangent or whole-solid ownership decision is bypassed.
+
+The new fixture uses two distinct vertices for each represented (3,+/-4,0)
+cap/wall corner. Eight boundary contacts coalesce into two events with four
+original border attachments each. A paired native graph records two vertex
+aliases and one Conic cut. The complete two-face pipeline rebuilds both the cap
+and wall into two regions apiece (four faces total), with persistence, reversed
+operand allocation and source immutability checked. A one-ULP vertex mismatch,
+disabled proof work and exhaustion reject without partial results. Rounded corner
+aliases, Conic/spline border ownership, full closed-solid assembly and curved
+editor dispatch remain unfinished. The original cylinder-chain host check is
+still unsupported.
+
+### Exact zero-parameter Conic endpoints and curved corner borders
+
+Native Conic/quadric root isolation now accepts a transverse trim endpoint at
+parameter zero when exact original coordinates prove origin+u equals the stored
+point and exact quadric predicates put that point on the support. The interval
+search must first prove a monotone subinterval with a nonzero derivative and a
+resolved other boundary. It then retains the proved endpoint as the only root
+of that subinterval. Tangency, coincidence, other endpoint angles and unproved
+incidence keep their earlier unresolved policy. The existing Conic/Conic search
+shares the machinery but does not enable this endpoint exception.
+
+The endpoint proof and its postchecks consume the existing Conic visit budget.
+Original parameters, traversal order and root quotas are retained; later failures
+clear all parameters. No endpoint is proximity-snapped. Plane/quadric corner
+reconciliation also accepts such zero-parameter Conic border attachments, checking
+original origin+u coordinates alongside the existing exact Line endpoint checks.
+The original Plane/quadric point constraints and native vertex equality remain
+required before any alias can enter the graph transaction.
+
+A second cap fixture uses two native ellipse arcs and one straight chord. Its
+corner points (3,+/-4,0) are parameter-zero endpoints on the respective arc frames.
+Boundary discovery retains them, the corner proof joins the independently stored
+wall/cap vertices, and complete two-face reconstruction produces four native faces
+with persistence and unchanged source. Direct curve tests cover the transverse
+endpoint, descending traversal, a one-ULP near-endpoint mismatch and exhaustion
+inside the endpoint proof. The preceding straight-border fixture still checks
+operand reversal, disabled/limited alias work and mismatched stored vertices.
+This does not resolve arbitrary angular endpoints, rounded corner aliases,
+spline borders, overlap ownership, full closed-solid assembly or curved editor
+integration. The original cylinder-chain host case remains unsupported.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Native rational quadratic borders against affine quadrics
+
+Added intersect_rational_quadratic_quadric for positive-weight native rational
+quadratic Bezier trims in [0,1]. Original control points are projected through
+interval affine-frame equations and retained in homogeneous Bernstein form.
+The Sphere equation uses three coordinates and the Cylinder equation two;
+sum(N_i^2)-W^2 gives a quartic numerator with its derivative. No ellipse fitting,
+control-point rewrite, stored curve conversion or viewport sampling is used.
+
+It shares the bounded transverse root search with Conics. Positive weights give
+a whole-domain control-hull world-speed bound, used for root reconstruction
+uncertainty. Transverse endpoints 0/1 are retained only when the original pole,
+native evaluation and exact quadric predicate agree. Tangencies, unresolved trim
+ownership, conditioning, invalid evaluation and exhausted budgets produce no
+partial parameters. This remains numerical interval isolation under the existing
+arithmetic assumptions, not an unrestricted exact-topology certificate.
+
+Quadric face-boundary queries now accept RationalQuadratic edges and charge them
+to the existing shared max_conic_visits budget, preserving its diagnostic field
+name. The complete original outer/hole border scan and periodic section material
+selection remain in place. Other spline curve families and general stored NURBS
+surfaces remain unsupported here.
+
+Direct tests cover four independently checked parabola/circle crossings, unequal
+weights, descending traversal, excluded trims, spatial Sphere coordinates,
+common affine transformation, exact pole endpoints, tangent rejection, invalid
+weights/domains and visit/root exhaustion. A planar face with a rational straight
+bottom border retains the expected finite spherical section arc and original
+source data; aggregate curved-work exhaustion is atomic. This adds a rational
+Bezier border primitive and clipping support, not complete NURBS surface Boolean
+assembly or editor dispatch. The original cylinder-chain host case is unfinished.
+
+Rational root reconstruction additionally encloses the original homogeneous
+Cartesian curve at each rounded parameter. It checks the actual returned 3D
+point against that enclosure, combining evaluation error with root-bracket
+uncertainty. Constant control coordinates retain their exact constant bounds;
+proved native pole endpoints need no approximate reconstruction. A translated,
+scaled fixture near coordinate 1e18 rejects with no roots when representable
+world spacing cannot meet the requested tolerance. This prevents a precise
+parameter bracket from disguising an inaccurate Cartesian evaluation.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Stored one-span quadratic NURBS borders in their original knot domains
+
+Added intersect_quadratic_bspline_quadric for stored degree-2 rational B-spline
+curves with three poles and one clamped knot span. It uses an arithmetic view of
+the original Bezier control net, while all returned parameters and Cartesian
+checks use the native edge domain and spline evaluator. Knots, poles, weights,
+curve kinds and stored parameter maps are never rewritten. Other spline layouts
+are explicitly unsupported; they are not silently truncated to a single span.
+Layout checks precede bounded payload validation, avoiding scans of unsupported
+large control nets in this specialized entry point.
+
+The shared homogeneous quadric equation receives an interval affine mapping from
+native knot parameters to the Bezier span coordinate, formed from the original
+knot endpoints. Derivatives and whole-domain world-speed bounds include that
+parameter scale. Exact original pole endpoints may retain their native knot
+parameters; interior roots require strict trim ownership and combined world
+evaluation/root-bracket error bounds. Native parameter spacing that cannot meet
+tolerance returns Uncertain without partial roots. The same numerical interval
+assumptions and shared max_conic_visits budget apply to these borders.
+
+Direct regressions compare four weighted-curve crossings in native domains 2..7
+and -3.25..-0.875, including descending traversal, subtrim exclusion, pole endpoint
+ownership, immutable payloads, work limits, unsupported multiple spans and coarse
+native parameter resolution. A planar source face with a stored NURBS bottom
+border retains two original-parameter contacts and the expected finite spherical
+section arc, with original data and native persistence checked. This connects a
+limited real stored NURBS curve layout to boundary discovery and clipping; it is
+not general NURBS surface storage or complete NURBS Boolean assembly. Multiple
+spans/degrees, broader endpoint ownership, full closed-solid assembly and curved
+editor dispatch remain unfinished. The original cylinder-chain case is unsupported.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Multiple stored quadratic NURBS spans and shared-knot ownership
+
+Added intersect_bspline_quadric for clamped positive-weight degree-2 B-splines
+with multiple nonuniform/repeated knot spans. Homogeneous de Boor extraction
+retains interval Bernstein coefficients for local quadric coordinates, world
+coordinates and weights on every span. It does not fit curves, insert stored
+knots or round an extracted control net back into native data. Original native
+parameters, control points, knots and parameter maps remain unchanged.
+
+Each span gets a positive-weight control-hull speed bound in its original knot
+scale. Complete transverse root isolation and native Cartesian reconstruction
+are checked before results are retained. Root, span and visit limits are shared
+over the entire curve; raw boundary queries charge the existing curved-work
+budget and output-event quota. One-span inputs retain the earlier fast path.
+The input-control-net cap bounds validation work for unsupported large layouts.
+
+A shared double-knot pole root can be retained when original pole/quadric
+incidence is exact and native evaluation agrees. When inside the queried edge,
+both incident spans must independently prove nonzero derivatives with the same
+crossing sign. Their common native knot parameter produces one root, including
+under a one-root output quota. Opposite signs at a knot are an unresolved touch;
+unknown/simple-knot root ownership, unclamped ends and higher degrees remain
+unsupported. Neighboring distinct roots are never proximity-welded.
+
+Tests cover simple and nonuniform spans equivalent to an independently checked
+parabola, eight crossings over two spans, unequal weights, 3D Sphere coordinates,
+descending/subset trims, shared-knot crossings, knot touches and late aggregate
+work/root/span exhaustion. A stored two-span NURBS border clips a bounded planar
+face correctly, including reversed traversal, native parameters and persistence.
+Source data remains immutable. General NURBS surfaces, broader knot ownership,
+closed-solid assembly and curved editor dispatch remain unfinished; the original
+cylinder-chain host case is still unsupported.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Stored NURBS borders through cubic degree
+
+The multi-span quadric intersector now handles clamped positive-weight stored
+B-splines of degrees 1, 2 and 3. A shared degree-aware homogeneous de Boor and
+Bernstein evaluator replaces the quadratic-only coefficient layout. Quadric
+numerators can have up to 2*degree roots per span, including six for cubic spans;
+aggregate curve quotas still apply. The world-speed bound uses 2*degree times
+the positive-weight control-hull bound in the original knot scale. The degree
+cap keeps per-node and per-span work bounded without changing stored curve data.
+
+Fully repeated interior knots identify their original pole at every supported
+degree: single knots for degree 1, double for degree 2, triple for degree 3.
+Exact pole incidence and consistent one-sided transverse derivatives remain
+required for an interior shared root. Other ambiguous knot/endpoint ownership,
+coarse parameter/world precision and quotas continue to fail atomically. Native
+pole endpoint checks, traversal order and source-data immutability are preserved.
+
+New direct fixtures cover six cubic crossings checked against an independent
+sextic equation, unequal weights, cubic knot insertion equivalence, descending
+trims, non-unit native knot domains, 3D Sphere coordinates, triple-knot ownership,
+root exhaustion and degree-one rational curves. A native cubic NURBS border
+passes complete boundary discovery and finite planar-face section clipping with
+save/reload and unchanged source payload. Existing quadratic multi-span, Conic,
+corner and graph reconstruction checks remain in the native regression programs.
+This broadens curve-border intersection support; it does not add stored NURBS
+surfaces, arbitrary degree/knot ownership, full closed-solid assembly or curved
+editor dispatch. The original cylinder-chain operation remains unfinished.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Smooth and partially repeated knot crossings from exact curve equations
+
+Interior knot ownership no longer requires an original control pole. A bounded
+exact-expansion homogeneous de Boor evaluator retains rational node denominators
+from the original knots and weights, avoiding rounded divisions. At a native
+span endpoint it substitutes the resulting homogeneous point directly into the
+original affine Sphere/Cylinder equation. Cofactors, determinant, origin shifts
+and squared residual use original coefficients; only an exact zero establishes
+the knot root. Arithmetic range/expansion failure stays Uncertain. Every exact
+product and accumulation shares the curve's existing visit budget.
+
+Known pole knots retain their simpler proof. At other knots, each incident span
+must still prove a nonzero derivative with the same crossing sign. One original
+native knot parameter identifies the shared result. "Exact" now describes that
+parameter, not necessarily its Cartesian coordinates: all returned points pass
+world reconstruction checks, including knot roots. Known poles use their actual
+pole coordinates; other knot points use the interval homogeneous world enclosure.
+Large-coordinate reconstruction can therefore reject an exact parameter root.
+
+New tests cover a smooth quadratic knot at true point (3/5,4/5), whose stored
+Cartesian evaluation explicitly fails exact point-on-quadric membership. The
+original homogeneous curve equation proves its crossing, which is retained once
+under a one-root quota and reversed traversal. Cubic simple/double knot cases,
+a weight perturbation, aggregate work exhaustion, source immutability and
+unrepresentable world accuracy are checked. A planar NURBS-border face finds the
+same interior knot and retains the expected complete spherical section arc,
+with persistence and atomic work-limit failure. Tangencies, unresolved incidence,
+higher curve degrees, NURBS surface storage, closed-solid Boolean assembly and
+curved editor dispatch remain unfinished. The cylinder-chain case is unsupported.
+
+Verification: five native test programs and ten background Blender checks passed.
+Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+## Native rational edge endpoints inside knot spans
+
+Native RationalQuadratic and supported degree-1..3 B-spline trims now retain a
+transverse endpoint crossing inside a knot span when the original homogeneous
+curve equation proves exact Sphere/Cylinder incidence. The bounded exact de Boor
+predicate used for knot roots now also accepts the original edge trim parameter.
+A single rational quadratic span uses the same predicate through an arithmetic
+view of its original poles, weights and knot domain. No stored knot insertion,
+curve fitting, parameter normalization or Cartesian point snapping occurs.
+
+Only original trim endpoints and span boundaries can use this exception. Root
+isolation must still prove a monotone interval with a nonzero derivative and a
+resolved opposite endpoint. Shared interior knots still need consistent proofs
+from both incident spans. A retained trim endpoint only requires the part of the
+curve inside its native edge. All returned Cartesian points, including original
+pole endpoints, pass the world evaluation tolerance. Exact parameter identity
+does not excuse unrepresentable world coordinates. Products and accumulations
+share the existing aggregate curved-work budget; late failure clears all roots.
+
+Direct regressions cover the true rational point (3/5,4/5), whose native Cartesian
+evaluation is explicitly not exactly on the unit quadric. Both halves retain the
+same original endpoint parameter, including reversed traversal, non-unit knot
+domains, single/multiple spans, linear/cubic curves and the specialized quadratic
+entry point. Nearby perturbed endpoints are not snapped; excluded roots, work
+exhaustion, source immutability and large-coordinate reconstruction are checked.
+
+Three planar-face fixtures use the actual native partition_edges transaction to
+split a rational quadratic, one-span NURBS and multi-span NURBS border inside a
+span. Both replacement edges retain their original curve and shared vertex. Border
+discovery keeps both endpoint attachments; section clipping must canonicalize
+that existing vertex once and retain the independently expected spherical arc.
+Native persistence and late aggregate failure are checked. This supports reuse
+of exactly provable trimmed borders; arbitrary approximate endpoint roots,
+tangencies, general NURBS surface storage, full closed-solid Boolean assembly
+and curved editor dispatch remain unfinished. The original cylinder-chain host
+case is still unsupported.
+
+Verification: five native test programs and ten background Blender checks passed.
+The new direct endpoint regression was first confirmed failing against the old
+implementation. Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`;
+whitespace checks passed. Nothing pushed.
+
+## Exact rational/NURBS corners in complete Plane/quadric sections
+
+The periodic Plane/Sphere-or-Cylinder corner join now supports native positive-
+weight RationalQuadratic and supported degree-1..3 stored B-spline border
+attachments. A shared internal spline_identity.hh helper extracts the original
+homogeneous de Boor point with exact bounded expansions and retained rational
+node denominators. Coordinate differences Hxyz - point*Hw must vanish exactly;
+rounded Cartesian evaluation never establishes identity. Quadric knot/trim
+incidence and rational corner equality now share that same homogeneous evaluator.
+The original represented point must still lie exactly on both cutting supports,
+all native vertex positions must match, and all retained attachments must be
+native edge endpoints. Existing Line and parameter-zero Conic proofs remain.
+
+A corner join now also checks completeness against every queried native boundary
+edge incident to either aliased vertex. The endpoint index is constructed lazily
+once per section and shares max_junction_visits with all subsequent joins and
+exact arithmetic. Every incident endpoint must already have an independently
+retained event attachment at its original parameter. No missing root is invented.
+This closes a gap where one border's rounded endpoint matched a corner but its
+true endpoint missed the quadric: another incident border could previously hide
+the missing contact. Exhaustion or any mismatch rejects the entire section.
+
+Regressions use four cap border layouts: a trimmed RationalQuadratic, a trimmed
+one-span NURBS curve in its original non-unit domain, a multi-span quadratic
+NURBS curve, and a cubic NURBS curve. Each completes section clipping, publishes
+two proved native vertex aliases and one cut, and reconstructs both source faces
+into four native faces. Original attachments, persistence, source immutability,
+operand reversal and shared work limits are checked. A one-ULP original pole
+change keeps the same rounded Cartesian corner yet must reject the join. Direct
+coordinate-identity tests independently check that remainder for both rational
+curve kinds and verify the third coordinate is not omitted.
+
+This broadens supported border geometry and closes an incomplete-contact corner
+case. It does not resolve rounded algebraic corner witnesses, arbitrary angular
+Conic endpoints, tangent/overlap ownership, general NURBS surface storage, full
+closed-solid Boolean assembly or curved editor dispatch. The original cylinder-
+chain host case remains unsupported.
+
+Verification: five native test programs and ten background Blender checks passed.
+The new corner regression was first confirmed failing against the preceding
+implementation. Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`;
+whitespace checks passed. Nothing pushed.
+
+## Finite identical-ellipse fragments in planar cut discovery
+
+Planar Conic/Conic crossing discovery now distinguishes finite nonoverlapping
+fragments of an identical original elliptic frame from coincident support
+curves requiring overlap ownership. Original origin/u/v coefficients must be
+identical. Every relevant periodic image of both native trim ranges is compared
+with bounded exact expansion signs, without rounding a shifted endpoint into a
+new parameter. The comparison uses the native evaluator's double period and
+existing numerical geometry conventions; it is not a formal transcendental
+certificate. Source curves, trims and paired maps are never rewritten.
+
+Each trim is limited to one native period and the existing bounded angular
+range. Interior overlap remains unresolved. Endpoint-only contact requires an
+already shared native vertex and checked world reconstruction; no new vertex or
+alias is created. Exact distinct phases whose represented endpoints are too close
+remain unresolved. A fixed five-image window covers every possible overlap for
+these bounded trims. All comparisons, endpoint checks and candidate visits share
+the caller's existing aggregate junction-work budget. Later failure clears all
+earlier events. Other elliptic frames retain the existing complete-trim solver.
+
+New graph regressions cover adjacent and separated fragments, two halves of a
+closed ellipse, the 0/2*pi seam, reversed native trims/cut order, circular and
+elliptic frames, overlapping periodic images, nearby endpoints, separate endpoint
+identities, unequal frames, persistence and work exhaustion. Two joined halves
+complete native reconstruction on both incident planar faces, yielding four
+faces with the original elliptic cuts.
+
+A new solid_closed_analytic_test fixture uses two complete overlapping closed
+Cylinder solids, each with regular wall charts and shared native cap edges.
+Both inputs first pass closed-shell assembly. Complete operand discovery retains
+two native Line generators and four native Conic arcs; complete planar crossing
+discovery now accepts both cap-fragment pairs without inventing junctions.
+Operand reversal, persistence, immutable source data and shared pair/work limits
+are checked. This is an integration check of discovery in real closed-solid
+context, not a successful whole-solid Boolean.
+
+A separate complete reconstruction probe now gets past the formerly failing
+planar coincident-Conic stage. It reaches the next rejection instead:
+'Analytic curved crossings: Curved crossing endpoint contact needs an identity
+proof'. A generator and a cap arc can have independently discovered endpoint
+vertices for the same underlying support root. Those identities and their
+original boundary parameters must be reconciled before closed-solid rebuilding
+can succeed. The scratch probe is /tmp/closed_cylinder_probe.cc and must be
+relinked after static-library changes. General curved Boolean assembly, the
+original cylinder-chain host operation, NURBS surface storage and curved editor
+dispatch remain unfinished.
+
+Verification: six native test programs (including the new closed-solid discovery
+program) and ten background Blender checks passed. The adjacent-ellipse graph
+regression was confirmed failing against the previous implementation before the
+fix. The complete reconstruction probe advances to the documented curved
+endpoint-identity rejection. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+## Shared boundary-root estimates before native edge partitioning
+
+Analytic batch collection now retains each raw event's original pair of support
+surface IDs until boundary identity reconciliation. A shared interior Conic-border
+root discovered by a Cylinder/Cylinder generator and by a Plane/Cylinder section
+can receive slightly different numerical parameter estimates. Publishing those
+estimates separately creates two vertices and an artificial tiny border edge;
+joining the cut endpoints afterward cannot safely collapse that stored edge.
+
+The new internal boundary_root_identity.hh stage runs before graph allocation
+and edge partitioning. It proves an original matching-Cylinder branch from the
+generator's unchanged coefficients, verifies the source border and section against
+opposite original radial frames and the same exact Plane, and checks a nonzero
+Line/Plane slope at the generator's retained endpoint. Original Line coordinates
+must reproduce the represented witness exactly. Conservative reconstruction and
+other-branch separation checks exclude ambiguous numerical constructions. This
+uses the existing rounded generator/section construction contract; it is not a
+new exact algebraic-coordinate or general surface-intersection certificate.
+
+Every nearby discovery of that source-border root must have supported original
+surface-pair provenance, a single interior attachment, no existing endpoint
+vertex, checked world reconstruction and a compatible nonwrapping native angle.
+An unrelated context or unsupported attachment leaves the entire root cluster
+unchanged. On success, all discoveries keep their event IDs and use the original
+generator discovery's parameter estimate and witness. The native source curve,
+knots, edge bounds, vertex IDs and stored geometry are not rewritten. The existing
+graph then allocates one vertex and partitions the original border once. Work
+across the reconciliation stage is bounded by max_junction_visits; zero disables
+the proof. A later work failure discards the complete batch result.
+
+Direct regressions distinguish a proved one-ULP estimate difference from nearby
+but altered source-ellipse coefficients, altered generator branch coefficients,
+wrong opposing-surface provenance and an additional unrelated root context.
+Disabled/limited proof work and immutable source geometry are checked. The closed-
+solid regression now passes complete curved crossing discovery without extra
+junctions, in addition to its earlier complete planar crossing checks.
+
+## Preserve original border traversal during face reconstruction
+
+Complete operand rebuilding then exposed a separate orientation loss: UV material
+cycles are normalized with material on their left, while a native source face may
+use the opposite outer/hole traversal with the same face orientation flag. Face
+reconstruction now recovers their relationship from original edge occurrences,
+checks consistent complete source-border coverage, and reverses all output loops
+when required. It retains the source orientation flag, paired parameter curves,
+source border directions and opposite uses of internal cuts. No approximate area
+or sampled normal decides this relationship. This work shares the existing face
+request/batch visit budgets and is accounted before optional witness generation.
+
+Regression coverage includes both source border directions and both orientation
+flags on a native NURBS-cut planar face, with witness and source immutability
+checks. The two overlapping closed Cylinder operands now reconstruct completely:
+seven native face pieces per operand, each still one closed shell, with original
+orientation flags and save/reload checked. This is the first successful complete
+operand reconstruction for this closed intersecting-curved fixture; it is not a
+published whole-solid Boolean or editor dispatch.
+
+The complete union probe now advances to:
+'Analytic graph Boolean has unresolved whole-region membership for face 97'.
+Whole-region classification/selection is the next blocker for that fixture.
+The scratch probe is /tmp/closed_cylinder_probe.cc and must be relinked after
+static-library changes. Root identities for other surface families, native source
+endpoints/multi-attachment corners, broader NURBS borders in this reconciliation
+stage, general NURBS surface storage, the original cylinder-chain host operation
+and curved editor integration remain unfinished.
+
+Verification: seven native test programs, including the larger face-selection
+and quadric regressions, and ten background Blender checks passed. The endpoint
+identity failure and subsequent closed-shell orientation failure were each
+confirmed before their respective fixes. Complete closed operand rebuilding,
+negative provenance/geometry cases and original border-direction regressions
+passed. Rebuilt `/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace
+checks passed. Nothing pushed.
+
+## Complete automatic discovery through closed Boolean assembly
+
+The inside/outside blocker was an orchestration gap. Automatic operand collection
+already resolves every opposing source-face pair or proves it separated, rejects
+unsupported/uncertain branches, and builds their complete finite cuts. Closed
+operand reconstruction then partitions those cuts into connected native regions.
+The supplied-graph classifier did not retain that guarantee and tried to establish
+boundary clearance independently for every rebuilt face. In particular, L-shaped
+Cylinder regions straddle the other unbounded Cylinder below its finite cap, while
+their real finite intersections are already shared native borders. Conservative
+box/halfspace clearance correctly remained unresolved for that supplied-graph path.
+
+boolean_analytic_face_groups now uses a private complete-discovery path, directly
+and synchronously after its own successful automatic collection. It still requires
+closed input and rebuilt operands. An additional coverage check requires every
+retained cut fragment to occur as two opposite native border uses on the rebuilt
+pieces of EACH original incident face, with one owner per operand. Missing,
+retired, singly used or inconsistent cuts cannot authorize classification.
+
+Under the existing numerical discovery and valid embedded-solid contracts, this
+complete cut coverage establishes that no opposing boundary crosses a connected
+region's open interior. A checked interior witness can therefore determine its
+uniform Inside/Outside value. Witness preparation validates each connected trim
+and preserves original supports/charts; body queries use the complete closed
+opposing operand. Boundary/Uncertain witnesses fail instead of receiving an
+invented side. Selection and native closed-shell assembly/pruning still run for
+every operation, including intentional empty results.
+
+The coverage choice is a private implementation enum. It is not a public option,
+stored graph flag or persisted shape property. boolean_analytic_cut_graph always
+uses the independent whole-region clearance path for caller-supplied graphs;
+missing/altered/stale graphs cannot acquire the automatic guarantee. A shared
+internal analytic_classification_policy.hh validator keeps all policy validation
+identical between paths. Connected-region/witness budgets, pair quotas, numerical
+policies, source validation and closure checks remain enforced. Optional box
+clearance can be disabled after successful complete discovery without losing its
+separate constructive coverage guarantee.
+
+The closed analytic regression now completes Union, Intersect and Subtract on
+the two overlapping closed Cylinder operands, in BOTH operand orders. Each result
+is one closed native shell: 8 Union faces, 6 Intersect faces, and 7 Subtract faces.
+Seventy-two points per operation/order (432 total) match independent analytic
+Cylinder set-membership equations. Native Line/Conic curves, save/reload and
+immutable input data are retained. This is the first end-to-end intersecting
+curved-solid Boolean fixture in this internal automatic pipeline.
+
+Negative regressions retain failure for incomplete pair discovery, disabled
+curved-border discovery, open operands, classification pair/witness-work limits,
+invalid policy, supplied graphs with omitted cuts or altered maps, and coincident
+caps lacking overlap ownership. The earlier coefficient/provenance/root-identity
+and border-orientation regressions still run in the same program. These checks
+establish the tested workflow, not general curved-surface Boolean completeness.
+
+The original equal-height cylinder-chain case still needs coincident face/region
+ownership; equal-height overlapping caps deliberately remain unresolved. Broader
+curved/curved surface families, native general NURBS surface storage, broader
+intersection root identity and Blender editor dispatch remain unfinished. The
+strict supplied-graph classifier also retains its current curved contact limits.
+The automatic entry point must be used to exercise complete-discovery membership.
+
+Verification: seven native test programs and ten background Blender checks passed.
+The end-to-end curved Boolean regression was confirmed failing against the
+preceding implementation. All six operation/order combinations now pass closed
+assembly and 432 independent analytic membership checks, along with the negative
+coverage/policy/coincidence tests. The supplied-graph whole-region and larger
+quadric/face-selection regressions still pass. Rebuilt
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+## Native coplanar face overlays and shared-region ownership
+
+Added SOL_coplanar.hh / coplanar_overlay.cc. Two exactly coplanar native planar
+faces can now be overlaid using Line/Conic borders, including holes and existing
+shared native edges. Original Plane and curve coefficients must prove exact
+incidence; nearby parallel faces are not snapped. Different planar origins,
+rotations and scales project into a deterministic common Plane without changing
+stored supports or original curve parameters.
+
+Every exclusive cross-source border pair is solved with the existing bounded
+Line/Line, Line/Conic or Conic/Conic crossing primitive. A small immutable geometry
+view keeps original IDs and avoids per-pair scene-wide copies. All raw events are
+reconciled together against the FULL original model, so native edge partitioning
+updates adjacent source faces as well. Existing shared edges are reused. A single
+combined UV graph then builds all bounded cells. Complete boundary discovery
+establishes uniform cell membership; prepared source trim classifiers label each
+cell A-only, B-only or shared. Bounded cells outside both sources (including holes)
+are discarded. Native supporting curve IDs and original parameters are retained; explicit
+partition/alias records track replaced edge and vertex identities. Source data
+remains immutable. The source and intermediate overlay remain separate values.
+
+The overlay records each original face's effective border/face normal sense
+relative to the common Plane. This is recovered from complete original edge
+occurrences, accounting for clockwise/counterclockwise borders and orientation
+flags. Every source boundary must have exactly one consistent occurrence among
+its owned cells. The operation has explicit input/fragment edge, crossing pair,
+event, junction-work, cell, construction-work and aggregate trim-query limits.
+Any unresolved contact, invalid sense or late failure returns no partial model.
+
+boolean_coplanar_faces now performs native planar Union/Intersect/Subtract on
+those cells and assembles OPEN face patches, inheriting the first face's effective
+direction and orientation flag. Native curves remain analytic. This planar set
+operation does not sew a closed 3D solid.
+
+resolve_coplanar_shared_ownership supplies the separate local regularized SOLID
+boundary rule for shared cells only. For correctly oriented same-facing source
+faces, Union/Intersect retain one deterministic source owner and Subtract removes
+the shared area. For opposite-facing faces, Union/Intersect remove the internal
+or zero-volume interface, while Subtract retains the first operand's boundary.
+Exclusive cells still require whole-body membership; this helper does not infer
+it from planar masks. Decisions preserve geometry and event identities.
+
+The new solid_coplanar_test covers circular lenses and all three planar operations
+in both operand orders, independently checked analytic lens areas and point-set
+membership, skewed polygon borders with material conservation, mixed Line/Conic
+circular-segment area, affine tilt/shear, different Plane frames, source holes,
+disconnected/empty results, already shared native edges, source direction/flag
+combinations, all shared ownership facing/order/operation combinations, native
+persistence, immutable source data and resource limits. Independent coincident
+or tangent border copies remain unresolved; known shared native edges are accepted.
+
+### Remaining closed-solid integration
+
+Equal-height Cylinder solids still deliberately fail the existing closed-solid
+regression until this overlay is integrated. Their cap overlap now has working
+native cell geometry and local ownership. Native graph construction and closed
+operand reconstruction now support interfaces that reuse an EXISTING source
+boundary edge. Selected coplanar face pairs now emit those interfaces automatically;
+complete whole-body collection still needs coincident Plane/Cylinder trim handling.
+Each original boundary face contributes one occurrence, while an opposing split
+interior face contributes two. The complete-discovery coverage guard checks
+those roles and still requires exactly two total border uses per operand.
+
+Plane/Cylinder queries at a coincident cap height also encounter a Conic that is
+already a Cylinder trim border. They need the same reused-edge interface mechanism.
+Coplanar raw crossing discovery should be separated from cell construction so all
+face pairs can reconcile original-parameter events BEFORE one global allocation;
+independent overlay Model snapshots cannot be merged by simply appending IDs.
+The current boundary-root registry also needs supported multi-attachment and
+coplanar-source provenance for those common Plane/Cylinder/Cylinder roots.
+Shared overlay cells need distinct oriented face roles in each rebuilt operand
+before one role is selected for the final boundary. Boundary-valued witnesses
+must be handled through PROVED shared-region metadata, not guessed Inside/Outside.
+
+General NURBS surface storage, broader curve/curve families and editor dispatch
+remain unfinished. The original equal-height cylinder-chain host case is still
+unsupported. This stage implements generic planar overlays and ownership rules;
+it adds no cylinder-chain object pattern or mesh conversion.
+
+Verification: the new coplanar overlay/ownership program and five related native
+programs (closed analytic Boolean, Conic, face regions, intersection graph and
+intersections) passed. The coplanar program was rerun after the final ownership
+changes. Ten background Blender checks passed against the final rebuild at
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; whitespace checks passed.
+Nothing pushed.
+
+### Native source-boundary interface reconstruction
+
+`IntersectionCurve::source_edge` now permits an already-resolved interface to
+reuse an original native edge, or a finite subtrim of it. The supplied curve must
+be the original support with its original immutable spline payload and parameter
+range; no support fitting or positional welding occurs. Endpoint events acquire
+explicit attachments to that source edge before the single reconciliation
+transaction. Additional events may divide the requested trim into multiple cut
+records. The first keeps the input intersection key, and additional keys are
+allocated above all input keys. Native edge partitions provide source ancestry.
+
+Each face incidence declares `source_boundary`. A boundary incidence must match
+exactly one original outer/hole occurrence, including traversal and any stored
+parameter chart. An interior incidence must not already occur in that border.
+This prevents a periodic but differently wrapped UV map from replacing the
+original boundary chart. Repeated/seam occurrences need separate chart handling.
+Duplicate cut-edge records still require combined face incidences, rather than
+implicit merging. These roles are transient graph data, not a storage-schema
+change.
+
+Graph partition preserves the role and updates every original neighboring face.
+Face reconstruction includes a boundary incidence once through the original
+loop; it adds only interior incidences to the divider graph. Closed operand
+reconstruction and the automatic Boolean coverage guard count one occurrence
+per source-boundary face and two opposite occurrences per interior face. Each
+operand must still contribute exactly two uses of the interface edge. A common
+case has three incident faces: one opposing cap interior, plus the original cap
+and its neighboring wall. Both original and reconstructed operands must remain
+closed with the same shell component count.
+
+Regression coverage includes partial source trims with extra subdivisions,
+descending requested traversal, periodic closed-edge endpoints, later graph
+partitions, native persistence, source immutability, invalid roles/supports/maps,
+missing neighbors and event limits. A manually supplied three-face interface
+between nested cylindrical solids with flush tops reconstructs both complete
+closed operands, in either operand order, without duplicating source edges or
+curves. The larger cap becomes a disk plus an annular region.
+
+Automatic discovery does not yet emit these reused-edge interfaces. Coplanar
+raw events, common-root provenance, paired shared-region reconstruction and
+whole-solid ownership still need integration. The equal-height cylinder-chain
+Boolean and general NURBS surfaces remain unfinished.
+
+Verification for source-boundary interfaces: all eight native programs passed
+(intersection graph, closed analytic Boolean, face regions, coplanar overlay,
+Conic, intersections, quadric and face selection), including the final ordinary
+seam-occurrence compatibility regression. Ten background Blender checks passed
+against the final rebuild at `/home/molotovgirl/Desktop/build_linux/bin/blender`.
+Whitespace checks passed. Automatic reused-interface discovery and the original
+cylinder-chain Boolean remain unfinished. Nothing pushed.
+
+### Automatic coplanar interface pair collection
+
+`intersect_coplanar_face_interfaces` separates discovery from native entity
+allocation. It shares the Line/Conic border-discovery implementation used by
+`overlay_coplanar_faces`; the overlay still constructs its checked A-only,
+B-only and shared cells. The new entry point returns original-parameter events
+and reused `IntersectionCurve` instructions, with no output Model or new native
+entity IDs. Temporary query views copy original IDs and supports.
+
+Every original source edge is divided in parameter space at the complete
+cross-border event list. Prepared original trim classifiers decide each open
+interval against the opposing face. Complete transverse crossing discovery
+establishes constant membership between events; a midpoint alone is not used
+as a whole-curve intersection proof. Unsupported tangent/coincident borders,
+unknown endpoint identities and uncertain or narrow intervals still fail.
+Existing shared native borders bypass interior classification through their
+known source-border ownership. Source holes and disconnected overlap are kept.
+
+Selected intervals retain the original edge/support and all adjacent source
+face occurrences, including original traversal and any stored UV chart. Missing
+curved charts and repeated source seam occurrences fail. Plane maps may be
+projected when absent. An opposing face contributes an interior incidence unless
+it already owns the same native border. Collection scans native adjacency once,
+under the same bounded junction work budget. Source data remains immutable.
+
+`build_analytic_graph_batch` now recognizes exact coplanarity from the original
+Plane coefficients and collects those raw instructions alongside other supported
+face-pair cuts before its ONE event/vertex/edge transaction. Face/operand order
+normalization remains deterministic. Raw events/cuts have aggregate output caps;
+coplanar trim queries share the fitting-visit budget; discovery/adjacency work
+shares the junction budget. At most 262144 coplanar border pairs are compared
+across the batch. Duplicate overlapping interface records from distinct face
+pairs still fail and need a later common-interface reconciliation stage.
+
+### Existing transverse endpoint identities
+
+The regular crossing stage also accepts supported Line/Conic and Conic/Conic
+pairs that already share a native endpoint. Conic pairs first isolate roots on
+both complete original supports; Line/Conic pairs widen only the temporary Line
+query interval. Roots are then checked against both ORIGINAL endpoint parameters,
+the same native vertex, world reconstruction and transverse tangent direction.
+Every shared vertex must have one uniquely isolated matching support root.
+Nearby distinct vertex IDs and ambiguous matches are rejected. All other roots
+still need strict original-trim membership and remain discoverable, including a
+second interior crossing. Original supports, trims and vertex positions never
+move. No proximity weld or unrestricted endpoint snap was added.
+
+This extends the existing numerical interval/libm contract, not an exact
+algebraic-coordinate proof. Full-support Conic roots at the temporary periodic
+search seam, unresolved tangencies, coincident independent supports, poor
+conditioning and work limits remain explicit failures. Pair/event/visit caps
+include endpoint preflight and filtering; later failures clear earlier roots.
+
+### Coverage and remaining integration
+
+Tests exercise circular lenses, polygon overlays, mixed straight/curved borders,
+holes, already shared native borders, source direction/orientation combinations,
+affine tilted/sheared frames, deterministic multi-pair allocation, native
+persistence and aggregate event/cut/trim/junction limits. Rebuilt face pieces
+conserve each source's analytic area. A supplied coplanar cap pair automatically
+discovers both existing cap/wall neighbors and reconstructs two complete closed
+nested solids with flush tops, without duplicate native edges or curves.
+Separate shared-endpoint tests require a second interior crossing to survive,
+and reject equal coordinates with different endpoint IDs.
+
+Complete whole-body discovery still encounters Plane/Cylinder sections that
+coincide with an existing cap trim. Those queries need the same native interface
+ownership plus common-root reconciliation across all support contexts. Duplicate
+shared cells require distinct face roles in each operand, then proven 3D
+ownership before final Boolean selection. The original equal-height cylinder
+chain, general NURBS surfaces and editor publication remain unfinished.
+
+Verification for automatic coplanar pair interfaces: all eight native programs
+passed after the final endpoint preflight changes (coplanar overlay/interfaces,
+closed analytic Boolean, Conic, intersection graph, face regions, intersections,
+quadric and face selection). Ten background Blender checks passed against the
+final rebuild at `/home/molotovgirl/Desktop/build_linux/bin/blender`. Whitespace
+checks passed, including the untracked source files changed in this stage.
+Whole-body coincidence/ownership integration and the original cylinder-chain
+case remain unfinished. Nothing pushed.
+
+## Coordinate-level native border interfaces and common-edge reconciliation
+
+`build_intersection_graph` now combines overlapping reports only when they reuse
+the SAME original native source edge. All original-parameter endpoint events
+first enter the one global source-edge partition. Each resulting native fragment
+is published once; contributing face incidences are combined by face ID. Shared
+faces must agree on boundary role, native traversal and parameter-curve geometry.
+The stricter verified map tolerance is retained. Independent coincident supports
+or separate native edge copies are never merged by coordinate proximity.
+
+`IntersectionGraphResult::cut_sources` records each raw input cut's published
+fragment keys, including many-to-one and one-to-many cases. These are transient
+construction labels, independent of Model storage. Later graph partitions retain
+their existing local `fragments` transaction instead of copying stale ancestry.
+Ordinary interior/seam occurrence behavior is preserved. Reused face incidences
+sort by native face ID; native allocation is independent of report order.
+Duplicate reports can add ancestry even at the exact published-fragment quota.
+Conflicting later incidences fail without changing input data or publishing a
+partial graph. Existing event/attachment/incidence/fragment work caps still apply.
+
+Plane/Cylinder mapping can now reuse an original Conic border when the Plane is
+an exact axial coordinate level of the Cylinder. The Plane's exact original
+coefficients must annihilate both radial directions and have a nonzero axial
+slope. All original curved-face maps must be Lines within the supplied regular
+chart. Exact original-coefficient signs at their endpoints prove that the whole
+bounded UV polygon lies on one side of the level. Every vertex on the level must
+belong to an explicitly retained level edge; isolated point contacts are not
+silently discarded. Original Conic radial axes and height expressions must agree
+exactly with the Cylinder support, beyond merely satisfying a distance tolerance.
+
+The same proof handles Sphere equators (latitude zero), with a regular chart
+excluding poles. Other Sphere latitudes, oblique sections, unsupported UV curves,
+rotated/reparameterized border frames and unresolved contacts keep their prior
+supported discovery route or fail safely. This is surface-coordinate mathematics,
+not cylinder-object, cylinder-chain or scene-pattern recognition.
+
+A real coplanar native neighbor supplies complete clipping for each proved level
+edge. Existing coplanar discovery is reused, and only intervals of the queried
+curved face's own level edges are retained. The full native cap is never fabricated
+or appended. Existing neighboring faces, traversal and charts accompany those
+intervals, and the shared graph combines reports from cap/cap and cap/wall pairs.
+No planar neighbor is invented if one is absent. Temporary clipping work counts
+even when some of its cuts are discarded: retained raw events/cuts have aggregate
+caps; trim and proof visits share fitting work; adjacency/crossing work shares
+junction work and the aggregate 262144 border-pair cap.
+
+Whole-operand conservative bounds now run when EITHER operand has curved faces.
+Source trims/maps and connectedness are validated before an AABB exclusion can
+skip a detailed pair query. This permits separated planar/curved and planar/planar
+faces in a mixed body pair to be excluded even when their infinite supports or
+remote border extensions coincide. Border/surface bounds and outward padding
+retain the prior conservative construction and numerical assumptions.
+
+Regression coverage includes overlapping source subtrims with different face
+sets, descending traversal, report reordering, stricter map tolerance, raw ancestry,
+exact fragment quotas, conflicting ownership/charts, original source persistence
+and resource limits. A complete box/round-solid pair with flush tops now discovers
+two shared original cap edges from four reports, reconstructs seven box faces and
+four round-solid faces, and preserves one closed shell per operand in either
+operand order. A regular Sphere equator query reuses its original mapped native
+half edge. Near Plane/support perturbations, missing planar neighbors and limited
+queries are rejected.
+
+Final Boolean publication for shared cap area is STILL unfinished. Whole-body
+classification deliberately rejects a boundary-valued shared-area witness until
+matching source face regions and their oriented ownership are proved. The new
+box/round test retains that rejection. General NURBS surface storage, broader
+coincidence and common-root provenance, editor dispatch and the original equal-
+height cylinder-chain case remain unfinished. No mesh conversion or OCCT was added.
+
+Optional coordinate-level proof attempts also retain their fitting-visit cost
+when applicability fails and the regular section returns empty. The aggregate
+quota regression accepts eight visits for two empty queries and rejects seven.
+
+Verification: eight native programs passed against the final build. The closed
+analytic program (including the new aggregate optional-proof quota regression)
+ran separately; the other seven programs passed together under CTest: coplanar,
+Conic, intersection graph, face regions, intersections, quadric and face selection.
+Ten background Blender checks passed. Blender and the Boolean replay utility were
+rebuilt at `/home/molotovgirl/Desktop/build_linux/bin`; changed source and diff
+whitespace checks passed. Shared-area Boolean ownership, the original cylinder
+chain, general NURBS surfaces and editor dispatch remain unfinished. Nothing pushed.
+
+## Shared planar area ownership in the complete Boolean pipeline
+
+The complete automatic Boolean now resolves supported shared PLANAR regions
+before classifying the remaining regions against the opposite body. Supplied
+graphs retain their independent whole-region clearance contract: they cannot
+claim completeness or enter this shared-region ownership path.
+
+The private matcher runs after all reconstructed trims/maps are checked and
+connected. It compares complete native edge cycles, including coedge direction,
+outer-loop identity and every hole. Cyclic starting positions and hole order do
+not affect identity. Reversing a loop retains its canonical key and changes its
+recorded sense. Repeated edges, repeated ownership or ambiguous same-operand
+regions fail. Independent edge copies are not merged by equal coordinates.
+
+Matched faces need exact original-coefficient Plane coincidence and complete
+native curve incidence on their own Planes. Line/Conic/Cubic coefficients,
+rational-quadratic poles and native B-spline control poles provide that proof.
+Any stored UV map must equal the canonical native Plane projection, including
+spline degree, knots, poles and weights. Arithmetic/projection uncertainty or
+different stored maps leave a region unmatched; boundary-valued witnesses then
+remain an explicit failure. This uses existing native map/numerical contracts;
+it does not certify arbitrary geometry embedding or general curved coincidence.
+
+Relative traversal of outer and hole cycles must agree consistently. Physical
+face sense includes Face::orientation, so an equivalent loop/flag reversal
+preserves ownership. Shared regions receive explicit keep/discard decisions:
+
+| Shared boundary senses | Union / Intersection | First minus second |
+| --- | --- | --- |
+| Same | Keep one source, chosen by lower original source-face ID | Discard both |
+| Opposite | Discard both | Keep the first operand's region |
+
+These rules assume valid, correctly oriented embedded input solid boundaries,
+as does the existing Boolean pipeline. Shared regions are not assigned invented
+Inside/Outside states. Unmatched regions still need resolved full-body membership
+under the complete discovery guarantee. Selection combines ordinary and shared
+decisions before its one logical-group rebasing pass; public ordinary selection
+continues to reject Boundary/Unresolved membership. Closed assembly and pruning
+remain mandatory. Failures return no partial Boolean result or source changes.
+
+AnalyticGraphBooleanOptions::max_shared_region_visits bounds native-cycle,
+coefficient and canonical-map proof work (1..16777216, default 1048576). Existing
+source face/pair/region and classification policies still apply to both operands;
+known shared regions do not bypass those policies.
+
+The flush-top box/round-solid fixture now completes Union, Intersection and
+Subtract in both operand orders. Box minus round produces a closed pocket;
+round minus its enclosing box intentionally produces an empty model. A second
+fixture places the round solid above the box, touching across oppositely facing
+caps: Union removes the internal cap, Intersection is empty, and each subtraction
+retains the first operand's boundary. Native shell counts, persistence and 825
+independent analytic point classifications check these shared-area cases; the
+previous 432 overlapping-Cylinder checks remain. An equivalent source loop/flag
+reversal retains correct closure and ownership.
+
+Focused checks cover different Plane frames, cyclic loop starts, two holes in
+different orders, missing holes, equal geometry with independent edge IDs,
+nearby Planes, altered UV maps, native B-spline projection payloads, physical
+orientation combinations, proof exhaustion and logical group rebasing across
+ordinary/shared selection. The source data remains immutable. No native Model
+storage/schema, Blender object type or editor dispatch was changed.
+
+The original equal-height cylinder-chain case still has unresolved discovery /
+common-root / broader coincidence work. General stored NURBS surfaces, nonplanar
+shared-region ownership and editor dispatch remain unfinished. The new positive
+results concern the supported internal solver, not a completed general editor
+Boolean tool. No OCCT or mesh conversion was introduced.
+
+Verification for shared planar ownership: all eight native programs passed on
+the final build (closed analytic Boolean, coplanar/ownership, intersection graph,
+face regions, Conic, intersections, quadric and face selection). Ten background
+Blender checks passed. Blender and the Boolean replay utility were rebuilt at
+`/home/molotovgirl/Desktop/build_linux/bin`; source/diff whitespace checks passed.
+The original cylinder chain, general NURBS surfaces, broader curved coincidence
+and editor dispatch remain unfinished. Nothing pushed.
+
+## Reused border roots from common support constraints
+
+The automatic collector now reconciles supported multi-attachment event reports
+before the one native graph allocation. The evidence is an ORIGINAL transverse
+two-Cylinder generator branch plus an exact common Plane, not coordinate proximity.
+Original generator coefficients are regenerated and compared; both branches must
+remain distinguishable. Every attached original Conic must have the matching
+radial coefficients of exactly one incident Cylinder and lie exactly in that
+Plane. All source-edge parameters stay inside their original trims and within
+checked angular/world reconstruction bounds. Native endpoint identities and
+unsupported extra support constraints are not silently absorbed.
+
+Each incident reused cut must retain its original source curve and source-edge
+identity. Native source boundary/interior roles, traversal, owning curved and
+planar faces, and every event's actual support context are checked. Planar contexts
+can have different source IDs but must be exactly coplanar. A candidate with an
+unknown edge, mismatched Plane, different generator/Conic coefficients or existing
+unproved vertex identity leaves that root group unchanged. All attached source
+edges need matching reused boundary endpoint evidence.
+
+The original generator query supplies one canonical parameter estimate per source
+edge. Accepted events retain their own event IDs; their numerical point/parameter
+estimates are reconciled, and every corresponding reused cut start/end instruction
+follows the same original parameter. Otherwise graph construction would reintroduce
+the discarded estimate as a second attachment and create tiny artificial fragments.
+Stored source supports, vertices and edge trims remain immutable. This is bounded
+numerical construction backed by common original support/branch identity, not a
+formal exact algebraic-coordinate certificate.
+
+Changes are staged across events and cut instructions. Final interval ordering and
+noncollapse checks run before one commit. Work exhaustion leaves both raw arrays
+unchanged. Proof work shares the collector's junction budget with the existing
+single-attachment identity stage; zero disables this optional proof. Original
+single-attachment behavior remains available for its prior supported cases.
+
+The planar Conic crossing stage also gains a bounded full-support fallback when a
+finite-trim query cannot resolve an endpoint. A root near one trim endpoint can be
+excluded if the OTHER finite trim is proved not to reach it. A contact within both
+trims still needs its original shared native identity; nearby independent endpoint
+IDs remain unresolved. Both search attempts and final trimming count against the
+same work budget. Full-support periodic seam contacts, tangencies and unsupported
+conditioning continue to fail explicitly. The cross-scope completeness guard was
+retained; eliminating spurious tiny fragments resolves the tested scope conflict.
+
+Equal-height overlapping Cylinders now complete Union, Intersection and Subtract
+in both operand orders, producing one closed shell (10 Union faces, 6 Intersection
+or Subtract faces with the current regular charts). A previous Boolean result can
+also serve as the next operand: the non-tangent three-solid fixture completes all
+three operations in both orders (16/6/12 faces, with 6 for reverse subtraction).
+Two grids supply 864 additional independent analytic membership checks, alongside
+native persistence and immutable-source checks. Tests also cover cut order,
+canonical event/cut endpoint agreement, original support perturbations, incorrect
+context, changed generator coefficients, disabled/exhausted proofs and atomicity.
+
+The original evenly spaced three-cylinder fixture still encounters an unproved
+existing endpoint contact; longer repeated cases can encounter unresolved generator
+trim membership. These are mathematical/contact or coverage restrictions, not an
+object-count dispatch or hard-coded chain-size limit. No scene-pattern, mesh fallback,
+OCCT, general NURBS surface storage or editor dispatch was added.
+
+Verification: all eight native test programs passed after the final common-root
+and finite-trim changes, including the equal-height and repeated-Boolean analytic
+membership regressions. Ten background Blender checks passed. Blender and the
+Boolean replay utility were rebuilt at `/home/molotovgirl/Desktop/build_linux/bin`.
+Changed source and diff whitespace checks passed. The unproved endpoint case,
+broader repeated-trim coverage, general NURBS surfaces and editor integration
+remain unfinished. Nothing pushed.
+
+
+## Opposite radial generator exclusion (2026-11-16)
+
+Analytic Line/Conic cylinder trim classification casts axial rays in the query's
+meridian plane. A reused boundary generator can lie on the opposite half of that
+same plane. Previously its coincident Line made both ray directions unresolved,
+even though it cannot intersect either query ray. This also blocked complete
+parallel-cylinder section clipping in a longer repeated Boolean.
+
+The classifier now attempts a bounded exact half-space proof before treating a
+coincident or unresolved Line as a ray obstruction. It evaluates the two radial
+cofactor coordinates of the original affine Cylinder frame, for the query point
+and both original Line trim endpoints. Exact expansions establish that their
+radial dot products are strictly negative at both endpoints. The inverse-frame
+determinant would be squared in that dot product, so no inverse rounding or
+orientation assumption is needed. Linearity then excludes the complete finite
+Line from the query's radial half-space. Failed arithmetic or a nonnegative
+endpoint leaves the existing unresolved behavior intact. No Conic is skipped
+by this proof, and native contact classification still runs first.
+
+This uses the shared analytic Cylinder/Conic-extrusion classifier; it does not
+recognize cylinder chains or modify source geometry, maps, tolerance, storage,
+selection, or editor dispatch. Focused regressions cover outside and inside
+queries, both axial directions, a sheared/reflected affine frame, single/batch
+agreement, real boundary and uncertain near-boundary contacts, persistence and
+source immutability. The original simple fixture fails against the prior library.
+
+The accumulated-solid regression now exercises three through six solids. At
+each addition, Union, Intersection and Subtract run in both operand orders, with
+closed-shell checks, native face counts, independent analytic set membership,
+source immutability and persistence. Each next addition uses a saved/reloaded
+union result. These are test sizes, not solver limits. The separate evenly spaced
+endpoint-tangency case remains unresolved; general NURBS surface storage and
+Blender editor integration remain unfinished.
+
+
+Verification for the radial exclusion change: all 29 native CTest programs
+passed (205.79 seconds), including the expanded closed-analytic program (84.61
+seconds). All 10 background Blender checks passed (1.302 seconds). Blender,
+Boolean replay and every native test executable were rebuilt against the updated
+library. Changed-file and git diff whitespace checks passed. The rebuilt Blender
+is `/home/molotovgirl/Desktop/build_linux/bin/blender`. The original evenly
+spaced endpoint contact, general NURBS surface storage and editor dispatch remain
+unfinished. Nothing pushed.
+
+
+## External endpoint contact and local tangent order (2026-11-16)
+
+See `CONIC_ENDPOINT_CONTACTS.md` for the native quarter-turn Conic endpoint
+certificate and exact second-order ordering of supported tangent fans. The
+evenly spaced and previous non-tangent accumulations now pass all three Boolean
+operations in both operand orders through six solids, reusing each saved/reloaded
+Union result at the next step. The proof preserves original source data and refuses
+nearby independent phases/coefficients. Pinched planar-region and unknown tangent
+restrictions remain. General NURBS surface storage and Blender editor dispatch
+are still unfinished.
+
+
+Verification for endpoint contact/tangent order: all 29 native programs passed
+(286.66 seconds), including the expanded closed-analytic test (153.97 seconds).
+All 10 background Blender checks passed (2.158 seconds). Blender/replay and every
+native test executable were rebuilt. Changed-file/diff whitespace checks passed.
+Executable: `/home/molotovgirl/Desktop/build_linux/bin/blender`. This does not add
+general tangent solid-solid support or editor dispatch; stored general NURBS
+surfaces and broader intersection/contact coverage remain unfinished. Nothing
+pushed. See `CONIC_ENDPOINT_CONTACTS.md` for the exact scope and restrictions.
+
+
+## Editor bridge for supported analytic results
+
+The existing native Solid operation now dispatches non-planar/nonlinear operand
+groups to the analytic-region solver through a bounded legacy-model adapter.
+Explicit periodic face ancestry preserves operand ownership. Complete-interval
+map verification and regular chart bounds prepare the unchanged native spatial
+geometry; only an independently editing/display-valid result is published.
+Transient generated geometric maps are omitted from the legacy editor output.
+Known planar and curved/planar dispatch remains; fresh primitive pairs keep the
+established analytic implementation until the new pipeline covers all their
+trimmed-face cases. A failed general solve has no primitive/mesh fallback.
+
+Multi-body Union uses boundary-box overlap/distance only to choose a fold order,
+while every operand still enters full solving. Three-cylinder examples and
+previously Booleaned compound operands are exercised through the actual editor,
+including movement, persistence and undo/redo. Diagnostic replay now records
+`analytic_regions` / `analytic_solve`; unsuccessful helper solves report Failed
+with their actual message, rather than guessing a status from message text.
+General NURBS surfaces, arbitrary union ordering/contact scope, and broader
+rotated/oblique analytic coverage remain unfinished. See `EDITOR_ANALYTIC_BOOLEAN.md`.
+
+
+## Verified editor result
+
+All 29 native CTest programs passed against the final library (275.01 seconds),
+including the updated editor-facing Boolean contract and periodic ancestry/late
+identity-exhaustion checks. All 22 background Blender checks passed (26.698
+seconds): prior planar/cylinder/ellipse/cutter compatibility plus new three-body
+Unions at both tested spacings, movement, native save/reload, duplicated compound
+result reuse, cap extrusion with expected volume, one-object/edit-mode selection,
+undo/redo and failure capture/replay with unchanged source. Trace output confirms
+`analytic_regions` on multi-body and compound-result requests. Fresh primitive
+pairs retain their existing editor shortcut; the new general solver is not a
+replacement for all of that shortcut's face/contact coverage yet.
+
+Blender, Boolean replay and every native test executable were rebuilt. The app is
+`/home/molotovgirl/Desktop/build_linux/bin/blender`. Restart that executable to
+try Edit Mode -> select three overlapping cylinders -> Boolean Union -> Solid.
+No new solver menu item or modifier is needed. Changed source/Python whitespace,
+Python compilation and git diff whitespace checks passed. General NURBS surface
+storage/operations, richer editor maps, broader rotated/oblique/contact coverage
+and arbitrary-order multi-shell bridging remain unfinished. Nothing pushed.
+
+
+## Diagonal border provenance and original-surface search
+
+Parallel-cylinder cap identity now uses the original regenerated intersection
+branch rather than requiring rounded branch coordinates to satisfy an exact
+auxiliary radical-Plane equation. If the auxiliary Plane itself is not
+representable, complete border discovery queries the original opposing Cylinder
+surfaces under shared isolation limits. Original native geometry remains
+unchanged. Generator junction and isolation work is charged to aggregate graph
+budgets. See `CYLINDER_BORDER_PROVENANCE.md` for proof requirements and limits.
+Diagonal/translated pair and repeated-operation regressions, plus an actual
+three-body diagonal editor test, cover the new behavior. General NURBS surfaces,
+rotated/oblique cuts and some overlapping multiway/scope cases remain unfinished.
+
+
+Verification for diagonal border provenance: all 29 native CTest programs passed
+(261.64 seconds), including the added diagonal/translated set-membership,
+persistence, display-closure, shared-work and repeated-operation regressions.
+All 23 background Blender checks passed (23.895 seconds), including the new
+three-cylinder diagonal Union with independent expected volume, selection,
+movement and native save/reload. Existing editing/primitive compatibility,
+undo/redo, cap extrusion and failure replay checks also passed.
+
+Blender, replay and every native test executable were rebuilt at
+`/home/molotovgirl/Desktop/build_linux/bin`. Changed-file and git diff whitespace
+checks and Python compilation passed. Source data remains immutable in the new
+success/failure tests. This does not resolve every multiway overlap: the tightly
+overlapping (.5,.3) repeated-three-body probe still reports unresolved cross-scope
+cut identity, while the tested diagonal (1.25,.5) sequence succeeds. Broader
+rotated/oblique cuts, general tangent ownership and stored general NURBS surfaces
+remain unfinished. The fresh-primitive editor compatibility route is unchanged.
+Nothing pushed.
+
+
+## Root-free ownership of shared original trims
+
+Tightly overlapping repeated analytic Booleans can now retain disjoint trims of
+one original Line/Conic across both Plane and curved discovery scopes. A bounded
+native-carrier certificate requires the same original Curve ID, nonoverlapping
+interiors, a strictly subperiodic Conic window and identical native identities
+for nearby endpoints. Both scoped discoverers keep their own checks. Shared
+spatial pairs count once, while all actual work in both scopes remains charged.
+Copied/overlapping carriers, periodic stitching and unproved root identities
+still fail atomically. No cylinder-chain pattern or new primitive shortcut was
+introduced. See `CYLINDER_BORDER_PROVENANCE.md` and `ANALYTIC_CUT_FACES.md`.
+
+
+Verification for shared native-carrier scope ownership: all 29 native CTest
+programs passed (273.86 seconds), including complete tight repeated set operations
+in both orders and the atomic shared-carrier reconstruction/negative tests.
+All 24 background Blender checks passed (31.864 seconds), including tight
+three-body Union with expected volume, manifold display, selection, translation
+and native save/reload. An additional scratch probe completed successive Unions
+through six tightly overlapping cylinders, validating each native result and
+building its display. That probe is evidence for this configuration, not a proof
+of arbitrary chains, intersections, contacts or surface families.
+
+Blender, replay and every native test executable were rebuilt. The app is
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; use the existing Solid solver.
+Git diff whitespace checks, changed untracked-file whitespace checks and Python
+compilation passed. No stored schema or solver menu changed. Original source
+geometry remains immutable. General cross-scope root identities, rotated/oblique
+coverage, tangent ownership and stored general NURBS surfaces remain unfinished.
+Nothing pushed.
+
+
+## Original-equation root brackets through edited boundaries
+
+A shared Line/Plane isolator now certifies original-equation roots between
+adjacent doubles when no exactly represented parameter exists. Generator clipping,
+preferred native Line/Plane construction and reused-boundary identity use this
+bounded proof. Rounded Cartesian coordinates do not themselves establish identity:
+original common Plane, regenerated support branch, native parameter/vertex and
+numerical reconstruction requirements remain.
+
+Coordinate-level cap discovery also carries that proof through previously cut
+Line endpoints, requiring an already shared original rim vertex, the certified
+Plane root bracket and exact original two-Cylinder carrier provenance. The editor
+adapter preserves exactly verified native axial scalar parameters when inverse
+frame calculations would add rounding. Original curves/supports remain unchanged.
+This resolves the tested common-tilt pair and repeated Boolean/editor case, with
+all set operations and both operand orders checked natively. It is not general
+rotated/contact/NURBS coverage. See `LINE_PLANE_ROOTS.md` for contracts and limits.
+
+
+Verification: all 29 native test programs passed against the final production
+library. The complete final suite passed 28 programs; its added negative fixture
+initially altered a generator that did not require the new proof. The corrected
+fixture uses the editor-captured transform coefficients and alters both original
+branches, forcing the intended identity check. Its full Boolean contract program
+then passed directly and through CTest --rerun-failed (61.30 seconds; zero failed).
+No production logic was relaxed to make that fixture pass. Tests cover original
+rational root containment, adjacent-double bounds, invalid/parallel/coincident
+inputs, proof exhaustion, tilted pair/repeated operations in both operand orders,
+independent material membership, display closure, persistence, unchanged sources
+and rejection of near-but-altered original generator coefficients.
+
+All 25 background Blender checks passed (27.729 seconds), including the actual
+tilted three-body Union, expected volume, closed/manifold display, selection,
+translation and native save/reload. Its original failed editor request was
+captured and then replayed successfully for Union, Intersect and Subtract. A
+scratch copy with both original generator coefficients perturbed remains rejected.
+The broader prior planar/cylinder/ellipse/cutter, undo/redo and failure-replay
+checks also passed.
+
+Blender, replay and all native test executables were rebuilt. The app remains
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; select the existing Solid
+solver. Changed-file/git whitespace checks and Python compilation passed. No
+stored schema, artist UV handling or solver menu was changed. General tilted/
+diagonal contact coverage, general cross-scope root identity, tangent ownership
+and stored NURBS surfaces remain unfinished. Nothing pushed.
+
+
+## Preserving authored geometry through common native transforms
+
+Complete native transforms can retain an immutable authored source and an ordered
+affine sequence. Recovery requires bounded replay matching the ENTIRE current
+flat model, including topology, parameters, IDs and orientation. Native Booleans
+can then solve in authored coordinates and map the checked result back. The
+editor restores the whole frame before operand extraction, so preserved bodies,
+active cutters, legacy primitive compatibility and complete multi-body folds
+remain coherent. No object type, solver menu, mesh fallback or external kernel is
+introduced. Partial edits invalidate the record; other stale edits fail recovery.
+
+Optional verified records persist in source version 10; flat versions 6/9 remain
+unchanged. Original-source size, history length, projection work, nested records
+and malformed data are bounded and checked. This preserves construction
+information rather than fitting nearby supports into coincidence. The complete
+transform routine is shared by authoring and verification. See `AFFINE_SOURCE.md`.
+
+The staged legacy-result regression exposed unreferenced coplanar discovery
+witnesses in analytic batches. The collector now keeps events used by actual
+finite cuts before reconciliation/partitioning. Surviving IDs, parameters and
+coordinates remain unchanged, all discovery work stays charged, and filtering
+uses the same proof allowance. This prevents unused candidates from creating
+native slivers without weakening shared-root or endpoint identity requirements.
+
+
+Verification: all 30 native CTest programs passed against the final library
+(255.63 seconds; zero failures). The dedicated affine-source program covers
+planar and curved solids under ordered rotation, shear/reflection and translation;
+all three set operations in both orders; independent transformed membership;
+closed display; immutable input; persisted source/selection; stale coefficients;
+partial-edit invalidation; nested/oversized histories; checksummed false matrices;
+and singular output mapping. The Boolean contract also covers the legacy wrapped
+two-arc result with a fresh body in both orders for all set operations, with
+independent membership and no sliver edges.
+
+All 26 background Blender checks passed (31.724 seconds). The added real editor
+workflow rotates three diagonally offset cylinders, unions only the first pair,
+preserves the third, saves/reopens, unions the remaining body, verifies known
+volume/manifold display and edit selection in one object, and moves the result.
+Trace output confirms recovery of its common transform before both operations.
+Prior primitive/planar/cylinder/ellipse/cutter, save/reload, movement, cap-extrusion,
+undo/redo and failure-capture/replay checks also passed.
+
+Blender, replay and all native tests were rebuilt. The app is
+`/home/molotovgirl/Desktop/build_linux/bin/blender`; use the existing Solid solver.
+Changed-file/git whitespace checks and Python compilation passed. Complete native
+transforms establish the new reference; partial/stale edits cannot reuse it.
+Version-10 records require the new reader. Raw baked geometry without a verified
+reference retains prior strict behavior. General NURBS surfaces, broader contacts
+and general intersection coverage remain unfinished. Nothing pushed.
+
+
+## Keeping a common frame through copy and component moves
+
+Native duplication can now copy an authenticated authored model and project the
+result through the same common frame, preserving copied selection/IDs and the
+unchanged original geometry. Complete independent components can translate in
+that frame only when original-coefficient expansion arithmetic proves the inverse
+translation and current-space motion checks prevent lost/altered edits. Shared
+supports, deformations, unproved inverse candidates and numerically swallowed
+motion use the ordinary editing path without retaining the old reference.
+
+This updates the authored snapshot; it does not add per-component transform
+histories, fit geometry, infer shared surfaces from proximity or introduce a
+primitive-chain dispatch. The existing version-10 record remains sufficient.
+See `AFFINE_SOURCE.md` for proof, ownership, motion and fallback limits.
+
+
+Verification for copy/move preservation: all 30 native CTest programs passed
+(248.46 seconds; zero failures). The expanded affine-source program covers planar
+and curved duplication under ordered rotation, shear/reflection and translation;
+certified current-space moves; unchanged original data; preserved active IDs;
+native save/reload; all three Boolean operations in both operand orders;
+independent material queries; and closed display. New negative cases cover an
+unrepresentable inverse, mixed edge deformation, shared Plane support and a
+small representable move that would disappear at a huge authored offset.
+The original stale/nested/oversized/false-record and singular-map guards pass.
+
+All 27 background Blender checks passed (34.387 seconds). The added editor case
+starts with a tilted Boolean result, duplicates it, moves the copy, saves/reopens,
+then unions the two compound bodies and a preserved third body. It checks the
+known five-disk union volume, manifold display, edit selection and one-object
+state. Traces confirm the preserved common frame after copying/moving/reload and
+successful native analytic folds. The prior 26 host checks also pass.
+
+Blender, replay and all native test executables were rebuilt at
+`/home/molotovgirl/Desktop/build_linux/bin`. New-file/git whitespace checks and
+Python compilation passed. Storage stays at the existing version 10 for valid
+records; no new object type, solver menu, external dependency or mesh fallback
+was introduced. Preservation remains conditional on verified isolated component
+translations; other editing behavior remains available through the prior path.
+General NURBS surfaces and wider intersection/contact coverage remain unfinished.
+Nothing pushed.
+
+
+Native common-frame continuation: vertex/edge vector sweeps now construct their
+new native geometry in verified authored coordinates when the requested offset
+has an exact pullback. Publication checks unchanged pre-existing records, new
+endpoint displacement, rail directions and shifted analytic controls. Ordinary
+extrusion remains available when these proofs decline, with stale metadata
+cleared. Face-region extrusion and independent sketch insertion still need
+separate propagation contracts; general NURBS surfaces remain unfinished.
+
+Sweep continuation verification: all 30 native CTest programs passed; all 28
+background Blender checks passed (33.873 seconds). The new kernel cases cover
+point, Line and Conic sweeps through ordered rotation/shear/reflection/translation,
+independent sheet interior positions, repeated sweeps, persisted active selection,
+immutable input, tiny-motion loss and unproved inverse guards. The new editor
+case covers a rotated edge, vector extrusion, save/reopen and a second extrusion,
+with native counts, positions and edge selection checked. Blender, replay and
+all native test executables were rebuilt in `/home/molotovgirl/Desktop/build_linux`.
+Whitespace and Python compilation checks passed. Nothing committed or pushed.
+
+
+Face-region extrusion continuation: ordinary vector extrusion can retain a
+verified common frame only when an exact-pullback authored extrusion replays to
+the identical complete native encoding and selection. Cached modal face-region
+extrusion performs the check once on confirmation. Nonmatching constructions
+retain ordinary geometry and clear stale history; specialized extrusion methods
+and independent sketch insertion still require separate contracts.
+
+Face-extrusion continuation verification: all 30 native CTest programs passed;
+all 29 background Blender checks passed (37.831 seconds). New kernel checks
+cover reflected/sheared/scaled box and cylinder caps, independent material
+queries, closed display, saved active selection, repeated extrusion, cached
+preview/final geometry equality, immutable input, copy/move followed by union,
+and nonidentical-construction rejection with ordinary editable/reloadable output.
+The editor regression rotates a Boolean result, extrudes its cap, saves/reopens,
+extrudes again and checks volume, manifold display and selected cap coordinates.
+Interactive confirmation was compiled and its kernel preview/final agreement
+checked; a GUI mouse-confirm event was not automated. Blender, replay and all
+native tests were rebuilt at `/home/molotovgirl/Desktop/build_linux/bin`.
+Whitespace and Python compilation checks passed. Nothing committed or pushed.
+
+
+Translated face extrusion continuation: newly allocated Extrusion supports can
+carry a proved inverse image for their unused origin field in the authored
+snapshot. All actual surface coefficients, pre-existing data and published
+ordinary geometry stay unchanged. Exact ordered affine proof and full byte
+replay equality remain mandatory. This addresses translated cap extrusion;
+general sketch insertion and NURBS surfaces remain unfinished.
+
+Translated-face continuation verification: all 30 native CTest programs passed;
+all 30 background Blender checks passed (41.123 seconds). Native tests now cover
+cap extrusion of translated boxes/cylinders under reflection, shear and scale,
+repeated extrusion, cached preview/final equality, immutable ordinary geometry,
+saved active selection and copy/move/union with independent material queries.
+Negative checks reject a changed real curve coefficient and an unrepresentable
+unused-origin inverse while preserving ordinary editable/reloadable geometry.
+The new Blender case rotates and translates a Boolean result before cap
+extrusion, save/reload and repeated extrusion, checking volume, manifold display
+and selected cap positions. Blender, replay and all native tests were rebuilt at
+`/home/molotovgirl/Desktop/build_linux/bin`. Whitespace and Python compilation
+checks passed. Nothing committed or pushed. General NURBS surfaces and sketch
+insertion into a preserved common frame remain unfinished.
+
+
+Drawing insertion continuation: add a common bounded append-only verification
+API for native vertex/curve/edge batches, used by kernel curve insertion and
+Blender drawing commits. Exact original-frame pullbacks, unchanged full source
+prefix and complete replay equality gate metadata preservation. Curve families
+remain the legacy editable families; general stored NURBS surfaces are still
+unfinished. New sketch filling and profile extrusion require further work.
+
+Append continuation verification: all 30 native CTest programs passed; all 31
+background Blender checks passed (43.716 seconds). New native checks cover Line,
+Conic, Cubic and RationalQuadratic insertion through reflected/sheared/scaled/
+translated frames, independent curve samples, immutable current data, selection
+accumulation, save/reload, subsequent edge sweeping, endpoint identity, atomic
+insertion failure, stale-history rejection, unrepresentable inverse rejection,
+and later unions of planar/curved solids with independent material queries.
+The editor regression draws lines, arcs, circles and ellipses on an existing
+reflected/scaled/translated solid, sweeps the new edges, saves/reloads and sweeps
+again; it checks native counts, original vertex positions and selected top-edge
+coordinates. Drawing batches verify once at publication. Blender, replay and
+all native tests were rebuilt in `/home/molotovgirl/Desktop/build_linux/bin`.
+Whitespace and Python compilation checks passed. The first editor run exposed
+incorrect test assumptions about tessellated edge counts and the ellipse
+selection threshold; these were corrected before the passing final run.
+Nothing committed or pushed. Profile filling/extrusion propagation and general
+NURBS surface Booleans remain unfinished.

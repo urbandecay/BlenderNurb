@@ -3,7 +3,13 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "SOL_geometry.hh"
+#include "SOL_parameter_curves.hh"
+#include "SOL_spline.hh"
+#include "cone_chart.hh"
+#include "conic_containment.hh"
+#include "exact_predicates.hh"
 #include "id_index.hh"
+#include "planar_projection.hh"
 
 #include <algorithm>
 #include <array>
@@ -13,30 +19,60 @@
 #include <map>
 #include <limits>
 #include <numbers>
+#include <numeric>
+#include <set>
 #include <unordered_map>
 
 namespace blender::solid {
 
+enum class DisplayEarOrder { Sequential, Spaced, ShortestAngular };
+
 /* Bridge inner loops only in display topology, then clip ears using existing
  * boundary sample indices. Analytic source curves and faces remain unchanged. */
 static std::optional<std::vector<std::array<int, 3>>> triangulate_display_loops(
-    std::vector<std::vector<int>> rings, const std::vector<Vec3> &positions, const Vec3 normal)
+    std::vector<std::vector<int>> rings,
+    const std::vector<Vec3> &positions,
+    const Vec3 normal,
+    DisplayEarOrder order = DisplayEarOrder::Sequential,
+    bool exact_chart = false)
 {
   if (rings.empty()) return {};
   double scale = 1;
   for (const auto &ring : rings)
     for (int i : ring) scale = std::max(scale, length(positions[i]));
-  const double eps = 256 * std::numeric_limits<double>::epsilon() * scale;
+  const double eps = exact_chart ? 0 : 256 * std::numeric_limits<double>::epsilon() * scale;
   auto side = [&](Vec3 a, Vec3 b, Vec3 p) { return dot(cross(b-a,p-a),normal); };
-  auto area = [&](const std::vector<int> &ring) {
+  const auto side_sign = [&](Vec3 a, Vec3 b, Vec3 p, double band) {
+    if (exact_chart) {
+      return detail::exact::product_sum_sign({{a.x, b.y}, {-a.x, p.y}, {b.x, p.y},
+                                              {-b.x, a.y}, {p.x, a.y}, {-p.x, b.y}})
+          .value_or(0);
+    }
+    const double value = side(a, b, p);
+    return int(value > band) - int(value < -band);
+  };
+  auto area_sign = [&](const std::vector<int> &ring) {
+    if (exact_chart) {
+      detail::exact::Expansion total;
+      for (size_t i = 0; i < ring.size(); ++i) {
+        const Vec3 a = positions[ring[i]], b = positions[ring[(i + 1) % ring.size()]];
+        const auto term = detail::exact::product_sum({{a.x, b.y}, {-a.y, b.x}});
+        if (!term || !detail::exact::accumulate_scaled(total, *term, 1)) {
+          return 0;
+        }
+      }
+      return total.empty() ? 0 : int(total.back() > 0) - int(total.back() < 0);
+    }
     double result = 0; const Vec3 origin = positions[ring.front()];
     for (size_t i=0; i<ring.size(); ++i)
       result += side(origin,positions[ring[i]],positions[ring[(i+1)%ring.size()]]);
-    return result;
+    return int(result > 0) - int(result < 0);
   };
-  if (area(rings[0]) < 0) std::reverse(rings[0].begin(),rings[0].end());
+  const int outer_sign = area_sign(rings[0]);
+  if (exact_chart && !outer_sign) return {};
+  if (outer_sign < 0) std::reverse(rings[0].begin(),rings[0].end());
   for (size_t i=1; i<rings.size(); ++i)
-    if (area(rings[i]) > 0) std::reverse(rings[i].begin(),rings[i].end());
+    if (area_sign(rings[i]) > 0) std::reverse(rings[i].begin(),rings[i].end());
   const Vec3 x = (positions[rings[0][1]]-positions[rings[0][0]]) /
                  length(positions[rings[0][1]]-positions[rings[0][0]]);
   const Vec3 y = cross(normal,x);
@@ -54,12 +90,24 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_display_loops(
     if (ai==ci || ai==di || bi==ci || bi==di) return false;
     const Vec3 a=positions[ai],b=positions[bi],c=positions[ci],d=positions[di];
     const double ab=length(b-a), cd=length(d-c);
-    const double ac=side(a,b,c), ad=side(a,b,d), ca=side(c,d,a), cb=side(c,d,b);
-    if (((ac>eps*ab && ad < -eps*ab)||(ad>eps*ab && ac < -eps*ab)) &&
-        ((ca>eps*cd && cb < -eps*cd)||(cb>eps*cd && ca < -eps*cd))) return true;
+    const int ac = side_sign(a, b, c, eps * ab), ad = side_sign(a, b, d, eps * ab);
+    const int ca = side_sign(c, d, a, eps * cd), cb = side_sign(c, d, b, eps * cd);
+    if (ac * ad < 0 && ca * cb < 0) return true;
     for (const Vec3 p : {c,d}) {
       const double t=dot(p-a,b-a)/dot(b-a,b-a);
-      if (t>0 && t<1 && length(p-a-(b-a)*t)<=eps) return true;
+      if (0 < t && t < 1 && (exact_chart ? side_sign(a, b, p, 0) == 0 :
+                                         length(p - a - (b - a) * t) <= eps))
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto cuts_ring = [&](int a, int b, const std::vector<int> &ring) {
+    for (size_t i = 0; i < ring.size(); ++i) {
+      if (intersects(a, b, ring[i], ring[(i + 1) % ring.size()])) {
+        return true;
+      }
     }
     return false;
   };
@@ -71,12 +119,9 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_display_loops(
       for (size_t o=0; o<polygon.size(); ++o) {
         const int a=hole[h],b=polygon[o]; const double size=length(positions[b]-positions[a]);
         if (size>=best || size<=eps || !inside((positions[a]+positions[b])*.5)) continue;
-        bool blocked=false;
-        for (const auto &ring : rings)
-          for (size_t i=0; i<ring.size(); ++i)
-            blocked |= intersects(a,b,ring[i],ring[(i+1)%ring.size()]);
-        for (size_t i=0;i<polygon.size();++i)
-          blocked |= intersects(a,b,polygon[i],polygon[(i+1)%polygon.size()]);
+        const bool blocked = std::any_of(rings.begin(), rings.end(),
+                                         [&](const auto &ring) { return cuts_ring(a, b, ring); }) ||
+                             cuts_ring(a, b, polygon);
         if (!blocked) { best=size;outer_index=o;hole_index=h; }
       }
     if (!std::isfinite(best)) return {};
@@ -87,21 +132,53 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_display_loops(
     polygon=std::move(joined);
   }
   std::vector<std::array<int,3>> triangles;
+  size_t first_candidate = 0;
   while (polygon.size()>3) {
+    if (order == DisplayEarOrder::ShortestAngular) {
+      // A wide angular diagonal needs many splits on a cylinder. Start
+      // with a narrow candidate to keep the same boundary and curvature
+      // resolution with fewer interior triangles.
+      double smallest = std::numeric_limits<double>::infinity();
+      for (size_t i = 0; i < polygon.size(); ++i) {
+        const Vec3 a = positions[polygon[(i + polygon.size() - 1) % polygon.size()]];
+        const Vec3 b = positions[polygon[i]];
+        const Vec3 c = positions[polygon[(i + 1) % polygon.size()]];
+        const double width = std::max({a.x, b.x, c.x}) - std::min({a.x, b.x, c.x});
+        if (width < smallest &&
+            side_sign(a, b, c, eps * std::max(length(b - a), length(c - b))) > 0)
+        {
+          smallest = width;
+          first_candidate = i;
+        }
+      }
+    }
     bool clipped=false;
-    for (size_t i=0;i<polygon.size();++i) {
+    for (size_t offset = 0; offset < polygon.size(); ++offset) {
+      const size_t i = (first_candidate + offset) % polygon.size();
       const int ai=polygon[(i+polygon.size()-1)%polygon.size()],bi=polygon[i],ci=polygon[(i+1)%polygon.size()];
       const Vec3 a=positions[ai],b=positions[bi],c=positions[ci];
-      if (side(a,b,c)<=eps*std::max(length(b-a),length(c-b))) continue;
+      if (side_sign(a, b, c, eps * std::max(length(b - a), length(c - b))) <= 0) continue;
       bool occupied=false;
       for (int index:polygon) {
         const Vec3 p=positions[index];
         if (index==ai || index==bi || index==ci || length(p-a)<=eps || length(p-b)<=eps || length(p-c)<=eps) continue;
-        if (side(a,b,p)>=-eps*length(b-a) && side(b,c,p)>=-eps*length(c-b) &&
-            side(c,a,p)>=-eps*length(a-c)) { occupied=true;break; }
+        if (side_sign(a, b, p, eps * length(b - a)) >= 0 &&
+            side_sign(b, c, p, eps * length(c - b)) >= 0 &&
+            side_sign(c, a, p, eps * length(a - c)) >= 0)
+        {
+          occupied = true;
+          break;
+        }
       }
       if (occupied) continue;
-      triangles.push_back({ai,bi,ci});polygon.erase(polygon.begin()+i);clipped=true;break;
+      triangles.push_back({ai,bi,ci});
+      polygon.erase(polygon.begin() + i);
+      if (order != DisplayEarOrder::Sequential) {
+        // Spread ears along the outline to avoid a fan of long, thin triangles.
+        first_candidate = (i + 1) % polygon.size();
+      }
+      clipped = true;
+      break;
     }
     if (!clipped) return {};
   }
@@ -109,10 +186,496 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_display_loops(
   return triangles;
 }
 
+using DisplayPaths = std::unordered_map<Id, std::vector<int>>;
+using EdgeParameters = std::unordered_map<Id, std::vector<double>>;
+
+/* Both sides of a shared edge use the same spatial vertices and parameter samples.
+ * Build only the interior of the display face in its own surface chart. */
+static bool tessellate_mapped_face(const Face &face,
+                                   const SurfaceDomain &domain,
+                                   const auto &sample_surface,
+                                   const IdIndex<Edge> &edges,
+                                   const DisplayPaths &paths,
+                                   const EdgeParameters &edge_parameters,
+                                   int resolution,
+                                   bool calculate_normals,
+                                   const auto &point,
+                                   const auto &polygon,
+                                   std::string *error,
+                                   double cone_angle_step = 0)
+{
+  const Vec3 origin{domain.min[0], domain.min[1], 0};
+  const Vec3 extent{domain.max[0] - origin.x, domain.max[1] - origin.y, 0};
+  const auto fail = [&](const char *message) {
+    if (error) {
+      *error = message;
+    }
+    return false;
+  };
+  if (!std::isfinite(extent.x) || !std::isfinite(extent.y)) {
+    return fail("Surface chart exceeds the display coordinate range");
+  }
+  std::vector<Vec3> chart;
+  std::vector<SurfaceUV> boundary_parameters;
+  std::vector<int> display_indices;
+  std::vector<std::vector<int>> rings;
+  std::set<std::pair<int, int>> boundary;
+  // Several fitted openings can share one face. Retain their knot samples
+  // on both incident faces so the display still closes along every border.
+  constexpr size_t max_boundary_samples = 4096;
+  auto append_ring = [&](const std::vector<Coedge> &uses) {
+    std::vector<int> ring;
+    for (const Coedge &use : uses) {
+      const Edge &edge = *edges.at(use.edge);
+      const auto &path = paths.at(use.edge);
+      const auto samples = edge_parameters.find(use.edge);
+      for (size_t i = 0; i + 1 < path.size(); ++i) {
+        const size_t index = use.reversed ? path.size() - 1 - i : i;
+        const double t = samples != edge_parameters.end() ?
+                             samples->second[index] :
+                             std::lerp(edge.start, edge.end, double(index) / (path.size() - 1));
+        const Vec3 uv = evaluate(*use.parameter_curve, t);
+        if (!std::isfinite(uv.x) || !std::isfinite(uv.y) || chart.size() >= max_boundary_samples) {
+          return false;
+        }
+        ring.push_back(int(chart.size()));
+        chart.push_back({(uv.x - origin.x) / extent.x, (uv.y - origin.y) / extent.y, 0});
+        boundary_parameters.push_back({uv.x, uv.y});
+        display_indices.push_back(path[index]);
+      }
+    }
+    if (ring.size() < 3) {
+      return false;
+    }
+    for (size_t i = 0; i < ring.size(); ++i) {
+      boundary.insert(std::minmax(ring[i], ring[(i + 1) % ring.size()]));
+    }
+    rings.push_back(std::move(ring));
+    return true;
+  };
+  if (!append_ring(face.outer) ||
+      !std::all_of(face.holes.begin(), face.holes.end(), append_ring))
+  {
+    return fail("Mapped face display boundary is invalid or exceeds its sample budget");
+  }
+  bool reverse = false;
+  if (cone_angle_step > 0) {
+    const auto &outer = rings.front();
+    const Vec3 first = chart[outer.front()];
+    long double area = 0;
+    for (size_t i = 1; i + 1 < outer.size(); ++i) {
+      const Vec3 a = chart[outer[i]] - first, b = chart[outer[i + 1]] - first;
+      area += (long double)a.x * b.y - (long double)a.y * b.x;
+    }
+    if (area == 0) {
+      return fail("Mapped face display has no oriented outer border");
+    }
+    reverse = area < 0;
+  }
+  Vec3 chart_min = chart.front(), chart_max = chart.front();
+  for (const Vec3 &uv : chart) {
+    for (int axis = 0; axis < 2; ++axis) {
+      chart_min[axis] = std::min(chart_min[axis], uv[axis]);
+      chart_max[axis] = std::max(chart_max[axis], uv[axis]);
+    }
+  }
+  const Vec3 trim_extent = chart_max - chart_min;
+  auto triangles = triangulate_display_loops(rings, chart, {0, 0, 1}, DisplayEarOrder::Spaced);
+  if (!triangles) {
+    // A cut can leave a narrow face on a wide support chart. Scale the
+    // finite trim for the triangulator and keep the original chart samples
+    // for evaluating and refining the resulting triangles.
+    auto normalized = chart;
+    for (int axis = 0; axis < 2; ++axis) {
+      const double low = chart_min[axis], width = trim_extent[axis];
+      if (!(width > 0) || !std::isfinite(width)) {
+        return fail("Mapped face trim loops could not be tessellated");
+      }
+      for (Vec3 &uv : normalized) {
+        uv[axis] = (uv[axis] - low) / width;
+      }
+    }
+    triangles = triangulate_display_loops(
+        std::move(rings), normalized, {0, 0, 1}, DisplayEarOrder::Spaced);
+    if (!triangles) {
+      return fail("Mapped face trim loops could not be tessellated");
+    }
+  }
+  const auto chart_parameter = [&](Vec3 uv) {
+    return SurfaceUV{std::lerp(domain.min[0], domain.max[0], uv.x),
+                     std::lerp(domain.min[1], domain.max[1], uv.y)};
+  };
+  const size_t boundary_vertex_count = chart.size();
+  constexpr size_t max_triangles = 65536;
+  // Apply the display resolution to the visible trim's footprint in this chart.
+  double step = std::max(trim_extent.x, trim_extent.y) / resolution;
+  // Boundary samples are shared with neighboring faces. Use at least the
+  // longest fixed boundary span to keep interior refinement from repeatedly
+  // splitting thin triangles against an edge it cannot shorten.
+  for (const auto &[a, b] : boundary) {
+    step = std::max(step, length(chart[a] - chart[b]));
+  }
+  std::vector<std::array<int, 3>> refined;
+  bool complete = false;
+  double angular_step = cone_angle_step / extent.x;
+  for (int attempt = 0; attempt < 7 && !complete; ++attempt, step *= 2, angular_step *= 2) {
+    chart.resize(boundary_vertex_count);
+    refined = *triangles;
+    std::map<std::pair<int, int>, int> midpoints;
+    size_t i = 0;
+    while (i < refined.size()) {
+      const auto tri = refined[i];
+      int side = -1;
+      double priority = 0;
+      for (int j = 0; j < 3; ++j) {
+        const int a = tri[j], b = tri[(j + 1) % 3];
+        if (boundary.contains(std::minmax(a, b))) {
+          continue;
+        }
+        const Vec3 difference = chart[a] - chart[b];
+        const double distance = length(difference) / step;
+        // A long straight generator costs no angular resolution. Refine across
+        // the cone even when such a boundary edge sets a large chart step.
+        const double angular = angular_step > 0 ? std::abs(difference.x) / angular_step : 0;
+        const double length_ratio = std::max(distance, angular);
+        // Give an interior diagonal between shared boundary samples a
+        // face-local vertex rather than sharing it with an adjacent face.
+        const bool boundary_diagonal = size_t(a) < boundary_vertex_count &&
+                                       size_t(b) < boundary_vertex_count;
+        if (length_ratio > priority && (boundary_diagonal || length_ratio > 1 + 1e-10)) {
+          side = j;
+          priority = length_ratio;
+        }
+      }
+      if (side < 0) {
+        ++i;
+        continue;
+      }
+      if (refined.size() == max_triangles) {
+        break;
+      }
+      const int a = tri[side], b = tri[(side + 1) % 3], c = tri[(side + 2) % 3];
+      const auto [mid, inserted] = midpoints.emplace(std::minmax(a, b), int(chart.size()));
+      if (inserted) {
+        chart.push_back((chart[a] + chart[b]) * .5);
+      }
+      refined[i] = {a, mid->second, c};
+      refined.push_back({mid->second, b, c});
+    }
+    // Retry at a coarser interior resolution if a thin triangulation would
+    // exhaust the display budget. No unshared midpoint is ever published.
+    complete = i == refined.size();
+  }
+  if (!complete) {
+    return fail("Mapped face display exceeded its triangle budget");
+  }
+
+  std::vector<Vec3> normals;
+  if (calculate_normals) {
+    normals.resize(chart.size());
+  }
+  for (size_t i = calculate_normals ? 0 : boundary_vertex_count; i < chart.size(); ++i) {
+    const auto sample = sample_surface(chart_parameter(chart[i]));
+    if (!sample) {
+      return false;
+    }
+    if (i >= boundary_vertex_count) {
+      display_indices.push_back(point(sample->position, 0));
+    }
+    if (calculate_normals) {
+      normals[i] = cross(sample->u_derivative, sample->v_derivative) * (reverse ? -1 : 1);
+    }
+  }
+  for (const auto &tri : refined) {
+    std::vector<int> indices = {
+        display_indices[tri[0]], display_indices[tri[1]], display_indices[tri[2]]};
+    if (reverse) {
+      std::reverse(indices.begin(), indices.end());
+    }
+    std::vector<Vec3> corner_normals;
+    if (calculate_normals) {
+      for (const int vertex : tri) {
+        const Vec3 normal = normals[vertex];
+        const double size = length(normal);
+        if (!(size > 0) || !std::isfinite(size)) {
+          return fail("Mapped face has a degenerate display normal");
+        }
+        corner_normals.push_back(normal / size);
+      }
+      if (reverse) {
+        std::reverse(corner_normals.begin(), corner_normals.end());
+      }
+    }
+    std::vector<SurfaceUV> parameters;
+    for (const int index : tri) {
+      parameters.push_back(size_t(index) < boundary_vertex_count ? boundary_parameters[index] :
+                                                                 chart_parameter(chart[index]));
+    }
+    if (reverse) {
+      std::reverse(parameters.begin(), parameters.end());
+    }
+    polygon(std::move(indices), std::move(corner_normals), face, std::move(parameters));
+  }
+  return true;
+}
+
+static const Curve *planar_conic_outline(const Face &face,
+                                         const IdIndex<Edge> &edges,
+                                         const IdIndex<Curve> &curves)
+{
+  if (face.outer.empty() || face.holes.empty()) {
+    return nullptr;
+  }
+  const Curve *conic = curves.at(edges.at(face.outer.front().edge)->curve);
+  return conic->kind == CurveKind::Conic &&
+                 std::all_of(face.outer.begin(), face.outer.end(), [&](const Coedge &use) {
+                   return edges.at(use.edge)->curve == conic->id;
+                 }) ?
+             conic :
+             nullptr;
+}
+
+static bool add_planar_conic_rim_samples(const Face &face,
+                                        const Curve &conic,
+                                        const IdIndex<Edge> &edges,
+                                        const IdIndex<Vertex> &vertices,
+                                        int segments,
+                                        EdgeParameters &extra_samples)
+{
+  const Surface frame{0, SurfaceKind::Plane, conic.origin, conic.u, conic.v};
+  const auto projection = detail::planar_projection(frame);
+  if (!projection) {
+    return false;
+  }
+  constexpr double period = 2 * std::numbers::pi;
+  const double limit = std::cos(std::numbers::pi / segments);
+  bool added = false;
+  for (const auto &hole : face.holes) {
+    for (const Coedge &use : hole) {
+      const Edge &edge = *edges.at(use.edge);
+      const Vec3 point = projection->project(vertices.at(edge.vertices[use.reversed])->position);
+      const auto uv = projection->native_uv(frame, {point.x, point.y});
+      const double radius = std::hypot(uv[0], uv[1]);
+      if (!(limit <= radius && radius <= 1 + 1024 * std::numeric_limits<double>::epsilon())) {
+        continue;
+      }
+      // A coarse chord of a convex rim can cut through a nearby hole.
+      // Give both faces of the rim a sample at the hole endpoint's phase.
+      const double phase = std::atan2(uv[1], uv[0]);
+      for (const Coedge &outer : face.outer) {
+        const Edge &border = *edges.at(outer.edge);
+        const auto [low, high] = std::minmax(border.start, border.end);
+        const double parameter = phase + period * std::round((std::midpoint(low, high) - phase) /
+                                                             period);
+        if (low < parameter && parameter < high) {
+          extra_samples[border.id].push_back(parameter);
+          added = true;
+        }
+      }
+    }
+  }
+  return added;
+}
+
+static const Curve *add_matching_conic_rim_samples(const Face &face,
+                                                    const IdIndex<Edge> &edges,
+                                                    const IdIndex<Vertex> &vertices,
+                                                    const IdIndex<Curve> &curves,
+                                                    int segments,
+                                                    const std::unordered_map<Id, int> &minimum_segments,
+                                                    EdgeParameters &extra_samples)
+{
+  if (face.holes.size() > 1 || face.outer.size() > 128 ||
+      (!face.holes.empty() && face.holes.front().size() > 128))
+  {
+    return nullptr;
+  }
+  std::array<const Curve *, 2> conics{};
+  std::array<std::vector<Coedge>, 2> rings;
+  const auto collect = [&](const std::vector<Coedge> &loop) {
+    for (const Coedge &use : loop) {
+      const Curve *c = curves.at(edges.at(use.edge)->curve);
+      if (c->kind == CurveKind::Line) {
+        continue;
+      }
+      if (c->kind != CurveKind::Conic) {
+        return false;
+      }
+      const int side = !conics[0] || conics[0] == c ? 0 : 1;
+      if (conics[side] && conics[side] != c) {
+        return false;
+      }
+      conics[side] = c;
+      rings[side].push_back(use);
+    }
+    return true;
+  };
+  if (!collect(face.outer) || (!face.holes.empty() && !collect(face.holes.front())) ||
+      !conics[0] || !conics[1])
+  {
+    return nullptr;
+  }
+  const Curve *outer = conics[0];
+  if (!detail::strictly_contains_conic_disk(*outer, *conics[1])) {
+    outer = conics[1];
+    if (!detail::strictly_contains_conic_disk(*outer, *conics[0])) {
+      return nullptr;
+    }
+  }
+  // This also covers a cut ring, where both groups of curved arcs occur
+  // in one boundary loop, connected by new straight section edges.
+  EdgeParameters additions;
+  for (int source = 0; source < 2; ++source) {
+    const Curve &target = *conics[1 - source];
+    const Surface frame{0, SurfaceKind::Plane, target.origin, target.u, target.v};
+    const auto projection = detail::planar_projection(frame);
+    if (!projection) {
+      return nullptr;
+    }
+    for (const Coedge &use : rings[source]) {
+      const Edge &edge = *edges.at(use.edge);
+      constexpr double period = 2 * std::numbers::pi;
+      const int regular_count = std::max(
+          1, int(std::ceil(std::abs(edge.end - edge.start) / period * segments)));
+      const auto minimum = minimum_segments.find(edge.id);
+      const int count = minimum == minimum_segments.end() ? regular_count :
+                                                             std::max(regular_count, minimum->second);
+      for (int i = 0; i <= count; ++i) {
+        const Vec3 stored = i == 0 || i == count ? vertices.at(edge.vertices[i != 0])->position :
+                              evaluate(*conics[source], std::lerp(edge.start, edge.end, double(i) / count));
+        const Vec3 point = projection->project(stored);
+        const auto uv = projection->native_uv(frame, {point.x, point.y});
+        const double radial = std::hypot(uv[0], uv[1]);
+        if (!(radial > 0) || !std::isfinite(radial)) {
+          return nullptr;
+        }
+        const double phase = std::atan2(uv[1], uv[0]);
+        for (const Coedge &other : rings[1 - source]) {
+          const Edge &border = *edges.at(other.edge);
+          const auto [low, high] = std::minmax(border.start, border.end);
+          const double parameter = phase + period * std::round((std::midpoint(low, high) - phase) /
+                                                               period);
+          if (low < parameter && parameter < high) {
+            additions[border.id].push_back(parameter);
+            break;
+          }
+        }
+      }
+    }
+  }
+  for (const auto &[id, points] : additions) {
+    auto &target = extra_samples[id];
+    target.insert(target.end(), points.begin(), points.end());
+  }
+  return additions.empty() ? nullptr : outer;
+}
+
+static std::optional<std::vector<std::array<int, 3>>> triangulate_close_planar_rim(
+    std::vector<std::vector<int>> rings,
+    const std::vector<Vec3> &positions,
+    Vec3 center,
+    Vec3 normal)
+{
+  // The analytic rim and hole can round to the same display coordinate.
+  // Give the triangulator clearance in a temporary chart. The resulting
+  // indices still reference the original shared spatial samples.
+  constexpr double margin = 4096 * std::numeric_limits<double>::epsilon();
+  std::vector<Vec3> chart;
+  std::vector<int> world_indices;
+  for (size_t i = 0; i < rings.size(); ++i) {
+    for (int &index : rings[i]) {
+      const Vec3 offset = positions[index] - center;
+      chart.push_back(i == 0 ? offset * (1 + margin) : offset);
+      world_indices.push_back(index);
+      index = int(chart.size() - 1);
+    }
+  }
+  auto triangles = triangulate_display_loops(
+      std::move(rings), chart, normal, DisplayEarOrder::Spaced);
+  if (!triangles) {
+    return {};
+  }
+  for (auto &triangle : *triangles) {
+    for (int &index : triangle) {
+      index = world_indices[index];
+    }
+    const Vec3 a = positions[triangle[0]] - center;
+    const Vec3 b = positions[triangle[1]] - center;
+    const Vec3 c = positions[triangle[2]] - center;
+    const double span = std::max(length(b - a), length(c - a));
+    const double roundoff = 8 * margin * std::max({1., length(a), length(b), length(c)}) * span;
+    if (dot(cross(b - a, c - a), normal) < -roundoff) {
+      return {};
+    }
+  }
+  return triangles;
+}
+
+/** Match added display samples on the two ends of an exact extrusion.
+ * Gather each connected set before editing any of its sample lists. */
+static void share_extrusion_rim_samples(const Model &model,
+                                         const IdIndex<Edge> &edges,
+                                         const IdIndex<Curve> &curves,
+                                         const IdIndex<Surface> &surfaces,
+                                         EdgeParameters &extra_samples)
+{
+  std::map<Id, std::vector<Id>> matching_rims;
+  for (const Face &face : model.faces) {
+    const Surface &wall = *surfaces.at(face.surface);
+    if (wall.kind != SurfaceKind::Extrusion || face.outer.size() != 4 || !face.holes.empty()) {
+      continue;
+    }
+    const Edge &a = *edges.at(face.outer[0].edge), &b = *edges.at(face.outer[2].edge);
+    const Curve &ca = *curves.at(a.curve), &cb = *curves.at(b.curve);
+    if (ca.kind == CurveKind::Conic && cb.kind == CurveKind::Conic && ca.u == cb.u &&
+        ca.v == cb.v && a.start == b.start && a.end == b.end)
+    {
+      bool exact = true;
+      for (int axis = 0; axis < 3; ++axis) {
+        exact &= detail::exact::product_sum_sign(
+                     {{ca.origin[axis]}, {wall.u[axis]}, {-cb.origin[axis]}}) == 0;
+      }
+      if (exact) {
+        matching_rims[a.id].push_back(b.id);
+        matching_rims[b.id].push_back(a.id);
+      }
+    }
+  }
+  std::set<Id> visited;
+  for (const auto &rim : matching_rims) {
+    const Id seed = rim.first;
+    if (!visited.insert(seed).second) {
+      continue;
+    }
+    std::vector<Id> group{seed};
+    std::vector<double> common;
+    for (size_t i = 0; i < group.size(); ++i) {
+      const auto extra = extra_samples.find(group[i]);
+      if (extra != extra_samples.end()) {
+        common.insert(common.end(), extra->second.begin(), extra->second.end());
+      }
+      for (Id peer : matching_rims.at(group[i])) {
+        if (visited.insert(peer).second) {
+          group.push_back(peer);
+        }
+      }
+    }
+    if (!common.empty()) {
+      std::ranges::sort(common);
+      common.erase(std::unique(common.begin(), common.end()), common.end());
+      for (Id rim : group) {
+        extra_samples[rim] = common;
+      }
+    }
+  }
+}
+
 static std::optional<DisplayMesh> tessellate_impl(const Model &model,
-                                      int segments,
-                                      std::string *error,
-                                      const bool calculate_normals)
+                                                  int segments,
+                                                  std::string *error,
+                                                  bool calculate_normals,
+                                                  bool refine_planar_rims,
+                                                  bool &retry_planar_rims)
 {
   const bool log_breakdown = std::getenv("BLENDER_BEVEL_PROFILE") != nullptr;
   segments = std::clamp(segments, 8, 4096);
@@ -128,27 +691,86 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
   const IdIndex<Curve> curves(model.curves);
   const IdIndex<Surface> surfaces(model.surfaces);
   const IdIndex<Edge> edges(model.edges);
-  std::unordered_map<Id, std::vector<int>> paths;
+  std::optional<IdIndex<Vertex>> source_vertices;
+  DisplayPaths paths;
+  EdgeParameters edge_parameters;
+  EdgeParameters extra_samples;
+  std::map<Id, const Curve *> refined_planar_rims;
+  std::vector<const Face *> planar_conic_faces;
+  std::unordered_map<Id, bool> oversample_lines;
   std::unordered_map<Id, std::vector<Id>> edge_groups;
   std::unordered_map<Id, int> ruled_rails;
+  std::unordered_map<Id, int> minimum_segments;
   /* Build the index before inspecting faces: the generic ID helpers scan the model. */
   vertices.reserve(model.vertices.size());
   paths.reserve(model.edges.size());
   edge_groups.reserve(model.edges.size());
   ruled_rails.reserve(model.edges.size());
-  std::array<size_t, 7> source_faces_by_kind{};
-  std::array<size_t, 7> display_faces_by_kind{};
+  std::array<size_t, size_t(SurfaceKind::BSpline) + 1> source_faces_by_kind{};
+  std::array<size_t, size_t(SurfaceKind::BSpline) + 1> display_faces_by_kind{};
+  const int spline_resolution = std::clamp(segments / 4, 4, 32);
+  const double cone_angle_step = 2 * std::numbers::pi / std::max(1, segments);
+  const bool has_spline = std::any_of(model.surfaces.begin(), model.surfaces.end(), [](const Surface &s) {
+    return s.kind == SurfaceKind::BSpline;
+  });
   std::map<std::pair<int, int>, size_t> sphere_patch_histogram;
   for (const Face &f : model.faces) {
     const Surface &face_surface = *surfaces.at(f.surface);
     if (log_breakdown) {
       source_faces_by_kind[size_t(face_surface.kind)]++;
     }
-    for (const Coedge &use : f.outer)
-      edge_groups[use.edge].push_back(f.group ? f.group : f.id);
-    for (const auto &hole : f.holes)
-      for (const Coedge use : hole)
+    bool has_conic_border = false;
+    auto record_edges = [&](const std::vector<Coedge> &loop) {
+      for (const Coedge &use : loop) {
         edge_groups[use.edge].push_back(f.group ? f.group : f.id);
+        const CurveKind kind = curves.at(edges.at(use.edge)->curve)->kind;
+        has_conic_border |= kind == CurveKind::Conic;
+        if (face_surface.kind == SurfaceKind::Cone && kind == CurveKind::BSpline &&
+            use.parameter_curve)
+        {
+          const Edge &edge = *edges.at(use.edge);
+          if (const auto uv = bound_curve(*use.parameter_curve, edge.start, edge.end)) {
+            const double angle = std::min(2 * std::numbers::pi, uv->max.x - uv->min.x);
+            int &minimum = minimum_segments[use.edge];
+            minimum = std::max(minimum, int(std::ceil(angle / cone_angle_step)));
+          }
+        }
+        if (face_surface.kind == SurfaceKind::Plane && loop.size() < 3 &&
+            kind != CurveKind::Line)
+        {
+          // Even a very short arc can bound real material against its chord.
+          // Sample it here so both incident display faces share the extra points.
+          int &minimum = minimum_segments[use.edge];
+          minimum = std::max(minimum, 4 - int(loop.size()));
+        }
+        if (has_spline && face_surface.kind != SurfaceKind::Plane &&
+            kind == CurveKind::Line)
+        {
+          /* Other legacy surface tessellators may depend on specific path counts. */
+          if (face_surface.kind == SurfaceKind::BSpline) {
+            oversample_lines.try_emplace(use.edge, true);
+          }
+          else {
+            oversample_lines[use.edge] = false;
+          }
+        }
+      }
+    };
+    record_edges(f.outer);
+    for (const auto &hole : f.holes) {
+      record_edges(hole);
+    }
+    if (has_conic_border && face_surface.kind == SurfaceKind::Plane &&
+        (refine_planar_rims || f.holes.empty()))
+    {
+      planar_conic_faces.push_back(&f);
+    }
+    if (face_surface.kind == SurfaceKind::Cone && f.outer.size() == 2) {
+      for (const Coedge &use : f.outer) {
+        int &minimum = minimum_segments[use.edge];
+        minimum = std::max(minimum, 2);
+      }
+    }
     if (face_surface.kind == SurfaceKind::Ruled && f.outer.size() == 4) {
       const Surface &s = face_surface;
       const Curve &a = *curves.at(s.curve), &b = *curves.at(s.other_curve);
@@ -165,6 +787,27 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         ruled_rails[f.outer[side].edge] = std::max(ruled_rails[f.outer[side].edge], count);
     }
   }
+  for (const Face *face : planar_conic_faces) {
+    if (!source_vertices) {
+      source_vertices.emplace(model.vertices);
+    }
+    const Curve *matched = add_matching_conic_rim_samples(
+        *face, edges, *source_vertices, curves, segments, minimum_segments, extra_samples);
+    if (matched) {
+      refined_planar_rims.emplace(face->id, matched);
+    }
+    else if (refine_planar_rims) {
+      const Curve *conic = planar_conic_outline(*face, edges, curves);
+      if (conic && detail::touching_trim_vertices(*face, edges).empty() &&
+          add_planar_conic_rim_samples(*face, *conic, edges, *source_vertices, segments, extra_samples))
+      {
+        refined_planar_rims.emplace(face->id, conic);
+      }
+    }
+  }
+  if (!extra_samples.empty()) {
+    share_extrusion_rim_samples(model, edges, curves, surfaces, extra_samples);
+  }
   auto point = [&](Vec3 p, Id id) {
     const int index = int(mesh.positions.size());
     mesh.positions.push_back(p);
@@ -175,40 +818,107 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
     vertices[v.id] = point(v.position, v.id);
   for (const auto &e : model.edges) {
     const auto &c = *curves.at(e.curve);
-    const int count = c.kind == CurveKind::Cubic ?
+    const auto oversample = oversample_lines.find(e.id);
+    const bool spline_boundary = oversample != oversample_lines.end() && oversample->second;
+    const int samples = c.kind == CurveKind::Cubic ?
                           std::max(2, int(std::ceil(std::abs(e.end - e.start) * segments / 4))) :
                       c.kind == CurveKind::RationalQuadratic ?
                           std::max(1, int(std::ceil(std::abs(e.end - e.start) * segments / 4))) :
                       c.kind == CurveKind::Line ?
-                          (ruled_rails.contains(e.id) ? ruled_rails.at(e.id) : 1) :
-                          std::max(1,
-                                   int(std::ceil(std::abs(e.end - e.start) /
-                                                 (2 * std::numbers::pi) * segments)));
+                          (spline_boundary ? spline_resolution :
+                           ruled_rails.contains(e.id) ? ruled_rails.at(e.id) : 1) :
+                      c.kind == CurveKind::BSpline ? spline_resolution :
+                          std::max(1, int(std::ceil(std::abs(e.end - e.start) /
+                                                   (2 * std::numbers::pi) * segments)));
+    const auto minimum = minimum_segments.find(e.id);
+    const int count = minimum == minimum_segments.end() ? samples :
+                                                           std::max(samples, minimum->second);
     auto &path = paths[e.id];
     path.reserve(count + 1);
     path.push_back(vertices.at(e.vertices[0]));
-    for (int i = 1; i < count; i++) {
-      path.push_back(point(evaluate(c, e.start + (e.end - e.start) * double(i) / count), 0));
+    const auto extra = extra_samples.find(e.id);
+    if (c.kind == CurveKind::BSpline || extra != extra_samples.end()) {
+      auto &parameters = edge_parameters[e.id];
+      parameters.push_back(e.start);
+      for (int i = 1; i < count; ++i) {
+        parameters.push_back(std::lerp(e.start, e.end, double(i) / count));
+      }
+      const auto [low, high] = std::minmax(e.start, e.end);
+      if (c.kind == CurveKind::BSpline) {
+        auto knot = std::upper_bound(c.spline->knots.begin(), c.spline->knots.end(), low);
+        for (; knot != c.spline->knots.end() && *knot < high; ++knot) {
+          parameters.push_back(*knot);
+        }
+      }
+      if (extra != extra_samples.end()) {
+        parameters.insert(parameters.end(), extra->second.begin(), extra->second.end());
+      }
+      parameters.push_back(e.end);
+      std::sort(parameters.begin(), parameters.end());
+      parameters.erase(std::unique(parameters.begin(), parameters.end()), parameters.end());
+      if (e.start > e.end) {
+        std::reverse(parameters.begin(), parameters.end());
+      }
+      // A supplemental sample can lie only a few rounding steps from an endpoint.
+      // Keep the native endpoints and omit indistinguishable interior samples
+      // in the one display path shared by both incident faces.
+      const auto indistinguishable = [](Vec3 a, Vec3 b) {
+        const double roundoff = 128 * std::numeric_limits<double>::epsilon() *
+                                std::max({1., length(a), length(b)});
+        return length(a - b) <= roundoff;
+      };
+      const Vec3 endpoint = mesh.positions[vertices.at(e.vertices[1])];
+      Vec3 previous = mesh.positions[path.front()];
+      size_t kept = 1;
+      for (size_t i = 1; i + 1 < parameters.size(); ++i) {
+        const Vec3 sample = evaluate(c, parameters[i]);
+        if (indistinguishable(sample, previous) || indistinguishable(sample, endpoint)) {
+          continue;
+        }
+        previous = sample;
+        parameters[kept++] = parameters[i];
+        path.push_back(point(sample, 0));
+      }
+      parameters[kept] = e.end;
+      parameters.resize(kept + 1);
+    }
+    else {
+      for (int i = 1; i < count; i++) {
+        path.push_back(point(evaluate(c, std::lerp(e.start, e.end, double(i) / count)), 0));
+      }
     }
     path.push_back(vertices.at(e.vertices[1]));
-    for (int i = 0; i < count; i++) {
+    for (size_t i = 0; i + 1 < path.size(); ++i) {
       mesh.edges.push_back({path[i], path[i + 1]});
       const auto &groups = edge_groups[e.id];
       mesh.edge_source.push_back(groups.size() == 2 && groups[0] == groups[1] ? 0 : e.id);
     }
   }
-  auto polygon = [&](std::vector<int> points, std::vector<Vec3> normals, const Face &f) {
+  const size_t boundary_sample_count = mesh.positions.size();
+  std::optional<std::vector<std::vector<Id>>> boundary_face_owners;
+  auto polygon = [&](std::vector<int> points,
+                     std::vector<Vec3> normals,
+                     const Face &f,
+                     std::vector<SurfaceUV> parameters = {}) {
     if (f.orientation < 0) {
       std::reverse(points.begin(), points.end());
       std::reverse(normals.begin(), normals.end());
+      std::reverse(parameters.begin(), parameters.end());
       for (auto &n : normals)
         n = n * -1;
+    }
+    if (!parameters.empty() && mesh.corner_parameters.empty()) {
+      mesh.corner_parameters.resize(mesh.polygons.size());
+    }
+    if (!mesh.corner_parameters.empty() || !parameters.empty()) {
+      mesh.corner_parameters.push_back(std::move(parameters));
     }
     mesh.polygons.push_back(std::move(points));
     if (!calculate_normals)
       normals.clear();
     mesh.corner_normals.push_back(std::move(normals));
     mesh.face_source.push_back(f.group ? f.group : f.id);
+    mesh.face_patch.push_back(f.id);
     if (log_breakdown) {
       display_faces_by_kind[size_t(surfaces.at(f.surface)->kind)]++;
     }
@@ -219,7 +929,12 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
     if (s.kind == SurfaceKind::Cylinder && f.outer.size() == 4 && f.holes.empty()) {
       const Edge &a = *edges.at(f.outer[0].edge), &b = *edges.at(f.outer[2].edge);
       const Curve &ca = *curves.at(a.curve), &cb = *curves.at(b.curve);
-      compact_cylinder = ca.kind == CurveKind::Conic && cb.kind == CurveKind::Conic;
+      // The compact strip uses only the endpoints of its side edges.
+      // Use the chart triangulation when an adjacent face shares more samples.
+      compact_cylinder = ca.kind == CurveKind::Conic && cb.kind == CurveKind::Conic &&
+                         !extra_samples.contains(a.id) && !extra_samples.contains(b.id) &&
+                         paths.at(f.outer[1].edge).size() == 2 &&
+                         paths.at(f.outer[3].edge).size() == 2;
       const Vec3 vw = cross(s.v, s.w), wu = cross(s.w, s.u), uv = cross(s.u, s.v);
       const double det = dot(s.u, vw);
       for (double fraction : {0., .25, .5, .75, 1.}) {
@@ -234,7 +949,20 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
                            dot(delta, uv) / det > 0;
       }
     }
-    if (s.kind == SurfaceKind::Plane) {
+    if (s.kind == SurfaceKind::BSpline) {
+      const auto &spline = *s.spline;
+      const SurfaceDomain domain{{spline.u_knots[spline.u_degree], spline.v_knots[spline.v_degree]},
+                                 {spline.u_knots[spline.u_count], spline.v_knots[spline.v_count]}};
+      const auto sample = [&](SurfaceUV uv) {
+        return evaluate_spline(spline, uv[0], uv[1], error);
+      };
+      if (!tessellate_mapped_face(f, domain, sample, edges, paths, edge_parameters,
+                                  spline_resolution, calculate_normals, point, polygon, error))
+      {
+        return {};
+      }
+    }
+    else if (s.kind == SurfaceKind::Plane) {
       std::vector<int> boundary;
       for (const auto &use : f.outer) {
         const auto &path = paths.at(use.edge);
@@ -252,25 +980,70 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         polygon(boundary, std::vector<Vec3>(calculate_normals ? boundary.size() : 0, normal), f);
       }
       else {
-        std::vector<std::vector<int>> rings{boundary};
-        for (const auto &hole : f.holes) {
-          std::vector<int> ring;
-          for (const Coedge use : hole) {
-            const auto &path = paths.at(use.edge);
-            for (size_t i=0; i+1<path.size(); ++i)
-              ring.push_back(path[use.reversed ? path.size()-1-i : i]);
-          }
-          rings.push_back(std::move(ring));
+        Vec3 support_normal = cross(s.u, s.v) / length(cross(s.u, s.v));
+        const Vec3 anchor = mesh.positions[boundary.front()];
+        double winding = 0;
+        for (size_t i = 0; i < boundary.size(); ++i) {
+          const Vec3 a = mesh.positions[boundary[i]] - anchor;
+          const Vec3 b = mesh.positions[boundary[(i + 1) % boundary.size()]] - anchor;
+          winding += dot(cross(a, b), support_normal);
         }
-        const Vec3 support_normal = cross(s.u,s.v)/length(cross(s.u,s.v));
-        auto triangles = triangulate_display_loops(std::move(rings), mesh.positions, support_normal);
+        // The triangulator orients every outer loop to its supplied normal.
+        // Use the stored traversal, which can oppose the plane's own basis.
+        if (winding < 0) {
+          support_normal = support_normal * -1;
+        }
+        const auto append_samples = [&](std::vector<int> &ring, Id edge_id, bool reversed) {
+          const auto &path = paths.at(edge_id);
+          for (size_t i = 0; i + 1 < path.size(); ++i) {
+            ring.push_back(path[reversed ? path.size() - 1 - i : i]);
+          }
+        };
+        std::vector<std::vector<int>> rings;
+        const auto contacts = detail::touching_trim_vertices(f, edges);
+        if (contacts.empty()) {
+          rings.push_back(std::move(boundary));
+          for (const auto &hole : f.holes) {
+            auto &ring = rings.emplace_back();
+            for (const Coedge &use : hole) {
+              append_samples(ring, use.edge, use.reversed);
+            }
+          }
+        }
+        else {
+          if (!source_vertices) source_vertices.emplace(model.vertices);
+          try {
+            // Walk through the existing contact before adding any display
+            // bridges. A bridge between touching rings can reuse a trim edge.
+            const auto walks = detail::planar_material_border_walks(
+                f, s, edges, curves, *source_vertices, contacts);
+            for (const auto &walk : walks) {
+              auto &ring = rings.emplace_back();
+              for (const UVArcUse &use : walk) {
+                append_samples(ring, use.arc, use.reversed);
+              }
+            }
+          }
+          catch (const std::exception &failure) {
+            if (error) *error = failure.what();
+            return {};
+          }
+        }
+        auto triangles = triangulate_display_loops(rings, mesh.positions, support_normal);
+        const auto refined = refined_planar_rims.find(f.id);
+        if (!triangles && refined != refined_planar_rims.end()) {
+          triangles = triangulate_close_planar_rim(
+              std::move(rings), mesh.positions, refined->second->origin, support_normal);
+        }
         if (!triangles) {
+          retry_planar_rims = !refine_planar_rims && contacts.empty() &&
+                              planar_conic_outline(f, edges, curves);
           if (error) *error = "Planar face inner loops could not be tessellated for display";
           return {};
         }
         for (const auto &triangle : *triangles)
           polygon({triangle[0],triangle[1],triangle[2]},
-                  std::vector<Vec3>(calculate_normals ? 3 : 0,normal), f);
+                  std::vector<Vec3>(calculate_normals ? 3 : 0, support_normal), f);
       }
     }
     else if (s.kind == SurfaceKind::Ruled) {
@@ -331,6 +1104,21 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         }
     }
     else if (s.kind == SurfaceKind::Cone) {
+      const Curve &base = *curves.at(s.curve);
+      if (const auto domain = conical_trim_domain(f, edges)) {
+        const auto sample = [&](SurfaceUV uv) -> std::optional<SurfaceSample> {
+          return SurfaceSample{evaluate_cone(s, base, uv[0], uv[1]),
+                               tangent(base, uv[0]) * (1 - uv[1]),
+                               s.origin - evaluate(base, uv[0])};
+        };
+        if (!tessellate_mapped_face(f, *domain, sample, edges, paths, edge_parameters,
+                                     spline_resolution, calculate_normals, point, polygon, error,
+                                     cone_angle_step))
+        {
+          return {};
+        }
+        continue;
+      }
       auto oriented = [&](const Coedge &use) {
         auto path = paths.at(use.edge);
         if (use.reversed)
@@ -338,6 +1126,99 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         return path;
       };
       const auto base_path = oriented(f.outer[0]);
+      const bool intrinsic_base = edges.at(f.outer[0].edge)->curve == s.curve;
+      const auto frame = detail::ConeFrame::from(base, s.origin);
+      if (!frame || base_path.size() < 2) {
+        if (error) *error = "Cone has invalid display trims";
+        return {};
+      }
+      const double sweep = std::abs(s.end - s.start);
+      const double sense = s.end > s.start ? 1 : -1;
+      const auto angle = [&](int index) {
+        const Vec3 p = frame->local(mesh.positions[index] - s.origin);
+        return std::atan2(p.y, p.x);
+      };
+      const auto rim_angles = [&](const std::vector<int> &path) {
+        std::vector<double> angles(path.size());
+        angles.back() = sweep;
+        for (size_t i = 1; i + 1 < path.size(); ++i) {
+          constexpr double tau = 2 * std::numbers::pi;
+          const double t = std::remainder(sense * (angle(path[i]) - s.start), tau);
+          angles[i] = t < 0 ? t + tau : t;
+          if (!(angles[i] > angles[i - 1] && angles[i] < sweep)) {
+            return std::vector<double>{};
+          }
+        }
+        return angles;
+      };
+      const auto band = detail::cone_band_border(f, [&](Id id) {
+        return detail::cone_rim_kind(curves.at(edges.at(id)->curve)->kind);
+      });
+      if (band) {
+        const auto &lower = base_path;
+        auto upper = oriented(band->top);
+        std::reverse(upper.begin(), upper.end());
+        if (upper.size() < 2) {
+          if (error) *error = "Conical band has invalid display trims";
+          return {};
+        }
+        const auto upper_angles = rim_angles(upper);
+        const auto lower_angles = intrinsic_base ? std::vector<double>{} : rim_angles(lower);
+        if (upper_angles.empty() || (!intrinsic_base && lower_angles.empty())) {
+          if (error) *error = "Conical band display samples are out of angular order";
+          return {};
+        }
+        const auto triangle = [&](int a, int b, int c) {
+          std::vector<Vec3> normals;
+          if (calculate_normals) {
+            for (int id : {a, b, c}) {
+              const Vec3 n = cone_normal(s, base, angle(id));
+              normals.push_back(n * (sense / length(n)));
+            }
+          }
+          polygon({a, b, c}, std::move(normals), f);
+        };
+        const auto fan = [&](const Coedge *use, int corner) {
+          if (!use) {
+            return;
+          }
+          const auto rail = oriented(*use);
+          for (size_t i = 1; i < rail.size(); ++i) {
+            triangle(rail[i - 1], rail[i], corner);
+          }
+        };
+        // Walk both rims by cone angle. Their curve parameters usually
+        // sample different rays. Keep each rim's existing boundary vertices.
+        const size_t l = lower.size() - 1, u = upper.size() - 1;
+        for (size_t i = 0, j = 0; i < l || j < u;) {
+          const bool advance_lower = j == u ||
+                                     (i < l && (intrinsic_base ? sweep * double(i + 1) / l :
+                                                                  lower_angles[i + 1]) <=
+                                                   upper_angles[j + 1]);
+          if (i == 0 && j == 0) {
+            fan(band->left, advance_lower ? lower[1] : upper[1]);
+          }
+          else if (advance_lower && i + 1 == l && j == u) {
+            fan(band->right, lower[i]);
+          }
+          else if (!advance_lower && i == l && j + 1 == u) {
+            fan(band->right, upper[j]);
+          }
+          else if (advance_lower) {
+            triangle(lower[i], lower[i + 1], upper[j]);
+          }
+          else {
+            triangle(lower[i], upper[j + 1], upper[j]);
+          }
+          if (advance_lower) {
+            ++i;
+          }
+          else {
+            ++j;
+          }
+        }
+        continue;
+      }
       const auto apex_path = oriented(f.outer[1]);
       if (base_path.size() < 2 || apex_path.size() < 2 ||
           base_path.back() != apex_path.front())
@@ -347,10 +1228,16 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         return {};
       }
       const int apex = apex_path.back();
-      const Curve &base = *curves.at(s.curve);
+      const auto angles = intrinsic_base ? std::vector<double>{} : rim_angles(base_path);
+      if (!intrinsic_base && angles.empty()) {
+        if (error) *error = "Cone display samples are out of angular order";
+        return {};
+      }
       for (size_t i = 0; i + 1 < base_path.size(); ++i) {
-        const double t0 = s.start + (s.end - s.start) * double(i) / (base_path.size() - 1);
-        const double t1 = s.start + (s.end - s.start) * double(i + 1) / (base_path.size() - 1);
+        const double t0 = s.start + sense *
+            (intrinsic_base ? sweep * double(i) / (base_path.size() - 1) : angles[i]);
+        const double t1 = s.start + sense *
+            (intrinsic_base ? sweep * double(i + 1) / (base_path.size() - 1) : angles[i + 1]);
         const double tm = (t0 + t1) * .5;
         const Vec3 n0 = cone_normal(s, base, t0), n1 = cone_normal(s, base, t1),
                    nm = cone_normal(s, base, tm);
@@ -440,20 +1327,36 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
       std::vector<Vec3> parameters;
       std::vector<int> display_indices;
       std::vector<std::vector<int>> rings;
+      const std::map<Id, const Curve *> *authored_maps = nullptr;
       double center = 0;
       auto append_ring = [&](const std::vector<Coedge> &uses, bool hole) {
         std::vector<int> ring;
         double previous = 0;
-        for (const Coedge use : uses) {
+        for (const Coedge &use : uses) {
           const auto &path = paths.at(use.edge);
           for (size_t i = 0; i + 1 < path.size(); ++i) {
-            const int id = path[use.reversed ? path.size() - 1 - i : i];
+            const size_t index = use.reversed ? path.size() - 1 - i : i;
+            const int id = path[index];
             const Vec3 p = mesh.positions[id] - s.origin;
             double theta = std::atan2(dot(p, wu) / det, dot(p, vw) / det);
             if (!ring.empty()) theta += period * std::round((previous - theta) / period);
+            double height = dot(p, uv) / det;
+            if (authored_maps) {
+              const Edge &edge = *edges.at(use.edge);
+              const auto samples = edge_parameters.find(use.edge);
+              const double t = samples == edge_parameters.end() ?
+                                   std::lerp(edge.start, edge.end, double(index) / (path.size() - 1)) :
+                                   samples->second[index];
+              const Vec3 mapped = evaluate(*authored_maps->at(use.edge), t);
+              theta = mapped.x + period * std::round((theta - mapped.x) / period);
+              height = mapped.y;
+              if (!std::isfinite(theta) || !std::isfinite(height)) {
+                return false;
+              }
+            }
             previous = theta;
             ring.push_back(int(parameters.size()));
-            parameters.push_back({theta, dot(p, uv) / det, 0});
+            parameters.push_back({theta, height, 0});
             display_indices.push_back(id);
           }
         }
@@ -472,35 +1375,134 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         rings.push_back(std::move(ring));
         return true;
       };
-      bool valid = append_ring(f.outer, false);
-      for (const auto &hole : f.holes) valid &= append_ring(hole, true);
-      if (!valid) {
+      const auto contacts = detail::touching_trim_vertices(f, edges);
+      const auto walks = detail::mapped_material_border_walks(f, edges, contacts, &model);
+      const auto build_rings = [&]() {
+        parameters.clear();
+        display_indices.clear();
+        rings.clear();
+        if (walks) {
+          for (const auto &walk : *walks) {
+            std::vector<Coedge> boundary;
+            boundary.reserve(walk.size());
+            for (const UVArcUse &use : walk) {
+              boundary.push_back({use.arc, use.reversed});
+            }
+            if (!append_ring(boundary, !rings.empty())) {
+              return false;
+            }
+          }
+          return true;
+        }
+        return append_ring(f.outer, false) &&
+               std::all_of(f.holes.begin(), f.holes.end(), [&](const auto &hole) {
+                 return append_ring(hole, true);
+               });
+      };
+      if (!build_rings()) {
         if (error) *error = "Cylindrical trim loop needs a valid periodic chart";
         return {};
       }
-      auto triangles = triangulate_display_loops(rings, parameters, {0, 0, 1});
+      auto triangles = triangulate_display_loops(
+          rings, parameters, {0, 0, 1}, DisplayEarOrder::ShortestAngular);
+      if (!triangles) {
+        // Inverse projection of the mesh samples can erase a narrow gap.
+        // The original per-edge chart gives exact coordinates to the
+        // orientation predicate while retaining the same spatial indices.
+        std::map<Id, const Curve *> maps;
+        const auto add_maps = [&](const auto &loop) {
+          return std::all_of(loop.begin(), loop.end(), [&](const Coedge &use) {
+            return use.parameter_curve &&
+                   maps.emplace(use.edge, use.parameter_curve.get()).second;
+          });
+        };
+        if (add_maps(f.outer) && std::all_of(f.holes.begin(), f.holes.end(), add_maps)) {
+          authored_maps = &maps;
+          if (build_rings()) {
+            triangles = triangulate_display_loops(
+                rings, parameters, {0, 0, 1}, DisplayEarOrder::ShortestAngular, true);
+          }
+        }
+      }
       if (!triangles) {
         if (error) *error = "Cylindrical face trim loops could not be tessellated";
         return {};
       }
       double step = period / std::max(4, segments);
+      if (!boundary_face_owners) {
+        boundary_face_owners.emplace(boundary_sample_count);
+        for (const Face &face : model.faces) {
+          const auto collect = [&](const std::vector<Coedge> &loop) {
+            for (const Coedge &use : loop) {
+              for (int index : paths.at(use.edge)) {
+                auto &owners = (*boundary_face_owners)[index];
+                if (owners.empty() || owners.back() != face.id) {
+                  owners.push_back(face.id);
+                }
+              }
+            }
+          };
+          collect(face.outer);
+          for (const auto &hole : face.holes) {
+            collect(hole);
+          }
+        }
+      }
+      std::set<std::pair<int, int>> boundary_segments;
       // Retain boundary samples shared with neighboring faces. A rational arc
       // need not advance uniformly in theta under its native parameterization.
-      for (const auto &ring : rings)
-        for (size_t i = 0; i < ring.size(); ++i)
-          step = std::max(step, std::abs(parameters[ring[i]].x -
-                                         parameters[ring[(i + 1) % ring.size()]].x));
+      for (const auto &ring : rings) {
+        for (size_t i = 0; i < ring.size(); ++i) {
+          const int a = ring[i], b = ring[(i + 1) % ring.size()];
+          step = std::max(step, std::abs(parameters[a].x - parameters[b].x));
+          boundary_segments.emplace(std::minmax(a, b));
+        }
+      }
+      // Adjacent faces can independently draw a chord between the same two
+      // sampled trim points. Give that interior edge a face-local midpoint
+      // so Blender only joins the actual shared border segments.
+      const auto shared_chord = [&](int a, int b) {
+        const int first = display_indices[a], second = display_indices[b];
+        if (size_t(first) >= boundary_sample_count || size_t(second) >= boundary_sample_count ||
+            boundary_segments.contains(std::minmax(a, b)))
+        {
+          return false;
+        }
+        const auto &owners = (*boundary_face_owners)[second];
+        return std::ranges::any_of((*boundary_face_owners)[first], [&](Id owner) {
+          return owner != f.id && std::ranges::find(owners, owner) != owners.end();
+        });
+      };
       std::map<std::pair<int, int>, int> midpoints;
       size_t cursor = 0;
       while (cursor < triangles->size()) {
         const auto tri = (*triangles)[cursor++];
+        // A touching trim can visit one native display vertex twice in its
+        // chart. A triangle spanning those two occurrences collapses in the
+        // preview. Refining it would turn the collapsed side into a shared
+        // edge with duplicate face incidences.
+        if (display_indices[tri[0]] == display_indices[tri[1]] ||
+            display_indices[tri[1]] == display_indices[tri[2]] ||
+            display_indices[tri[2]] == display_indices[tri[0]])
+        {
+          continue;
+        }
         int longest = 0;
-        for (int i = 1; i < 3; ++i)
+        bool split_chord = false;
+        for (int i = 0; i < 3; ++i) {
+          if (shared_chord(tri[i], tri[(i + 1) % 3])) {
+            longest = i;
+            split_chord = true;
+            break;
+          }
           if (std::abs(parameters[tri[i]].x - parameters[tri[(i + 1) % 3]].x) >
               std::abs(parameters[tri[longest]].x - parameters[tri[(longest + 1) % 3]].x))
+          {
             longest = i;
+          }
+        }
         const int a = tri[longest], b = tri[(longest + 1) % 3], c = tri[(longest + 2) % 3];
-        if (std::abs(parameters[a].x - parameters[b].x) > step * (1 + 1e-10)) {
+        if (split_chord || std::abs(parameters[a].x - parameters[b].x) > step * (1 + 1e-10)) {
           if (triangles->size() > 1000000) {
             if (error) *error = "Cylindrical display refinement exceeded its geometry budget";
             return {};
@@ -532,6 +1534,23 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
       }
     }
     else if (s.kind == SurfaceKind::Sphere) {
+      if (const auto domain = spherical_trim_domain(f, edges)) {
+        const auto sample = [&](SurfaceUV uv) -> std::optional<SurfaceSample> {
+          return evaluate_sphere_chart(s, uv);
+        };
+        if (!tessellate_mapped_face(f, *domain, sample, edges, paths, edge_parameters,
+                                   spline_resolution, calculate_normals, point, polygon, error))
+        {
+          return {};
+        }
+        continue;
+      }
+      if ((f.outer.size() != 3 && f.outer.size() != 4) || !f.holes.empty()) {
+        if (error) {
+          *error = "Spherical display requires triangular or quadrilateral patches";
+        }
+        return {};
+      }
       const double det = dot(s.u, cross(s.v, s.w));
       auto local = [&](Vec3 p) {
         p = p - s.origin;
@@ -545,6 +1564,23 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         Vec3 n = (cross(s.v, s.w) * q.x + cross(s.w, s.u) * q.y + cross(s.u, s.v) * q.z) /
                  std::abs(det);
         return n / length(n);
+      };
+      const auto sphere_parameters = [&](const std::vector<int> &points) {
+        Vec3 radial{};
+        for (int id : points) {
+          radial = radial + local(mesh.positions[id]);
+        }
+        const double chart_angle = std::atan2(radial.y, radial.x);
+        std::vector<SurfaceUV> parameters;
+        parameters.reserve(points.size());
+        for (int id : points) {
+          const Vec3 q = local(mesh.positions[id]);
+          const double radius = std::hypot(q.x, q.y);
+          const double angle = radius > 64 * std::numeric_limits<double>::epsilon() ?
+                                   std::atan2(q.y, q.x) : chart_angle;
+          parameters.push_back({angle, std::atan2(q.z, radius)});
+        }
+        return parameters;
       };
       std::vector<int> boundary;
       for (const Coedge &use : f.outer) {
@@ -579,7 +1615,7 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         for (int id : boundary)
           if (calculate_normals)
             normals.push_back(normal(local(mesh.positions[id])));
-        polygon(boundary, std::move(normals), f);
+        polygon(boundary, std::move(normals), f, sphere_parameters(boundary));
         continue;
       }
       const int center_id = point(s.origin + s.u * center.x + s.v * center.y + s.w * center.z, 0);
@@ -606,7 +1642,8 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
           for (int id : points)
             if (calculate_normals)
               normals.push_back(normal(local(mesh.positions[id])));
-          polygon(std::move(points), std::move(normals), f);
+          auto parameters = sphere_parameters(points);
+          polygon(std::move(points), std::move(normals), f, std::move(parameters));
         }
         previous = std::move(current);
       }
@@ -632,12 +1669,15 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
           *error = "Extrusion boundary parameterizations do not agree";
         return {};
       }
+      const auto parameters = edge_parameters.find(e.id);
       for (size_t i = 0; i + 1 < bottom.size(); i++) {
         std::vector<Vec3> normals;
         for (size_t j : {i, i + 1, i + 1, i}) {
           const bool reversed = s.kind == SurfaceKind::Cylinder && f.outer[0].reversed;
           const double fraction = double(j) / (bottom.size() - 1);
-          const double t = e.start + (e.end - e.start) * (reversed ? 1 - fraction : fraction);
+          const double t = parameters != edge_parameters.end() ?
+                               parameters->second[reversed ? bottom.size() - j - 1 : j] :
+                               e.start + (e.end - e.start) * (reversed ? 1 - fraction : fraction);
           Vec3 n = calculate_normals ?
                        cross(tangent(c, t) * ((reversed ? -1 : 1) * (e.end - e.start)),
                              s.kind == SurfaceKind::Cylinder ? s.w : s.u) :
@@ -669,7 +1709,7 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
   }
   if (log_breakdown) {
     static constexpr const char *kind_names[] = {
-        "plane", "extrusion", "sphere", "cylinder", "blend", "ruled"};
+        "plane", "extrusion", "sphere", "cylinder", "blend", "ruled", "cone", "spline"};
     fprintf(stderr, "SOLID_TESSELLATION_BREAKDOWN");
     for (size_t i = 0; i < source_faces_by_kind.size(); ++i) {
       fprintf(stderr,
@@ -695,18 +1735,35 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
   return mesh;
 }
 
+static std::optional<DisplayMesh> tessellate_checked(const Model &model,
+                                                      int segments,
+                                                      std::string *error,
+                                                      bool calculate_normals)
+{
+  bool retry = false;
+  std::string message;
+  auto mesh = tessellate_impl(model, segments, &message, calculate_normals, false, retry);
+  if (!mesh && retry) {
+    mesh = tessellate_impl(model, segments, &message, calculate_normals, true, retry);
+  }
+  if (!mesh && error) {
+    *error = std::move(message);
+  }
+  return mesh;
+}
+
 std::optional<DisplayMesh> tessellate(const Model &model, int segments,
                                       std::string *error, bool calculate_normals)
 {
-  if (!validate(model, error))
+  if (!validate_source(model, error))
     return {};
-  return tessellate_impl(model, segments, error, calculate_normals);
+  return tessellate_checked(model, segments, error, calculate_normals);
 }
 
 std::optional<DisplayMesh> tessellate(const ValidatedModel &model, int segments,
                                       std::string *error, bool calculate_normals)
 {
-  return tessellate_impl(model.model(), segments, error, calculate_normals);
+  return tessellate_checked(model.model(), segments, error, calculate_normals);
 }
 
 }  // namespace blender::solid

@@ -63,7 +63,7 @@ int2 split_id(solid::Id id)
 
 SolidStorage *storage_create(solid::Model model, solid::Selection selection, std::string *error)
 {
-  if (!solid::validate(model, error))
+  if (!solid::validate_source(model, error))
     return nullptr;
   auto *storage = MEM_new<SolidStorage>(__func__);
   auto *runtime = new Runtime;
@@ -305,7 +305,7 @@ bool publish(Mesh &mesh, Snapshot candidate, uint64_t expected, std::string *err
   if (!mesh.solid_storage || mesh.solid_storage->revision != expected || !candidate.model ||
       expected == std::numeric_limits<uint64_t>::max() ||
       (!(candidate.validation && candidate.validation->matches(candidate.model)) &&
-       !solid::validate(*candidate.model, error)))
+       !solid::validate_source(*candidate.model, error)))
   {
     if (error && error->empty())
       *error = "Analytic source changed before the edit could be committed";
@@ -527,6 +527,14 @@ OwnedMesh display_mesh(const Snapshot &source,
   for (const int i : f_id.span.index_range()) {
     f_id.span[i] = split_id(display->face_source[i]);
     f_select.span[i] = display->face_source[i] && selected_faces.contains(display->face_source[i]);
+  }
+  if (display->face_patch != display->face_source) {
+    auto patch_ids = attributes.lookup_or_add_for_write_span<int2>(".solid_face_patch_id",
+                                                                  AttrDomain::Face);
+    for (const int i : patch_ids.span.index_range()) {
+      patch_ids.span[i] = split_id(display->face_patch[i]);
+    }
+    patch_ids.finish();
   }
   /* Sampling vertices inherit source edge/face display selection, but retain ID zero:
    * they can never become independent source points when selection is read back. */

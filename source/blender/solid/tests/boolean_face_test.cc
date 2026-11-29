@@ -80,6 +80,42 @@ int main()
       require(body->model.faces.size() == 3, "Periodic partition mutated its source");
     }
   }
+  {
+    Model face_source;
+    Selection trim;
+    std::string error;
+    const Curve hyperbolic{
+        0, CurveKind::RationalQuadratic, {-1, 0, 0}, {0, 2, 0}, {1, 0, 0}, {1, 2, 1}};
+    require(append_curve(face_source, hyperbolic, 0, 1, 0, 0, false, &trim, &error), error);
+    const Edge rim = *edge(face_source, trim.edges.front());
+    Selection chord;
+    require(append_curve(face_source,
+                         *line({1, 0, 0}, {-1, 0, 0}),
+                         0,
+                         1,
+                         rim.vertices[1],
+                         rim.vertices[0],
+                         false,
+                         &chord,
+                         &error),
+            error);
+    const Id support = face_source.next_id++, id = face_source.next_id++;
+    face_source.surfaces.push_back({support, SurfaceKind::Plane, {}, {1, 0, 0}, {0, 1, 0}});
+    face_source.faces.push_back({id, support, {{rim.id, false}, {chord.edges.front(), false}}});
+    const Surface cut{0, SurfaceKind::Plane, {.25, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    const auto split = boolean_split_planar_face(face_source, id, cut, &error);
+    require(split && split->negative.size() == 1 && split->positive.size() == 1 &&
+                bool(tessellate(split->model, 64, &error)),
+            "Planar face with a hyperbolic trim did not split: " + error);
+    for (const Face &piece : split->model.faces) {
+      require(std::any_of(piece.outer.begin(), piece.outer.end(), [&](const Coedge &use) {
+                const Curve &c = *curve(split->model, edge(split->model, use.edge)->curve);
+                return c.kind == CurveKind::RationalQuadratic && c.origin == hyperbolic.origin &&
+                       c.u == hyperbolic.u && c.v == hyperbolic.v && c.w == hyperbolic.w;
+              }),
+              "Planar split changed the native hyperbolic trim");
+    }
+  }
   // A cylindrical wall with a split boundary and an optional interior trim.
   // This cannot be represented by the original four-edge wall template.
   for (bool hole : {false, true}) {

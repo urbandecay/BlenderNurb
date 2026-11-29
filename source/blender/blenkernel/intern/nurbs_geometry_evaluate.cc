@@ -290,6 +290,13 @@ std::optional<PointEvaluation> evaluate_curve(const NurbsCurveGeometry &curve,
   if (!curve_validate_structure(curve, r_error)) {
     return std::nullopt;
   }
+  return detail::evaluate_validated_curve(curve, parameter, r_error);
+}
+
+std::optional<PointEvaluation> detail::evaluate_validated_curve(const NurbsCurveGeometry &curve,
+                                                                const double parameter,
+                                                                std::string *r_error)
+{
   const auto basis = calculate_basis(
       curve.knots, curve.points_num, curve.order, parameter, r_error);
   if (!basis) {

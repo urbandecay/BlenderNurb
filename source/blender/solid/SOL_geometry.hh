@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <span>
 
 /* Independent analytic solid kernel. This interface has no dependency on Blender's curve,
  * surface, mesh, edit-data or evaluation implementations. Host adapters own those concerns. */
@@ -41,7 +42,9 @@ double dot(Vec3 a, Vec3 b);
 Vec3 cross(Vec3 a, Vec3 b);
 double length(Vec3 a);
 
-enum class CurveKind : uint8_t { Line, Conic, Cubic, RationalQuadratic };
+struct RationalBSplineCurve;
+struct RationalBSplineSurface;
+enum class CurveKind : uint8_t { Line, Conic, Cubic, RationalQuadratic, BSpline };
 
 /** Line: origin + u*t. Conic: origin + u*cos(t) + v*sin(t).
  * Independent axes retain exact ellipse/shear geometry under affine object transforms.
@@ -53,6 +56,10 @@ struct Curve {
   /** Cubic: origin + u*t + v*t*t + w*t*t*t.
    * RationalQuadratic: origin/u/v are three points and w holds their weights. */
   Vec3 w;
+  /** Immutable native spline payload. Only BSpline uses this field. Copies share
+   * immutable geometry; edits allocate a new payload. Other kinds retain their exact data. */
+  std::shared_ptr<const RationalBSplineCurve> spline = nullptr;
+  friend bool operator==(const Curve &, const Curve &) = default;
 };
 
 struct Vertex {
@@ -69,12 +76,19 @@ struct Edge {
 struct Coedge {
   Id edge = 0;
   bool reversed = false;
+  /** Optional face-space curve, using the SAME parameter as the 3D edge curve.
+   * Geometry lies in (u,v,0); reversal changes traversal, not the parameter mapping.
+   * Separate seam occurrences can carry different UV curves for the same edge. */
+  std::shared_ptr<const Curve> parameter_curve = nullptr;
+  double parameter_tolerance = 1e-9;
 };
 
-enum class SurfaceKind : uint8_t { Plane, Extrusion, Sphere, Cylinder, Blend, Ruled, Cone };
+enum class SurfaceKind : uint8_t { Plane, Extrusion, Sphere, Cylinder, Blend, Ruled, Cone, BSpline };
 
 /** Plane: origin + u*s + v*t. Extrusion: curve(start + (end-start)*s) + u*t.
- * Cone: apex at origin, linearly ruled to the trimmed conic base. */
+ * Cone: apex at origin, linearly ruled to an elliptic carrier curve.
+ * A face on it can have an elliptic or rational quadratic rim. A second
+ * rim can bound the other side in place of the apex. */
 struct Surface {
   Id id = 0;
   SurfaceKind kind = SurfaceKind::Plane;
@@ -91,6 +105,9 @@ struct Surface {
   /** Ruled surface between curve and other_curve; start/end trim the profile parameter. */
   Id other_curve = 0;
   bool reverse_first = false, reverse_second = false;
+  /** Immutable tensor-product support. Only BSpline uses this field. */
+  std::shared_ptr<const RationalBSplineSurface> spline = nullptr;
+  friend bool operator==(const Surface &, const Surface &) = default;
 };
 
 struct Face {
@@ -102,6 +119,7 @@ struct Face {
   Id group = 0;
 };
 
+struct AffineSource;
 struct Model {
   Id next_id = 1;
   std::vector<Vertex> vertices;
@@ -109,6 +127,8 @@ struct Model {
   std::vector<Edge> edges;
   std::vector<Surface> surfaces;
   std::vector<Face> faces;
+  /** Optional verified common transform reference; stale records are ignored. */
+  std::shared_ptr<const AffineSource> affine_source = nullptr;
 };
 
 struct Selection {
@@ -118,6 +138,11 @@ struct Selection {
 };
 
 Selection normalize_selection(const Model &model, Selection selection);
+
+/** Retain a verified common frame after appending only vertices/curves/edges.
+ * Existing records must be unchanged and exact pullbacks must replay the full
+ * result. Failure clears optional history, leaving current geometry unchanged. */
+bool preserve_append_source(const Model &before, Model &after);
 
 Vec3 evaluate(const Curve &curve, double parameter);
 Vec3 tangent(const Curve &curve, double parameter);
@@ -140,6 +165,12 @@ std::optional<Curve> line(Vec3 start, Vec3 end, std::string *error = nullptr);
 std::optional<Curve> circle(Vec3 center, Vec3 start, Vec3 normal, std::string *error = nullptr);
 std::optional<Curve> circle_through(Vec3 a, Vec3 through, Vec3 b, std::string *error = nullptr);
 std::optional<Curve> ellipse(Vec3 center, Vec3 u, Vec3 v, std::string *error = nullptr);
+/** Validate and snapshot a general native rational B-spline curve. */
+std::optional<Curve> bspline_curve(const RationalBSplineCurve &spline,
+                                  std::string *error = nullptr);
+/** Validate and snapshot a native rational B-spline surface in its knot domain. */
+std::optional<Surface> bspline_surface(const RationalBSplineSurface &spline,
+                                      std::string *error = nullptr);
 
 /** Append an analytic interval, sharing explicitly supplied endpoint identities. Zero means
  * allocate a new endpoint. A closed interval may reuse its own first endpoint. */
@@ -166,9 +197,22 @@ std::optional<Profile> prepare_profile(const Model &source,
                                        std::string *error = nullptr,
                                        bool allow_boundary_cap = false);
 
+struct Affine {
+  std::array<Vec3, 3> columns{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+  Vec3 translation;
+};
+
+struct EditedFaceSource {
+  Id face, source;
+  /** A copied or moved face uses this map to recover its original coordinates. A generated
+   * face with no correspondence can still inherit the source face's material. */
+  std::optional<Affine> placement = std::nullopt;
+};
+
 struct EditResult {
   Model model;
   Selection selection;
+  std::vector<EditedFaceSource> face_sources = {};
 };
 std::optional<EditResult> extrude(const Profile &profile,
                                   double distance,
@@ -218,7 +262,11 @@ std::optional<EditResult> delete_elements(const Model &model,
 /** Rebuild exact planes for straight boundaries after component edits; split warped polygons. */
 bool refit_linear_faces(Model &model, std::string *error = nullptr);
 bool validate(const Model &model, std::string *error = nullptr);
+/** Storage/general-pipeline validation. Legacy editing algorithms use validate(), which
+ * explicitly rejects not-yet-integrated spline geometry instead of interpreting it as conics. */
+bool validate_source(const Model &model, std::string *error = nullptr);
 bool validate_body(const Model &model, Id seed_face, std::string *error = nullptr);
+bool validate_source_body(const Model &model, Id seed_face, std::string *error = nullptr);
 
 /** Validation certificate for an immutable source snapshot. The owner must not retain
  * mutable aliases. A certificate cannot be reused for another model pointer. */
@@ -239,10 +287,15 @@ class ValidatedModel {
   bool matches(const std::shared_ptr<const Model> &model) const { return model == model_; }
 };
 
-struct Affine {
-  std::array<Vec3, 3> columns{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
-  Vec3 translation;
+/** An authored native model and its common, ordered affine transforms. Recovery
+ * requires a bounded replay matching every current coefficient, ID and trim. */
+struct AffineSourceFrame {
+  Model model;
+  std::vector<Affine> transforms;
 };
+std::optional<AffineSourceFrame> recover_affine_source(const Model &model);
+std::optional<Model> apply_affine_source(const Model &local,std::span<const Affine> transforms,
+                                        std::string *error = nullptr);
 /** Exact affine component edits. Straight boundaries refit planes and split warped polygons;
  * partial conic and curved-surface deformation needs an explicit construction rule. */
 std::optional<EditResult> transform_selected(const Model &model,
@@ -260,7 +313,12 @@ struct DisplayMesh {
   std::vector<std::array<int, 2>> edges;
   std::vector<std::vector<int>> polygons;
   std::vector<Id> vertex_source, edge_source, face_source;
+  /** Physical face, before aliasing patches for selection through a shared logical ID. */
+  std::vector<Id> face_patch;
   std::vector<std::vector<Vec3>> corner_normals;
+  /** Original surface parameters, indexed by display polygon and corner. Empty polygons
+   * have no chart coordinates. Shared seam vertices may have distinct per-face parameters. */
+  std::vector<std::vector<std::array<double, 2>>> corner_parameters;
 };
 /** Update cached cap samples and exact wall normals after a cap translation. */
 std::optional<DisplayMesh> translated_cap_samples(const Model &source,

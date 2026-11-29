@@ -21,6 +21,10 @@
 #include "BKE_context.hh"
 #include "BKE_curve.hh"
 #include "BKE_layer.hh"
+#include "BKE_nurbs_edit.hh"
+#include "BKE_nurbs_legacy_edit.hh"
+#include "BKE_nurbs_topology_edit.hh"
+#include "BKE_report.hh"
 
 #include "DEG_depsgraph.hh"
 
@@ -30,6 +34,7 @@
 #include "WM_types.hh"
 
 #include "ED_curve.hh"
+#include "ED_nurbs.hh"
 #include "ED_object.hh"
 #include "ED_screen.hh"
 #include "ED_view3d.hh"
@@ -105,16 +110,20 @@ static const char *get_surf_defname(int type)
   }
 }
 
-Nurb *ED_curve_add_nurbs_primitive(
-    bContext *C, Object *obedit, float mat[4][4], int type, int newob)
+static Nurb *curve_add_nurbs_primitive(bContext *C,
+                                      Curve &curve,
+                                      const float4x4 &object_to_world,
+                                      float mat[4][4],
+                                      int type,
+                                      int newob)
 {
   static int xzproj = 0; /* this function calls itself... */
-  ListBaseT<Nurb> *editnurb = object_editcurve_get(obedit);
+  ListBaseT<Nurb> *editnurb = &curve.editnurb->nurbs;
   RegionView3D *rv3d = ED_view3d_context_rv3d(C);
   Nurb *nu = nullptr;
   BezTriple *bezt;
   BPoint *bp;
-  Curve *cu = id_cast<Curve *>(obedit->data);
+  Curve *cu = &curve;
   float vec[3], zvec[3] = {0.0f, 0.0f, 1.0f};
   float umat[4][4], viewmat[4][4];
   float fac;
@@ -364,7 +373,7 @@ Nurb *ED_curve_add_nurbs_primitive(
       break;
     case CU_PRIM_TUBE: /* Cylinder */
       if (cutype == CU_NURBS) {
-        nu = ED_curve_add_nurbs_primitive(C, obedit, mat, CU_NURBS | CU_PRIM_CIRCLE, 0);
+        nu = curve_add_nurbs_primitive(C, curve, object_to_world, mat, CU_NURBS | CU_PRIM_CIRCLE, 0);
         nu->resolu = cu->resolu;
         nu->flag = CU_SMOOTH;
         BLI_addtail(editnurb, nu); /* temporal for extrude and translate */
@@ -422,13 +431,13 @@ Nurb *ED_curve_add_nurbs_primitive(
         BLI_addtail(editnurb, nu); /* temporal for spin */
 
         if (newob && (U.flag & USER_ADD_VIEWALIGNED) == 0) {
-          ed_editnurb_spin(umat, nullptr, obedit, tmp_vec, tmp_cent);
+          ed_editnurb_spin(umat, nullptr, *cu->editnurb, object_to_world, tmp_vec, tmp_cent);
         }
         else if (U.flag & USER_ADD_VIEWALIGNED) {
-          ed_editnurb_spin(viewmat, nullptr, obedit, zvec, mat[3]);
+          ed_editnurb_spin(viewmat, nullptr, *cu->editnurb, object_to_world, zvec, mat[3]);
         }
         else {
-          ed_editnurb_spin(umat, nullptr, obedit, tmp_vec, mat[3]);
+          ed_editnurb_spin(umat, nullptr, *cu->editnurb, object_to_world, tmp_vec, mat[3]);
         }
 
         BKE_nurb_knot_calc_v(nu);
@@ -448,7 +457,7 @@ Nurb *ED_curve_add_nurbs_primitive(
         const float tmp_vec[3] = {0.0f, 0.0f, 1.0f};
 
         xzproj = 1;
-        nu = ED_curve_add_nurbs_primitive(C, obedit, mat, CU_NURBS | CU_PRIM_CIRCLE, 0);
+        nu = curve_add_nurbs_primitive(C, curve, object_to_world, mat, CU_NURBS | CU_PRIM_CIRCLE, 0);
         xzproj = 0;
         nu->resolu = cu->resolu;
         nu->resolv = cu->resolv;
@@ -457,13 +466,13 @@ Nurb *ED_curve_add_nurbs_primitive(
 
         /* same as above */
         if (newob && (U.flag & USER_ADD_VIEWALIGNED) == 0) {
-          ed_editnurb_spin(umat, nullptr, obedit, tmp_vec, tmp_cent);
+          ed_editnurb_spin(umat, nullptr, *cu->editnurb, object_to_world, tmp_vec, tmp_cent);
         }
         else if (U.flag & USER_ADD_VIEWALIGNED) {
-          ed_editnurb_spin(viewmat, nullptr, obedit, zvec, mat[3]);
+          ed_editnurb_spin(viewmat, nullptr, *cu->editnurb, object_to_world, zvec, mat[3]);
         }
         else {
-          ed_editnurb_spin(umat, nullptr, obedit, tmp_vec, mat[3]);
+          ed_editnurb_spin(umat, nullptr, *cu->editnurb, object_to_world, tmp_vec, mat[3]);
         }
 
         BLI_remlink(editnurb, nu);
@@ -495,6 +504,75 @@ Nurb *ED_curve_add_nurbs_primitive(
   }
 
   return nu;
+}
+
+Nurb *ED_curve_add_nurbs_primitive(
+    bContext *C, Object *obedit, float mat[4][4], int type, int newob)
+{
+  Curve &curve = *id_cast<Curve *>(obedit->data);
+  return curve_add_nurbs_primitive(C, curve, obedit->object_to_world(), mat, type, newob);
+}
+
+static wmOperatorStatus add_native_surface_primitive(
+    bContext *C, wmOperator *op, Main &bmain, Object &obedit, float mat[4][4], const int type)
+{
+  using namespace bke::nurbs;
+  Curve &curve = *id_cast<Curve *>(obedit.data);
+  std::string error;
+  if (!curve.editnurb || !curve.editnurb->nurbs_edit || !curve_validate_source(curve, &error)) {
+    BKE_report(op->reports,
+               RPT_ERROR,
+               error.empty() ? "Missing native NURBS edit source" : error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  const ReadSnapshot source = curve.editnurb->nurbs_edit->read_snapshot();
+
+  /* Build the same stock surface as legacy Add, then import only that surface. */
+  EditNurb primitive_edit{};
+  Curve primitive_curve{};
+  primitive_curve.editnurb = &primitive_edit;
+  primitive_curve.flag = curve.flag;
+  primitive_curve.resolu = curve.resolu;
+  primitive_curve.resolv = curve.resolv;
+  Nurb *primitive = curve_add_nurbs_primitive(
+      C, primitive_curve, obedit.object_to_world(), mat, type, false);
+  BLI_addtail(&primitive_edit.nurbs, primitive);
+  auto added = legacy_regular_surface_import_edit(primitive_edit.nurbs, 0, &error);
+  BKE_nurbList_free(&primitive_edit.nurbs);
+  if (!added) {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+
+  Vector<int64_t> faces;
+  for (const NurbsTopologyFace &face : added->geometry->faces) {
+    faces.append(face.id);
+  }
+  auto appended = append_components(source.geometry(), *added->geometry, {{}, {}, faces}, &error);
+  if (!appended) {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+
+  TopologyEditResult result;
+  result.geometry = std::move(appended->geometry);
+  for (const NurbsTopologyVertex &vertex : added->geometry->vertices) {
+    result.vertices.append(appended->source_to_copy.lookup(vertex.id));
+  }
+  for (const NurbsTopologyEdge &edge : added->geometry->edges) {
+    result.edges.append(appended->source_to_copy.lookup(edge.id));
+  }
+  for (const int64_t face : faces) {
+    result.faces.append(appended->source_to_copy.lookup(face));
+  }
+  auto candidate = edit_snapshot_from_topology_result(
+      std::move(result), source.selection(), source.selection().mode, &error);
+  if (!candidate || !ed::nurbs::edit_commit(bmain, curve, std::move(*candidate), source, &error)) {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, &obedit);
+  return OPERATOR_FINISHED;
 }
 
 static Nurb *nurbs_line_primitive_add(Object *obedit, const float mat[4][4])
@@ -552,13 +630,23 @@ static wmOperatorStatus curvesurf_prim_add(
   ViewLayer *view_layer = CTX_data_view_layer(C);
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
   Object *obedit = BKE_view_layer_edit_object_get(view_layer);
+  bool add_native_surface = false;
   if (obedit != nullptr && ELEM(obedit->type, OB_CURVES_LEGACY, OB_SURF)) {
     const Curve &curve = *id_cast<const Curve *>(obedit->data);
     if (curve.nurbs_geometry != nullptr ||
         (curve.editnurb != nullptr && curve.editnurb->nurbs_edit != nullptr))
     {
-      BKE_report(op->reports, RPT_ERROR, "Adding primitives to native NURBS is not supported yet");
-      return OPERATOR_CANCELLED;
+      add_native_surface = isSurf && obedit->type == OB_SURF &&
+                           ELEM(type & CU_PRIMITIVE,
+                                CU_PRIM_PATCH,
+                                CU_PRIM_TUBE,
+                                CU_PRIM_SPHERE,
+                                CU_PRIM_DONUT);
+      if (!add_native_surface) {
+        BKE_report(
+            op->reports, RPT_ERROR, "Adding this primitive to native NURBS is not supported yet");
+        return OPERATOR_CANCELLED;
+      }
     }
   }
   ListBaseT<Nurb> *editnurb;
@@ -573,6 +661,13 @@ static wmOperatorStatus curvesurf_prim_add(
 
   ed::object::add_generic_get_opts(
       C, op, 'Z', loc, rot, nullptr, &enter_editmode, &local_view_bits, nullptr);
+
+  if (add_native_surface) {
+    const float radius = RNA_float_get(op->ptr, "radius");
+    const float scale[3] = {radius, radius, radius};
+    ed::object::new_primitive_matrix(C, obedit, loc, rot, scale, mat);
+    return add_native_surface_primitive(C, op, *bmain, *obedit, mat, type);
+  }
 
   if (!isSurf) { /* adding curve */
     if (obedit == nullptr || obedit->type != OB_CURVES_LEGACY) {

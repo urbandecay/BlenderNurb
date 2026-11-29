@@ -227,6 +227,56 @@ std::optional<std::array<SplineDomain, 2>> spline_domain(const RationalBSplineSu
       SplineDomain{spline.v_knots[size_t(spline.v_degree)], spline.v_knots[spline.v_count]}};
 }
 
+std::optional<Vec3> collapsed_spline_boundary(const RationalBSplineSurface &spline,
+                                              int fixed_axis,
+                                              bool upper)
+{
+  const std::array count{spline.u_count, spline.v_count};
+  const std::array degree{spline.u_degree, spline.v_degree};
+  const auto &knots = fixed_axis == 0 ? spline.u_knots : spline.v_knots;
+  const auto first_knot = knots.begin() + (upper ? count[fixed_axis] : 0);
+  if (!std::all_of(first_knot, first_knot + degree[fixed_axis] + 1, [&](double knot) {
+        return knot == *first_knot;
+      }))
+  {
+    return std::nullopt;
+  }
+  const size_t station = upper ? count[fixed_axis] - 1 : 0;
+  const size_t start = fixed_axis == 0 ? station : station * count[0];
+  const size_t stride = fixed_axis == 0 ? count[0] : 1;
+  const Vec3 point = spline.poles[start];
+  for (size_t i = 1; i < count[1 - fixed_axis]; ++i) {
+    if (spline.poles[start + i * stride] != point) {
+      return std::nullopt;
+    }
+  }
+  return point;
+}
+
+bool collapsed_spline_chart_join(const RationalBSplineSurface &spline,
+                                 Vec3 first,
+                                 Vec3 last,
+                                 Vec3 position)
+{
+  const std::array domain{SplineDomain{spline.u_knots[spline.u_degree],
+                                      spline.u_knots[spline.u_count]},
+                          SplineDomain{spline.v_knots[spline.v_degree],
+                                      spline.v_knots[spline.v_count]}};
+  for (int fixed = 0; fixed < 2; ++fixed) {
+    const int varying = 1 - fixed;
+    const double value = first[fixed];
+    const bool upper = value == domain[fixed].max;
+    if (last[fixed] == value && (upper || value == domain[fixed].min) &&
+        domain[varying].min <= std::min(first[varying], last[varying]) &&
+        std::max(first[varying], last[varying]) <= domain[varying].max &&
+        collapsed_spline_boundary(spline, fixed, upper) == position)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::optional<SplineCurveSample> evaluate_spline(const RationalBSplineCurve &spline,
                                                 const double parameter,
                                                 std::string *error)
@@ -292,6 +342,93 @@ std::optional<SplineSurfaceSample> evaluate_spline(const RationalBSplineSurface 
     }
   }
   return sum.sample(error);
+}
+
+std::optional<RationalBSplineCurve> spline_isocurve(const RationalBSplineSurface &spline,
+                                                   int fixed_axis,
+                                                   double parameter,
+                                                   std::string *error)
+{
+  if ((fixed_axis != 0 && fixed_axis != 1) || spline.u_degree > 32 || spline.v_degree > 32 ||
+      !validate_spline(spline, error))
+  {
+    fail(error, "Isocurve needs a valid spline surface and an axis of 0 or 1");
+    return {};
+  }
+  const bool fixed_u = fixed_axis == 0;
+  const auto &fixed_knots = fixed_u ? spline.u_knots : spline.v_knots;
+  const size_t fixed_count = fixed_u ? spline.u_count : spline.v_count;
+  const int fixed_degree = fixed_u ? spline.u_degree : spline.v_degree;
+  const auto values = basis(fixed_knots, fixed_count, fixed_degree, parameter, error);
+  if (!values) {
+    return {};
+  }
+  RationalBSplineCurve result;
+  result.degree = fixed_u ? spline.v_degree : spline.u_degree;
+  const size_t count = fixed_u ? spline.v_count : spline.u_count;
+  if (count > 131072) {
+    fail(error, "Isocurve exceeds its control point budget");
+    return {};
+  }
+  result.knots = fixed_u ? spline.v_knots : spline.u_knots;
+  auto index = [&](size_t along, size_t fixed) {
+    return fixed_u ? along * spline.u_count + fixed : fixed * spline.u_count + along;
+  };
+  result.poles.reserve(count);
+  result.weights.reserve(count);
+  // At a clamped boundary the isocurve is already a row of the control net.
+  // Keep that row verbatim so weight normalization cannot move an exact trim.
+  const bool clamped_start = parameter == fixed_knots[fixed_degree] &&
+                             parameter == fixed_knots.front();
+  const bool clamped_end = parameter == fixed_knots[fixed_count] && parameter == fixed_knots.back();
+  if (clamped_start || clamped_end) {
+    const size_t fixed = clamped_start ? 0 : fixed_count - 1;
+    for (size_t i = 0; i < count; ++i) {
+      result.poles.push_back(spline.poles[index(i, fixed)]);
+      result.weights.push_back(spline.weights[index(i, fixed)]);
+    }
+    if (error) error->clear();
+    return result;
+  }
+  double scale = 0;
+  for (size_t i = 0; i < count; ++i) {
+    for (size_t j = 0; j < values->values.size(); ++j) {
+      scale = std::max(scale, spline.weights[index(i, values->first + j)]);
+    }
+  }
+  // A common binary scale keeps the relative weights exact when the
+  // contraction itself is exact.
+  scale = std::scalbn(1., std::ilogb(scale));
+  for (size_t i = 0; i < count; ++i) {
+    std::array<long double, 3> numerator{};
+    long double denominator = 0;
+    for (size_t j = 0; j < values->values.size(); ++j) {
+      const size_t source = index(i, values->first + j);
+      const long double weight = values->values[j] *
+                                 (static_cast<long double>(spline.weights[source]) / scale);
+      denominator += weight;
+      for (int axis = 0; axis < 3; ++axis) {
+        numerator[axis] += weight * spline.poles[source][axis];
+      }
+    }
+    const Vec3 pole{double(numerator[0] / denominator),
+                    double(numerator[1] / denominator),
+                    double(numerator[2] / denominator)};
+    const double weight = double(denominator);
+    if (!finite(pole) || !std::isfinite(weight) || weight <= 0) {
+      fail(error, "Isocurve control data exceeds finite coordinate or weight precision");
+      return {};
+    }
+    result.poles.push_back(pole);
+    result.weights.push_back(weight);
+  }
+  if (!validate_spline(result, error)) {
+    return {};
+  }
+  if (error) {
+    error->clear();
+  }
+  return result;
 }
 
 }  // namespace blender::solid

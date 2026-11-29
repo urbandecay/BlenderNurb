@@ -16,7 +16,9 @@
 #include "BKE_nurbs_topology_edit.hh"
 #include "BKE_nurbs_transform.hh"
 
+#include "SOL_surface_search.hh"
 #include "nurbs_math.hh"
+#include "nurbs_solid_geometry.hh"
 #include "nurbs_topology_edit.hh"
 
 namespace blender::bke::nurbs {
@@ -411,6 +413,90 @@ std::optional<TopologyCutPlan> detail::plan_loop_cut_parameters(const NurbsGeome
 {
   return plan_loop_cut_impl(
       source, seed_edge, parameters.size(), 0, max_error, r_error, parameters);
+}
+
+std::optional<TopologyCutResult> detail::partition_boolean_charts(const NurbsGeometry &source,
+                                                                 const Span<int64_t> faces,
+                                                                 const double max_error)
+{
+  if (faces.size() > 4096) {
+    return {};
+  }
+  const auto index = TopologyIndex::build(source);
+  if (!index) {
+    return {};
+  }
+  const auto curves = curve_index(source);
+  Map<int64_t, const NurbsSurfaceGeometry *> supports;
+  for (const NurbsSurfaceGeometry &surface : source.surfaces) {
+    supports.add_new(surface.id, &surface);
+  }
+  TopologyCutPlan plan;
+  Map<int64_t, Vector<double>> edge_cuts;
+  size_t work = 32768;
+  size_t prepared_faces = 0;
+  for (const int64_t id : faces) {
+    const NurbsTopologyFace &face = *index->face(id);
+    const auto rect = rectangle(face, *index, curves);
+    if (!rect) {
+      continue;
+    }
+    const auto carrier = detail::solid_surface(*supports.lookup(face.surface_id));
+    if (!carrier.spline) {
+      continue;
+    }
+    const auto &spline = *carrier.spline;
+    const solid::SurfaceDomain chart{{rect->low.x, rect->low.y}, {rect->high.x, rect->high.y}};
+    std::array<Vector<double>, 2> knots;
+    for (int axis = 0; axis < 2; ++axis) {
+      knots[axis].append(chart.min[axis]);
+      for (const double knot : axis == 0 ? spline.u_knots : spline.v_knots) {
+        if (knot > knots[axis].last() && knot < chart.max[axis]) {
+          knots[axis].append(knot);
+        }
+      }
+      knots[axis].append(chart.max[axis]);
+    }
+    const size_t cells = (knots[0].size() - 1) * (knots[1].size() - 1);
+    if (cells <= 1 || cells > 64 || !work) {
+      continue;
+    }
+    size_t local_work = std::min(size_t(2048), work);
+    const bool regular = solid::prove_regular_spline_projection(spline, chart, local_work);
+    work -= std::min(size_t(2048), work) - local_work;
+    if (regular) {
+      continue;
+    }
+    if (cells > 1024 - prepared_faces) {
+      return {};
+    }
+    prepared_faces += cells;
+    FacePartitionRequest request{id, {}};
+    for (int axis = 0; axis < 2; ++axis) {
+      for (int station = 1; station + 1 < knots[axis].size(); ++station) {
+        const double coordinate = knots[axis][station];
+        FaceIsoCut cut{axis, coordinate, {}};
+        for (int end = 0; end < 2; ++end) {
+          const int side = end_side(axis, end);
+          const double parameter = edge_parameter(*rect, side, axis, coordinate);
+          cut.boundary_parameters[end] = parameter;
+          auto &parameters = edge_cuts.lookup_or_add_default(rect->edges[side]->id);
+          if (!parameters.contains(parameter)) {
+            parameters.append(parameter);
+          }
+        }
+        request.cuts.append(cut);
+      }
+    }
+    plan.faces.append(std::move(request));
+  }
+  if (plan.faces.is_empty()) {
+    return {};
+  }
+  for (auto item : edge_cuts.items()) {
+    plan.edges.append({item.key, std::move(item.value)});
+  }
+  return partition_components(source, plan, max_error);
 }
 
 namespace {

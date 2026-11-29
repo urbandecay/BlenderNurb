@@ -530,6 +530,35 @@ static void mesh_blend_read_after_liblink(BlendLibReader * /*reader*/, ID *id)
               error.c_str());
     return;
   }
+  if (display->vert_positions() == mesh->vert_positions() &&
+      display->face_offsets() == mesh->face_offsets() &&
+      display->corner_verts() == mesh->corner_verts())
+  {
+    /* A current saved display can also carry authored appearance. These
+     * attributes still address the same faces and corners after rebuilding. */
+    const bke::AttributeAccessor saved = mesh->attributes();
+    bke::MutableAttributeAccessor rebuilt = display->attributes_for_write();
+    if (const auto material = saved.lookup("material_index", bke::AttrDomain::Face)) {
+      rebuilt.add("material_index",
+                  bke::AttrDomain::Face,
+                  bke::AttrType::Int32,
+                  bke::AttributeInitVArray(material.varray));
+    }
+    for (const StringRefNull name : mesh->uv_map_names()) {
+      if (const auto uv = saved.lookup(name, bke::AttrDomain::Corner)) {
+        rebuilt.add(name,
+                    bke::AttrDomain::Corner,
+                    bke::AttrType::Float2,
+                    bke::AttributeInitVArray(uv.varray));
+      }
+    }
+    if (!mesh->active_uv_map_name().is_empty()) {
+      display->uv_maps_active_set(mesh->active_uv_map_name());
+    }
+    if (!mesh->default_uv_map_name().is_empty()) {
+      display->uv_maps_default_set(mesh->default_uv_map_name());
+    }
+  }
   BKE_mesh_nomain_to_mesh(display.release(), mesh, nullptr, false);
 }
 

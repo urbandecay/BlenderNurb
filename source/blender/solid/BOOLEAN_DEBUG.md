@@ -82,3 +82,47 @@ cylinder are explicit acceptance targets currently returning `Unsupported`.
 `solid_boolean_replay_test` covers exact request round trips and replay, corrupted
 checksums, truncated data and bounded count/length validation. Existing native
 Boolean and geometry regressions continue to exercise the compatibility API.
+
+
+## Editor bridge for supported analytic results
+
+The existing native Solid operation now dispatches non-planar/nonlinear operand
+groups to the analytic-region solver through a bounded legacy-model adapter.
+Explicit periodic face ancestry preserves operand ownership. Complete-interval
+map verification and regular chart bounds prepare the unchanged native spatial
+geometry; only an independently editing/display-valid result is published.
+Transient generated geometric maps are omitted from the legacy editor output.
+Known planar and curved/planar dispatch remains; fresh primitive pairs keep the
+established analytic implementation until the new pipeline covers all their
+trimmed-face cases. A failed general solve has no primitive/mesh fallback.
+
+Multi-body Union uses boundary-box overlap/distance only to choose a fold order,
+while every operand still enters full solving. Three-cylinder examples and
+previously Booleaned compound operands are exercised through the actual editor,
+including movement, persistence and undo/redo. Diagnostic replay now records
+`analytic_regions` / `analytic_solve`; unsuccessful helper solves report Failed
+with their actual message, rather than guessing a status from message text.
+General NURBS surfaces, arbitrary union ordering/contact scope, and broader
+rotated/oblique analytic coverage remain unfinished. See `EDITOR_ANALYTIC_BOOLEAN.md`.
+
+
+## Verified editor result
+
+All 29 native CTest programs passed against the final library (275.01 seconds),
+including the updated editor-facing Boolean contract and periodic ancestry/late
+identity-exhaustion checks. All 22 background Blender checks passed (26.698
+seconds): prior planar/cylinder/ellipse/cutter compatibility plus new three-body
+Unions at both tested spacings, movement, native save/reload, duplicated compound
+result reuse, cap extrusion with expected volume, one-object/edit-mode selection,
+undo/redo and failure capture/replay with unchanged source. Trace output confirms
+`analytic_regions` on multi-body and compound-result requests. Fresh primitive
+pairs retain their existing editor shortcut; the new general solver is not a
+replacement for all of that shortcut's face/contact coverage yet.
+
+Blender, Boolean replay and every native test executable were rebuilt. The app is
+`/home/molotovgirl/Desktop/build_linux/bin/blender`. Restart that executable to
+try Edit Mode -> select three overlapping cylinders -> Boolean Union -> Solid.
+No new solver menu item or modifier is needed. Changed source/Python whitespace,
+Python compilation and git diff whitespace checks passed. General NURBS surface
+storage/operations, richer editor maps, broader rotated/oblique/contact coverage
+and arbitrary-order multi-shell bridging remain unfinished. Nothing pushed.

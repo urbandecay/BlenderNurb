@@ -23,6 +23,7 @@
 #include "BKE_nurbs_evaluate.hh"
 
 #include "nurbs_math.hh"
+#include "nurbs_solid_geometry.hh"
 
 namespace blender::bke::nurbs {
 
@@ -679,7 +680,8 @@ static bool same_surface(const NurbsSurfaceGeometry &a, const NurbsSurfaceGeomet
 std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &source,
                                                       const BoundaryEvaluationOptions &options,
                                                       std::string *r_error,
-                                                      const BoundaryEvaluationCache *cache)
+                                                      const BoundaryEvaluationCache *cache,
+                                                      const BoundarySampleParameters *extra_samples)
 {
   if (r_error != nullptr) {
     r_error->clear();
@@ -804,7 +806,15 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
     }
     std::sort(breaks.begin(), breaks.end());
     const int64_t sample_count = 1 + (breaks.size() - 1) * options.segments_per_span;
-    if (!consume(sample_count)) {
+    const Vector<double> *extra = extra_samples ? extra_samples->lookup_ptr(edge.id) : nullptr;
+    const Span<double> extra_parameters = extra ? extra->as_span() : Span<double>();
+    const Vector<double> *old_extra = cache ? cache->evaluation.extra_samples.lookup_ptr(edge.id) :
+                                              nullptr;
+    const Span<double> old_parameters = old_extra ? old_extra->as_span() : Span<double>();
+    if (!extra_parameters.is_empty()) {
+      result.extra_samples.add_new(edge.id, *extra);
+    }
+    if (!consume(sample_count + extra_parameters.size())) {
       return fail("NURBS boundary sampling exceeds the output entry limit");
     }
     EvaluatedBoundaryEdge evaluated;
@@ -813,10 +823,12 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
     const auto *cached_edge = cached_edges.lookup_ptr(edge.id);
     bool reuse_edge =
         old_edge && cached_edge && edge.curve_id == old_edge->curve_id &&
+        std::ranges::equal(extra_parameters, old_parameters) &&
         edge.tolerance >= old_edge->tolerance &&
         std::equal(edge.vertex_ids, edge.vertex_ids + 2, old_edge->vertex_ids) &&
         std::equal(edge.parameter_range, edge.parameter_range + 2, old_edge->parameter_range) &&
-        curve_unchanged(edge.curve_id) && (*cached_edge)->samples.size() == sample_count &&
+        curve_unchanged(edge.curve_id) &&
+        (*cached_edge)->samples.size() == sample_count + extra_parameters.size() &&
         index->uses_for_edge(edge.id).size() == old_index->uses_for_edge(edge.id).size();
     for (int end = 0; reuse_edge && end < 2; end++) {
       const auto &vertex = *index->vertex(edge.vertex_ids[end]);
@@ -849,7 +861,7 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
       continue;
     }
     auto append_sample = [&](const double parameter, const int endpoint) {
-      const auto point = evaluate_curve(curve, parameter, r_error);
+      const auto point = detail::evaluate_validated_curve(curve, parameter, r_error);
       if (!point) {
         if (r_error != nullptr) {
           *r_error = fmt::format(
@@ -900,6 +912,7 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
     if (!append_sample(breaks.first(), 0)) {
       return std::nullopt;
     }
+    auto additional = extra_parameters.begin();
     for (const int span : IndexRange(breaks.size() - 1)) {
       for (int step = 1; step <= options.segments_per_span; step++) {
         const double t = double(step) / options.segments_per_span;
@@ -908,6 +921,14 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
             (step < options.segments_per_span && parameter >= breaks[span + 1]))
         {
           return fail("NURBS boundary subdivision is not representable in double precision");
+        }
+        while (additional != extra_parameters.end() && *additional <= parameter) {
+          const double added = *additional++;
+          if (added > evaluated.samples.last().parameter && added < parameter &&
+              !append_sample(added, -1))
+          {
+            return std::nullopt;
+          }
         }
         const bool is_end = span == breaks.size() - 2 && step == options.segments_per_span;
         if (!append_sample(parameter, is_end ? 1 : -1)) {
@@ -993,9 +1014,21 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
             }
           }
         }
-        evaluated.exact_curve_support_identity = evaluated.curve_support_deviation_bound == 0.0;
         const double tolerance = std::max({edge.tolerance, use.tolerance, face.tolerance});
         const auto &curve = *curves.lookup(edge.curve_id);
+        const double curve_allowed = detail::add_upper(tolerance, options.evaluation_allowance);
+        if (evaluated.curve_support_deviation_bound &&
+            *evaluated.curve_support_deviation_bound > curve_allowed)
+        {
+          // The broad coefficient estimate can include twist away from the
+          // actual edge. Check the saved finite trim before rejecting it.
+          if (const auto bound = detail::trimmed_curve_support_deviation_bound(
+                  curve, pcurve, surface, edge, curve_allowed))
+          {
+            evaluated.curve_support_deviation_bound = *bound;
+          }
+        }
+        evaluated.exact_curve_support_identity = evaluated.curve_support_deviation_bound == 0.0;
         const double3 roundoff =
             options.allow_evaluation_roundoff ?
                 math::max(coordinate_roundoff({curve.points, curve.points_num}, curve.order),
@@ -1004,7 +1037,7 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
                 double3(0);
         const double roundoff_length = math::length(roundoff);
         for (const BoundarySample &sample : evaluated_edge.samples) {
-          const auto uv = evaluate_curve(pcurve, sample.parameter, r_error);
+          const auto uv = detail::evaluate_validated_curve(pcurve, sample.parameter, r_error);
           if (!uv) {
             if (r_error != nullptr) {
               *r_error = fmt::format("NURBS face {} use {} p-curve at {:.17g}: {}",
@@ -1061,7 +1094,6 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
                                     measured_distance(result.positions[sample.point_index],
                                                       sample.curve_position)) :
                   display_deviation;
-          const double curve_allowed = detail::add_upper(tolerance, options.evaluation_allowance);
           const double display_allowed = detail::add_upper(display_tolerance,
                                                            options.evaluation_allowance);
           const bool curve_agrees =

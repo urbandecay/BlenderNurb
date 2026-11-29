@@ -29,9 +29,12 @@
 
 #include "BKE_context.hh"
 #include "BKE_curve.hh"
+#include "BKE_customdata.hh"
+#include "BKE_editmesh.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
+#include "BKE_mesh.hh"
 #include "BKE_nurbs_construct.hh"
 #include "BKE_nurbs_edit.hh"
 #include "BKE_nurbs_legacy_edit.hh"
@@ -53,10 +56,13 @@
 #include "ED_outliner.hh"
 #include "ED_screen.hh"
 #include "ED_select_utils.hh"
+#include "ED_solid.hh"
 #include "ED_view3d.hh"
 
 #include "WM_api.hh"
 #include "WM_types.hh"
+
+#include "bmesh.hh"
 
 namespace blender::ed::nurbs {
 
@@ -240,7 +246,8 @@ static std::optional<SelectionTarget> component_edit_target(
     Object &object,
     const bool allow_tagged,
     std::optional<bke::nurbs::PreparedCurveSource> &r_promotion,
-    std::string &r_error)
+    std::string &r_error,
+    const bool allow_regular_surfaces = false)
 {
   Curve &curve = *id_cast<Curve *>(object.data);
   if (curve.editnurb->nurbs_edit != nullptr) {
@@ -260,7 +267,7 @@ static std::optional<SelectionTarget> component_edit_target(
     }
   }
   r_promotion = bke::nurbs::curve_edit_prepare_tagged(
-      curve, bke::nurbs::SelectionMode::Vertex, &r_error);
+      curve, bke::nurbs::SelectionMode::Vertex, &r_error, allow_regular_surfaces);
   if (!r_promotion) {
     return std::nullopt;
   }
@@ -275,7 +282,7 @@ static std::optional<float3> project_position(const ViewContext &vc,
   for (int axis = 0; axis < 3; axis++) {
     const double value = position[axis];
     if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {
-      error = "NURBS source position exceeds the viewport coordinate range";
+      error = "Source position exceeds the viewport coordinate range";
       return std::nullopt;
     }
   }
@@ -295,7 +302,7 @@ static std::optional<float3> project_position(const ViewContext &vc,
     return std::nullopt;
   }
   if (std::abs(screen.x) > 1.0e9f || std::abs(screen.y) > 1.0e9f) {
-    error = "NURBS picking exceeds finite screen-coordinate arithmetic";
+    error = "Picking exceeds finite screen-coordinate arithmetic";
     return std::nullopt;
   }
   const float depth = (clip.z / clip.w + 1.0f) * 0.5f;
@@ -407,6 +414,62 @@ static void project_face_triangles(const ViewContext &vc,
       callback(triangle.face_id, *a, *b, *c);
     }
   }
+}
+
+template<typename Id, typename Project>
+static std::optional<Id> pick_preview_face(
+    bContext *C,
+    Object &object,
+    Project &&project,
+    const int mval[2],
+    std::string &error)
+{
+  ViewContext vc = ED_view3d_viewcontext_init(C, CTX_data_ensure_evaluated_depsgraph(C));
+  SelectionDepth depth(vc);
+  if (depth.required && !depth.depths) {
+    error = "Could not read the viewport depth to pick a trim piece";
+    return {};
+  }
+  ED_view3d_init_mats_rv3d(&object, vc.rv3d);
+  ED_view3d_clipping_local(vc.rv3d, object.object_to_world().ptr());
+  const float2 mouse(mval[0], mval[1]);
+  std::optional<Id> hit;
+  float nearest = std::numeric_limits<float>::infinity();
+  project(
+      vc,
+      [&](const Id id, const float3 a, const float3 b, const float3 c) {
+        float value;
+        if (triangle_depth(mouse, a, b, c, value) && value < nearest &&
+            depth.visible(float3(mouse.x, mouse.y, value)))
+        {
+          nearest = value;
+          hit = id;
+        }
+      },
+      error);
+  return error.empty() ? hit : std::nullopt;
+}
+
+std::optional<int64_t> topology_preview_face_under_cursor(
+    bContext *C,
+    Object &object,
+    const bke::nurbs::SurfacePreview &preview,
+    const Set<int64_t> &eligible_faces,
+    const int mval[2],
+    std::string &error)
+{
+  const auto project = [&](const ViewContext &vc, auto report, std::string &error) {
+    project_face_triangles(
+        vc,
+        preview,
+        [&](const int64_t id, const float3 a, const float3 b, const float3 c) {
+          if (eligible_faces.contains(id)) {
+            report(id, a, b, c);
+          }
+        },
+        error);
+  };
+  return pick_preview_face<int64_t>(C, object, project, mval, error);
 }
 
 /** Retain every source lease before resolving a click/linked hit. */
@@ -1141,7 +1204,8 @@ bool select_mode(bContext *C,
           return false;
         }
       }
-      promotions.last() = curve_edit_prepare_tagged(curve, requested, &error);
+      promotions.last() = curve_edit_prepare_tagged(
+          curve, requested, &error, /*allow_regular_surfaces=*/true);
       if (!promotions.last()) {
         BKE_report(CTX_wm_reports(C), RPT_ERROR, error.c_str());
         return false;
@@ -2392,7 +2456,9 @@ struct TopologyPreview::State {
 TopologyPreview::TopologyPreview(std::unique_ptr<State> state) : state_(std::move(state)) {}
 TopologyPreview::~TopologyPreview() = default;
 
-std::unique_ptr<TopologyPreview> TopologyPreview::begin(bContext *C, std::string *r_error)
+std::unique_ptr<TopologyPreview> TopologyPreview::begin(bContext *C,
+                                                        std::string *r_error,
+                                                        const bool allow_regular_surfaces)
 {
   if (r_error) {
     r_error->clear();
@@ -2414,7 +2480,8 @@ std::unique_ptr<TopologyPreview> TopologyPreview::begin(bContext *C, std::string
       object = active;
     }
   }
-  auto target = component_edit_target(bmain, *object, true, promotion, error);
+  auto target = component_edit_target(bmain, *object, true, promotion, error,
+                                      allow_regular_surfaces);
   if (!target) {
     if (r_error) {
       *r_error = error;
@@ -2767,3 +2834,50 @@ bool select_linked_pick(bContext *C, const int mval[2], const int distance, cons
 }
 
 }  // namespace blender::ed::nurbs
+
+namespace blender::ed::solid_editor {
+
+std::optional<solid::Id> preview_face_under_cursor(bContext *C,
+                                                   Object &object,
+                                                   FunctionRef<bool(solid::Id)> eligible,
+                                                   const int mval[2],
+                                                   std::string &error)
+{
+  const auto project = [&](const ViewContext &vc, auto report, std::string &error) {
+    const Mesh &mesh = *id_cast<const Mesh *>(object.data);
+    const BMEditMesh *edit = mesh.runtime->edit_mesh.get();
+    if (!edit) {
+      error = "Solid trim preview has no live edit mesh";
+      return;
+    }
+    const int id_offset = CustomData_get_offset_named(
+        &edit->bm->pdata, CD_PROP_INT32_2D, ".solid_face_id");
+    if (id_offset < 0) {
+      error = "Solid trim preview is missing native face identities";
+      return;
+    }
+    // Solid Edit Mode draws the live BMesh, which may not have materialized
+    // Mesh arrays in the dependency graph. The edit triangles keep face IDs.
+    for (const auto &tri : edit->looptris) {
+      const BMFace *face = tri[0]->f;
+      const auto &packed = *static_cast<const int2 *>(BM_ELEM_CD_GET_VOID_P(face, id_offset));
+      const solid::Id id = uint64_t(uint32_t(packed.x)) | (uint64_t(uint32_t(packed.y)) << 32);
+      if (!eligible(id) || BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
+        continue;
+      }
+      const auto project_vertex = [&](const BMLoop *loop) {
+        const float3 position(loop->v->co);
+        return nurbs::project_position(vc, double3(position), error);
+      };
+      const auto a = project_vertex(tri[0]);
+      const auto b = project_vertex(tri[1]);
+      const auto c = project_vertex(tri[2]);
+      if (a && b && c) {
+        report(id, *a, *b, *c);
+      }
+    }
+  };
+  return nurbs::pick_preview_face<solid::Id>(C, object, project, mval, error);
+}
+
+}  // namespace blender::ed::solid_editor

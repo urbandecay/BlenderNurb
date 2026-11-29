@@ -35,6 +35,13 @@ struct NurbsCurveGeometry {
   int dimension = 3;
 };
 
+enum NurbsTextureProjection : int {
+  NURBS_TEXTURE_SUPPORT = 0,
+  NURBS_TEXTURE_CENTERED_TO_OCTANT = 1,
+  NURBS_TEXTURE_STATION_TO_OCTANT = 2,
+  NURBS_TEXTURE_STATION_TO_CENTERED = 3,
+};
+
 /** Tensor-product support. Points are stored with U varying fastest. */
 struct NurbsSurfaceGeometry {
   NurbsSurfaceGeometry *next = nullptr, *prev = nullptr;
@@ -46,7 +53,11 @@ struct NurbsSurfaceGeometry {
   int points_u = 0, points_v = 0;
   int order_u = 0, order_v = 0;
   int knots_u_num = 0, knots_v_num = 0;
-  int _pad = 0;
+  /** Maps recharted supports back to the parameters used to lay out their textures. */
+  NurbsTextureProjection texture_projection = NURBS_TEXTURE_SUPPORT;
+  /** Optional original texture domain, stored as [minimum/maximum][U/V].
+   * Zero initialization uses the active knot ranges. */
+  double texture_domain[2][2] = {};
 };
 
 struct NurbsTopologyVertex {

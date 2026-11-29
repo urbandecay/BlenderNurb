@@ -1410,6 +1410,9 @@ static bool solid_drawing_commit(bContext *C, wmOperator *op, const int kind, st
     return false;
   solid::EditResult result{*session->source().model, {}};
   auto &model = result.model;
+  // Check the complete drawing batch once at publication, rather than replaying
+  // the old solid separately for every segment of a polyline.
+  model.affine_source.reset();
   auto &selection = result.selection;
   Vector<double3> points = read_points(op);
   std::vector<solid::Id> refs;
@@ -1441,18 +1444,47 @@ static bool solid_drawing_commit(bContext *C, wmOperator *op, const int kind, st
     }
     const bool closed = points.size() > 3 && points.first() == points.last();
     solid::Id previous = 0, first = 0;
+    if (model.next_id > std::numeric_limits<solid::Id>::max() - 3 * points.size() - 4) {
+      error = "Drawing exhausted native Solid identities";
+      return false;
+    }
     for (int i = 1; i < points.size(); ++i) {
-      auto c = solid::line(kernel_point(points[i - 1]), kernel_point(points[i]), &error);
+      const solid::Vec3 start_point = kernel_point(points[i - 1]);
+      const solid::Vec3 end_point = kernel_point(points[i]);
+      auto c = solid::line(start_point, end_point, &error);
+      if (!c) {
+        return false;
+      }
       auto anchor = [&](int index) -> solid::Id {
-        if (refs.size() != size_t(points.size()))
-          return 0;
-        const auto *v = solid::vertex(model, refs[index]);
-        return v && host_point(v->position) == points[index] ? v->id : 0;
+        if (refs.size() == size_t(points.size())) {
+          const solid::Vertex *v = solid::vertex(model, refs[index]);
+          if (v && host_point(v->position) == points[index]) {
+            return v->id;
+          }
+        }
+        const solid::Id vertex_id = model.next_id++;
+        model.vertices.push_back({vertex_id, kernel_point(points[index])});
+        return vertex_id;
       };
       if (!previous)
         previous = anchor(i - 1);
       const solid::Id end = closed && i + 1 == points.size() ? first : anchor(i);
-      if (!c || !solid::append_curve(model, *c, 0, 1, previous, end, false, &selection, &error))
+      double start_parameter = 0, end_parameter = 1;
+      if (solid::evaluate(*c, end_parameter) != end_point) {
+        for (int axis = 0; axis < 3; ++axis) {
+          if (c->u[axis] != 0 && c->u[(axis + 1) % 3] == 0 && c->u[(axis + 2) % 3] == 0) {
+            // Use the coordinate as the parameter. Subtracting two authored
+            // coordinates and adding the resulting length back can round the end.
+            c->origin[axis] = 0;
+            c->u[axis] = 1;
+            start_parameter = start_point[axis];
+            end_parameter = end_point[axis];
+            break;
+          }
+        }
+      }
+      if (!solid::append_curve(
+              model, *c, start_parameter, end_parameter, previous, end, false, &selection, &error))
         return false;
       if (!first)
         first = model.edges.back().vertices[0];
@@ -1558,6 +1590,8 @@ static bool solid_drawing_commit(bContext *C, wmOperator *op, const int kind, st
       }
     }
   }
+  if (session->source().model->affine_source)
+    solid::preserve_append_source(*session->source().model,model);
   return session->apply(C, std::move(result), &error);
 }
 

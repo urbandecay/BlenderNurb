@@ -15,6 +15,8 @@
 #include "BLI_math_vector.hh"
 
 #include "BKE_nurbs_construct.hh"
+#include "BKE_nurbs_evaluate.hh"
+#include "BKE_nurbs_refine.hh"
 
 #include "nurbs_math.hh"
 
@@ -182,6 +184,53 @@ static bool full_clamped_curve(const NurbsCurveGeometry &curve, const NurbsTopol
     }
   }
   return true;
+}
+
+/** A subdivision of one closed carrier needs no coefficient changes for fill. */
+static const NurbsCurveGeometry *complete_closed_profile(
+    const Span<FillSide> sides,
+    const TopologyIndex &index,
+    const Map<int64_t, const NurbsCurveGeometry *> &curves)
+{
+  if (sides.is_empty() || !sides.first().edge) {
+    return nullptr;
+  }
+  const auto &first = *index.edge(sides.first().edge);
+  const auto &curve = *curves.lookup(first.curve_id);
+  NurbsTopologyEdge whole = first;
+  whole.parameter_range[0] = curve.knots[curve.order - 1];
+  whole.parameter_range[1] = curve.knots[curve.points_num];
+  if (!full_clamped_curve(curve, whole) ||
+      double3(curve.points[0].position) != double3(curve.points[curve.points_num - 1].position))
+  {
+    return nullptr;
+  }
+  Vector<std::array<double, 2>> intervals;
+  for (const FillSide &side : sides) {
+    if (!side.edge || side.reversed != sides.first().reversed) {
+      return nullptr;
+    }
+    const NurbsTopologyEdge &edge = *index.edge(side.edge);
+    if (edge.curve_id != first.curve_id) {
+      return nullptr;
+    }
+    for (int end = 0; end < 2; ++end) {
+      const auto point = evaluate_curve(curve, edge.parameter_range[end]);
+      if (!point || point->position != double3(index.vertex(edge.vertex_ids[end])->position)) {
+        return nullptr;
+      }
+    }
+    intervals.append({edge.parameter_range[0], edge.parameter_range[1]});
+  }
+  std::sort(intervals.begin(), intervals.end());
+  double next = whole.parameter_range[0];
+  for (const auto &interval : intervals) {
+    if (interval[0] != next || interval[1] <= next) {
+      return nullptr;
+    }
+    next = interval[1];
+  }
+  return next == whole.parameter_range[1] ? &curve : nullptr;
 }
 
 static bool composite_bezier_monotone(const NurbsCurveGeometry &curve, const FillProjection &frame)
@@ -603,32 +652,58 @@ std::optional<FillResult> fill_components(const NurbsGeometry &source,
     }
   }
   Vector<double3> polygon;
+  Map<int64_t, OwnedCurve> restricted_curves;
+  const auto finite_curve = [&](const NurbsTopologyEdge &edge) -> const NurbsCurveGeometry & {
+    const OwnedCurve *restricted = restricted_curves.lookup_ptr(edge.id);
+    return restricted ? **restricted : *curves.lookup(edge.curve_id);
+  };
   bool straight_quad = sides.size() == 4;
   bool straight_triangle = sides.size() == 3;
   bool piecewise_linear = true;
-  for (const FillSide &side : sides) {
-    if (side.edge == 0) {
-      polygon.append(double3(index->vertex(side.start)->position));
-      continue;
+  const auto *whole_profile = complete_closed_profile(sides, *index, curves);
+  if (whole_profile) {
+    straight_quad = straight_triangle = false;
+    piecewise_linear = whole_profile->order == 2;
+    for (int i = 0; i < whole_profile->points_num - 1; i++) {
+      const int point = sides.first().reversed ? whole_profile->points_num - 1 - i : i;
+      polygon.append(double3(whole_profile->points[point].position));
     }
-    const auto &edge = *index->edge(side.edge);
-    const auto &curve = *curves.lookup(edge.curve_id);
-    if (!full_clamped_curve(curve, edge) ||
-        double3(curve.points[0].position) !=
-            double3(index->vertex(edge.vertex_ids[0])->position) ||
-        double3(curve.points[curve.points_num - 1].position) !=
-            double3(index->vertex(edge.vertex_ids[1])->position))
-    {
-      return fail(
-          "Exact fill requires full clamped curves with exact shared endpoints and positive "
-          "weights");
-    }
-    straight_quad &= curve.order == 2 && curve.points_num == 2;
-    straight_triangle &= curve.order == 2 && curve.points_num == 2;
-    piecewise_linear &= curve.order == 2;
-    for (int i = 0; i < curve.points_num - 1; i++) {
-      const int point = side.reversed ? curve.points_num - 1 - i : i;
-      polygon.append(double3(curve.points[point].position));
+  }
+  else {
+    for (const FillSide &side : sides) {
+      if (side.edge == 0) {
+        polygon.append(double3(index->vertex(side.start)->position));
+        continue;
+      }
+      const auto &edge = *index->edge(side.edge);
+      const auto &original = *curves.lookup(edge.curve_id);
+      const bool complete = full_clamped_curve(original, edge);
+      if (!complete) {
+        // A drawn profile can share a carrier across multiple boundary edges.
+        // Certify each finite interval without replacing its original curve.
+        if (auto restriction = restrict_curve(original, double2(edge.parameter_range), 0)) {
+          restricted_curves.add_new(edge.id, std::move(restriction->curve));
+        }
+      }
+      const NurbsCurveGeometry &curve = finite_curve(edge);
+      if (!full_clamped_curve(curve, edge) ||
+          double3(curve.points[0].position) !=
+              double3(index->vertex(edge.vertex_ids[0])->position) ||
+          double3(curve.points[curve.points_num - 1].position) !=
+              double3(index->vertex(edge.vertex_ids[1])->position))
+      {
+        return fail(
+            "Exact fill requires full clamped curves with exact shared endpoints and positive "
+            "weights");
+      }
+      const bool straight = complete && curve.order == 2 && curve.points_num == 2;
+      straight_quad &= straight;
+      straight_triangle &= straight;
+      piecewise_linear &= curve.order == 2;
+      for (int i = 0; i < curve.points_num - 1; i++) {
+        const int point = side.reversed ? curve.points_num - 1 - i : i;
+        polygon.append(double3(curve.points[point].position));
+      }
     }
   }
   const auto frame = fill_projection(polygon);
@@ -656,20 +731,23 @@ std::optional<FillResult> fill_components(const NurbsGeometry &source,
     bool arch_and_chord = false;
     if (sides.size() == 2 && sides[0].edge != 0 && sides[1].edge != 0) {
       for (int i = 0; i < 2; i++) {
-        const auto &line = *curves.lookup(index->edge(sides[i].edge)->curve_id);
-        const auto &arch = *curves.lookup(index->edge(sides[1 - i].edge)->curve_id);
+        const auto &line = finite_curve(*index->edge(sides[i].edge));
+        const auto &arch = finite_curve(*index->edge(sides[1 - i].edge));
         arch_and_chord |= line.order == 2 && line.points_num == 2 && simple_arch(arch, *frame);
       }
     }
     if (turn == 0 && !arch_and_chord) {
       return fail("Curved planar fill currently requires a simple convex control polygon");
     }
-    for (const auto &side : sides) {
-      if (side.edge != 0 &&
-          !composite_bezier_monotone(*curves.lookup(index->edge(side.edge)->curve_id), *frame))
-      {
-        return fail("Curved boundary needs an unavailable curve-span simplicity certificate");
-      }
+    const bool simple = whole_profile ?
+                            composite_bezier_monotone(*whole_profile, *frame) :
+                            std::ranges::all_of(sides, [&](const FillSide &side) {
+                              return !side.edge ||
+                                     composite_bezier_monotone(finite_curve(*index->edge(side.edge)),
+                                                               *frame);
+                            });
+    if (!simple) {
+      return fail("Curved boundary needs an unavailable curve-span simplicity certificate");
     }
   }
   double plane_a = 0, plane_b = 0, plane_c = 0;
@@ -900,7 +978,7 @@ std::optional<FillResult> fill_components(const NurbsGeometry &source,
   for (const int i : sides.index_range()) {
     const auto &side = sides[i];
     const auto &edge = *candidate_index->edge(side.edge);
-    const auto &curve = *curves.lookup(edge.curve_id);
+    const auto &curve = finite_curve(edge);
     auto *pcurve = MEM_dupalloc(&curve);
     pcurve->id = geometry.next_id++;
     pcurve->dimension = 2;

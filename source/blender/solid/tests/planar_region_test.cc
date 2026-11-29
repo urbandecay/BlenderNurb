@@ -138,7 +138,7 @@ static double area(const Model &model)
   double result = 0;
   for (const Face &face : model.faces) {
     auto integrate = [&](const std::vector<Coedge> &loop) {
-      for (const Coedge use : loop) {
+      for (const Coedge &use : loop) {
         const Edge &e = *edge(model, use.edge);
         const Curve &c = *curve(model, e.curve);
         const double a = use.reversed ? e.end : e.start;
@@ -173,7 +173,7 @@ static void check_result(const Model &model, const double expected)
   for (const Face &face : model.faces) {
     used_surfaces.insert(face.surface);
     auto count = [&](const auto &loop) {
-      for (const Coedge use : loop) {
+      for (const Coedge &use : loop) {
         used_edges.insert(use.edge);
       }
     };

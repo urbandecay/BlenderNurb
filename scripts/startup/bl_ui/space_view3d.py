@@ -1862,6 +1862,7 @@ class VIEW3D_MT_edit_solid(Menu):
         layout.operator("solid.extrude_repeat", text="Repeat Extrusion")
         layout.separator()
         layout.operator_menu_enum("solid.boolean", "operation_mode", text="Boolean")
+        layout.operator("curve.trim_sheet")
         layout.operator("solid.fill", text="Fill Profile")
         layout.operator("solid.duplicate_move", text="Duplicate")
         layout.operator_menu_enum("solid.merge", "type", text="Merge")
@@ -4162,6 +4163,10 @@ class VIEW3D_MT_edit_nurbs(Menu):
         col.operator_context = 'INVOKE_REGION_WIN'
         col.operator("curve.extrude_move", text="Extrude")
         col.operator("curve.extrude_manifold", text="Extrude Manifold")
+        layout.operator_menu_enum("solid.boolean", "operation_mode", text="Boolean")
+        trim = layout.row()
+        trim.operator_context = 'INVOKE_REGION_WIN'
+        trim.operator("curve.trim_sheet")
         layout.separator()
         layout.menu("VIEW3D_MT_edit_nurbs_merge", text="Merge")
         layout.operator("curve.split", text="Split")
@@ -4305,6 +4310,7 @@ class VIEW3D_MT_edit_nurbs_merge(Menu):
         layout.operator_enum("curve.merge", "type")
         layout.separator()
         layout.operator("curve.remove_doubles", text="By Distance")
+        layout.operator("curve.stitch_solid")
 
 
 class VIEW3D_MT_edit_curve_context_menu(Menu):
@@ -4322,6 +4328,7 @@ class VIEW3D_MT_edit_curve_context_menu(Menu):
             layout.operator_context = 'INVOKE_DEFAULT'
             layout.operator("curve.make_segment", text="Make Edge/Face")
             layout.operator("curve.extrude_move")
+            layout.operator_menu_enum("solid.boolean", "operation_mode", text="Boolean")
             layout.operator("curve.duplicate_move")
             layout.operator("curve.split", text="Split Selection")
             layout.operator("curve.separate", text="Separate Selection")
@@ -4411,7 +4418,12 @@ class VIEW3D_MT_edit_curve_showhide(ShowHideMenu, Menu):
 class VIEW3D_MT_edit_surface(Menu):
     bl_label = "Surface"
 
-    draw = draw_curve
+    def draw(self, context):
+        draw_curve(self, context)
+        if bpy.ops.curve.select_mode.poll() and not context.edit_object.data.is_native_nurbs:
+            self.layout.separator()
+            self.layout.operator("curve.select_mode", text="Use Native NURBS Topology").type = 'FACE'
+            self.layout.operator_menu_enum("solid.boolean", "operation_mode", text="Boolean")
 
 
 class VIEW3D_MT_edit_font_chars(Menu):

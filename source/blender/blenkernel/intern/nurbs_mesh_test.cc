@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -13,6 +14,7 @@
 #include "BKE_gtest_base.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_types.hh"
+#include "BKE_nurbs_construct.hh"
 #include "BKE_nurbs_mesh.hh"
 #include "BKE_nurbs_selection.hh"
 #include "BKE_nurbs_topology_edit.hh"
@@ -345,6 +347,39 @@ TEST_F(NurbsMeshEvaluationTest, TranslationPreviewTransportsOriginalDisplayAndOw
       EXPECT_EQ(renderer_mesh->vert_positions()[0], original_position);
     }
   }
+}
+
+TEST_F(NurbsMeshEvaluationTest, TranslationPreviewRebuildsFloatConnectivityFromOriginalSamples)
+{
+  auto geometry = make_planar_sheet();
+  auto original_edit = EditData::create(*geometry);
+  ASSERT_NE(original_edit, nullptr);
+  ObjectEvaluation original;
+  original.options = preview_options();
+  original.options.boundary.segments_per_span = 64;
+  original.result = evaluate_mesh(original_edit->read_snapshot(), original.options);
+  ASSERT_TRUE(original.result);
+  ASSERT_TRUE(original.result->display_edge_sample_aliases.is_empty());
+  const double3 offset(524288.0, 0.0, 0.0);
+  auto matrix = double4x4::identity();
+  matrix.location() = offset;
+  auto moved = transform_geometry(*geometry, matrix, 0);
+  ASSERT_TRUE(moved);
+  const auto edit = EditData::create(*moved->geometry);
+  ASSERT_NE(edit, nullptr);
+  const auto state = edit->read_snapshot();
+  const auto preview = translate_mesh_preview(state, original, *original.result->mesh, offset);
+  ASSERT_TRUE(preview);
+  EXPECT_TRUE(preview->is_translation_preview);
+  EXPECT_TRUE(preview->reused_tessellation);
+  EXPECT_EQ(preview->source, state);
+  EXPECT_FALSE(preview->display_edge_sample_aliases.is_empty());
+  const auto fresh = evaluate_mesh(state, original.options);
+  ASSERT_TRUE(fresh);
+  EXPECT_EQ(preview->preview->points_num(), fresh->preview->points_num());
+  EXPECT_EQ(preview->mesh->faces_num, fresh->mesh->faces_num);
+  EXPECT_EQ(preview->mesh->corner_verts(), fresh->mesh->corner_verts());
+  EXPECT_EQ(preview->corner_normals, fresh->corner_normals);
 }
 
 TEST_F(NurbsMeshEvaluationTest, TranslationPreviewRejectsDeformationTrimAndDisplayChanges)
@@ -1025,11 +1060,22 @@ TEST_F(NurbsMeshEvaluationTest, SheetMeshRetainsSourceFaceProvenanceAndIndepende
   const auto materials = result->mesh->attributes().lookup<int>("material_index",
                                                                 AttrDomain::Face);
   const auto sharp = result->mesh->attributes().lookup<bool>("sharp_face", AttrDomain::Face);
+  const auto uv = result->mesh->attributes().lookup<float2>("UVMap", AttrDomain::Corner);
   ASSERT_TRUE(materials);
   ASSERT_TRUE(sharp);
+  ASSERT_TRUE(uv);
+  EXPECT_EQ(result->mesh->active_uv_map_name(), "UVMap");
+  const Span<int> corners = result->mesh->corner_verts();
+  const Span<float3> positions = result->mesh->vert_positions();
   for (const int i : IndexRange(result->mesh->faces_num)) {
     EXPECT_EQ(materials.varray[i], 2);
     EXPECT_FALSE(sharp.varray[i]);
+    for (const int j : IndexRange(3)) {
+      const int corner = 3 * i + j;
+      const float3 position = positions[corners[corner]];
+      EXPECT_FLOAT_EQ(uv.varray[corner].x, (position.x + 1) / 2);
+      EXPECT_FLOAT_EQ(uv.varray[corner].y, (position.y + 1) / 2);
+    }
   }
   EXPECT_DOUBLE_EQ(result->max_float_position_deviation, 0);
   EXPECT_EQ(result->undefined_normal_corners, 0);
@@ -1044,6 +1090,34 @@ TEST_F(NurbsMeshEvaluationTest, SheetMeshRetainsSourceFaceProvenanceAndIndepende
       -1);
   EXPECT_EQ(snapshot.geometry().faces.count(), 1);
   EXPECT_EQ(snapshot.geometry().edges.count(), 4);
+}
+
+TEST_F(NurbsMeshEvaluationTest, RoundedTextureProjectionsPreserveTheOriginalSurfaceParameters)
+{
+  const std::array<double3, 3> axes{double3(1, 0, 0), double3(0, 1, 0), double3(0, 0, 1)};
+  const auto source = rational_octant_surface(double3(0), axes, 1e-9);
+  ASSERT_TRUE(source.has_value());
+  const double2 interior(.19, .28);
+  const double2 centered_interior = surface_texture_parameter(
+      NURBS_TEXTURE_STATION_TO_CENTERED, interior, interior);
+  const std::array stations{double2(0), double2(1, 0), double2(0, 1), interior, double2(.4, .3)};
+  for (const double2 station : stations) {
+    const double2 centered = surface_texture_parameter(
+        NURBS_TEXTURE_STATION_TO_CENTERED, station, interior);
+    const double2 direct = surface_texture_parameter(
+        NURBS_TEXTURE_STATION_TO_OCTANT, station, interior);
+    const double2 composed = surface_texture_parameter(
+        NURBS_TEXTURE_CENTERED_TO_OCTANT, centered, centered_interior);
+    EXPECT_NEAR(composed.x, direct.x, 1e-14);
+    EXPECT_NEAR(composed.y, direct.y, 1e-14);
+    const auto sample = evaluate_surface(*source->surface, composed);
+    ASSERT_TRUE(sample.has_value());
+    const double squared = station.x * station.x + station.y * station.y;
+    const double3 expected = double3(2 * station.x, 2 * station.y, 1 - squared) / (1 + squared);
+    for (const int axis : IndexRange(3)) {
+      EXPECT_NEAR(sample->position[axis], expected[axis], 1e-14);
+    }
+  }
 }
 
 TEST_F(NurbsMeshEvaluationTest, FloatQuantizationIsReportedWithoutRoundingAuthoritativeDoubles)
@@ -1282,7 +1356,6 @@ TEST_F(NurbsMeshEvaluationTest, PyramidDisplayNormalsMatchMeshFacesAfterMovingIt
   const auto pyramid = merge_selected_vertices(
       *box->geometry, *selected, VertexMergeMode::Center, {}, 0, &error);
   ASSERT_TRUE(pyramid.has_value()) << error;
-  int skipped = 0;
   // Blender's modal transform adapter supplies float matrices, including typed decimal input.
   for (const double offset : {0.0, 0.5, double(0.3f)}) {
     const auto moved = translate_vertices(
@@ -1301,8 +1374,8 @@ TEST_F(NurbsMeshEvaluationTest, PyramidDisplayNormalsMatchMeshFacesAfterMovingIt
       ASSERT_TRUE(result.has_value()) << error;
       const auto &mesh = *result->mesh;
       EXPECT_EQ(mesh.faces_num, result->mesh_to_preview_triangle.size());
-      EXPECT_EQ(mesh.faces_num + result->skipped_degenerate_float_triangles,
-                result->preview->triangles.size());
+      EXPECT_EQ(mesh.faces_num, result->preview->triangles.size());
+      EXPECT_EQ(result->skipped_degenerate_float_triangles, 0);
       EXPECT_EQ(result->undefined_normal_corners, 0);
       const auto normals = mesh.corner_normals();
       const auto face_normals = mesh.face_normals();
@@ -1318,11 +1391,9 @@ TEST_F(NurbsMeshEvaluationTest, PyramidDisplayNormalsMatchMeshFacesAfterMovingIt
           EXPECT_NEAR(math::length(normals[i * 3 + j]), 1, 1e-4f);
         }
       }
-      skipped += result->skipped_degenerate_float_triangles;
       expect_source_geometry_equal(edit->geometry(), *before);
     }
   }
-  EXPECT_GT(skipped, 0) << "The regression must exercise triangles lost in float conversion";
 }
 
 TEST_F(NurbsMeshEvaluationTest, ThinRepresentableDisplayFacesAreNotDiscardedByAnAreaEpsilon)

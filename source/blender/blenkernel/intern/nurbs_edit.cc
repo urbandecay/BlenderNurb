@@ -599,6 +599,7 @@ static bool tagged_owner_check(const Curve &curve, std::string *r_error)
 
 static std::optional<Vector<uint8_t>> tagged_source_stamp(const Curve &curve)
 {
+  const bool regular = legacy_regular_surface_source_check(curve.editnurb->nurbs);
   Vector<uint8_t> bytes;
   auto append = [&](const void *data, const size_t size) {
     const int64_t start = bytes.size();
@@ -610,20 +611,26 @@ static std::optional<Vector<uint8_t>> tagged_source_stamp(const Curve &curve)
   append(&curve.id.session_uid, sizeof(curve.id.session_uid));
   append(&curve.ob_type, sizeof(curve.ob_type));
   append(&curve.flag, sizeof(curve.flag));
+  size_t controls = 0;
   for (const Nurb &nurb : curve.editnurb->nurbs) {
     const bool point = nurb.pntsu == 1 && nurb.pntsv == 1;
-    if (!nurb.bp ||
+    if (!regular && (!nurb.bp ||
         (!point && (nurb.pntsu != 2 || nurb.orderu != 2 || !ELEM(nurb.pntsv, 1, 2) ||
-                    !nurb.knotsu || (nurb.pntsv == 2 && (nurb.orderv != 2 || !nurb.knotsv)))))
+                    !nurb.knotsu || (nurb.pntsv == 2 && (nurb.orderv != 2 || !nurb.knotsv))))))
     {
       return std::nullopt;
     }
+    const size_t count = size_t(nurb.pntsu) * nurb.pntsv;
+    controls += count;
+    if (regular && controls > 131072) {
+      return std::nullopt;
+    }
     append(&nurb, sizeof(nurb));
-    append(nurb.bp, sizeof(BPoint) * nurb.pntsu * nurb.pntsv);
+    append(nurb.bp, sizeof(BPoint) * count);
     if (!point) {
-      append(nurb.knotsu, sizeof(float) * 4);
-      if (nurb.pntsv == 2) {
-        append(nurb.knotsv, sizeof(float) * 4);
+      append(nurb.knotsu, sizeof(float) * (regular ? KNOTSU(&nurb) : 4));
+      if (regular || nurb.pntsv == 2) {
+        append(nurb.knotsv, sizeof(float) * (regular ? KNOTSV(&nurb) : 4));
       }
     }
   }
@@ -634,7 +641,8 @@ static std::optional<Vector<uint8_t>> tagged_source_stamp(const Curve &curve)
 
 std::optional<PreparedCurveSource> curve_edit_prepare_tagged(const Curve &curve,
                                                              const SelectionMode mode,
-                                                             std::string *r_error)
+                                                             std::string *r_error,
+                                                             const bool allow_regular_surfaces)
 {
   if (r_error) {
     r_error->clear();
@@ -658,11 +666,15 @@ std::optional<PreparedCurveSource> curve_edit_prepare_tagged(const Curve &curve,
       return std::nullopt;
     }
   }
-  auto snapshot = legacy_topology_import_edit(curve.editnurb->nurbs, r_error);
+  const bool regular = allow_regular_surfaces &&
+                       legacy_regular_surface_source_check(curve.editnurb->nurbs);
+  auto snapshot = regular ?
+                      legacy_regular_surface_import_edit(curve.editnurb->nurbs, curve.actnu, r_error) :
+                      legacy_topology_import_edit(curve.editnurb->nurbs, r_error);
   if (!snapshot) {
     return std::nullopt;
   }
-  if (curve.actnu >= 0 && curve.actvert >= 0) {
+  if (!regular && curve.actnu >= 0 && curve.actvert >= 0) {
     if (const auto *active = static_cast<const Nurb *>(
             BLI_findlink(&curve.editnurb->nurbs, curve.actnu)))
     {
@@ -743,10 +755,11 @@ bool curve_edit_commit_tagged(Curve &curve, PreparedCurveSource candidate, std::
 bool curve_edit_restore_native(Curve &curve, const EditSnapshot &snapshot, std::string *r_error)
 {
   if (!snapshot.geometry || !curve.editnurb || curve.nurbs_eval_source || curve.key ||
-      !legacy_topology_source_check(curve.editnurb->nurbs))
+      !(legacy_topology_source_check(curve.editnurb->nurbs) ||
+        legacy_regular_surface_source_check(curve.editnurb->nurbs)))
   {
     if (r_error) {
-      *r_error = "Native undo transition requires the original tagged NURBS owner";
+      *r_error = "Native undo transition requires the original legacy NURBS owner";
     }
     return false;
   }
@@ -766,17 +779,23 @@ bool curve_edit_restore_native(Curve &curve, const EditSnapshot &snapshot, std::
 
 bool curve_edit_restore_tagged(Curve &curve, const ListBaseT<Nurb> &snapshot, std::string *r_error)
 {
+  const bool regular = legacy_regular_surface_source_check(snapshot);
   if (!curve.editnurb || !curve.editnurb->nurbs_edit || curve.nurbs_eval_source || curve.key ||
-      !legacy_topology_source_check(snapshot))
+      !(regular || legacy_topology_source_check(snapshot)))
   {
     if (r_error) {
-      *r_error = "Legacy undo transition requires a tagged NURBS snapshot";
+      *r_error = "Legacy undo transition requires a supported NURBS snapshot";
     }
     return false;
   }
   // Import validates the geometry/IDs, while the undo list retains all original attributes.
-  OwnedGeometry checked(geometry_from_tagged_legacy(snapshot, nullptr, r_error));
-  if (!checked) {
+  if (regular) {
+    if (!legacy_regular_surface_import_edit(snapshot, -1, r_error)) {
+      return false;
+    }
+  }
+  else if (const OwnedGeometry checked(geometry_from_tagged_legacy(snapshot, nullptr, r_error));
+           !checked) {
     return false;
   }
   ListBaseT<Nurb> persistent = {nullptr, nullptr};

@@ -80,9 +80,10 @@ std::optional<ComponentClosure> component_closure(const NurbsGeometry &source,
   return result;
 }
 
-std::optional<GeometryCopyResult> copy_component_closure(const NurbsGeometry &source,
-                                                         const ComponentSelection &selection,
-                                                         std::string *r_error)
+static std::optional<GeometryCopyResult> copy_component_closure(const NurbsGeometry &source,
+                                                                const ComponentSelection &selection,
+                                                                const int64_t first_id,
+                                                                std::string *r_error)
 {
   const auto closure = component_closure(source, selection, r_error);
   if (!closure) {
@@ -102,13 +103,13 @@ std::optional<GeometryCopyResult> copy_component_closure(const NurbsGeometry &so
   };
   const uint64_t records = uint64_t(vertices.size()) + edges.size() + faces.size() +
                            curves.size() + surfaces.size() + boundary_records;
-  if (records > uint64_t(std::numeric_limits<int64_t>::max() - source.next_id)) {
+  if (first_id < 1 || records > uint64_t(std::numeric_limits<int64_t>::max() - first_id)) {
     return fail("NURBS identity space is exhausted");
   }
 
   GeometryCopyResult result;
   result.geometry.reset(MEM_new<NurbsGeometry>(__func__));
-  result.geometry->next_id = source.next_id;
+  result.geometry->next_id = first_id;
   auto allocate_id = [&](const int64_t source_id) {
     const int64_t id = result.geometry->next_id++;
     result.source_to_copy.add_new(source_id, id);
@@ -184,15 +185,23 @@ std::optional<GeometryCopyResult> copy_component_closure(const NurbsGeometry &so
   return result;
 }
 
-std::optional<GeometryCopyResult> duplicate_components(const NurbsGeometry &source,
-                                                       const ComponentSelection &selection,
-                                                       std::string *r_error)
+std::optional<GeometryCopyResult> copy_component_closure(const NurbsGeometry &source,
+                                                         const ComponentSelection &selection,
+                                                         std::string *r_error)
 {
-  auto copy = copy_component_closure(source, selection, r_error);
+  return copy_component_closure(source, selection, source.next_id, r_error);
+}
+
+std::optional<GeometryCopyResult> append_components(const NurbsGeometry &destination,
+                                                    const NurbsGeometry &addition,
+                                                    const ComponentSelection &selection,
+                                                    std::string *r_error)
+{
+  auto copy = copy_component_closure(addition, selection, destination.next_id, r_error);
   if (!copy) {
     return std::nullopt;
   }
-  OwnedGeometry candidate(geometry_copy(&source));
+  OwnedGeometry candidate(geometry_copy(&destination));
   candidate->next_id = copy->geometry->next_id;
   BLI_movelisttolist(&candidate->curves, &copy->geometry->curves);
   BLI_movelisttolist(&candidate->surfaces, &copy->geometry->surfaces);
@@ -204,6 +213,13 @@ std::optional<GeometryCopyResult> duplicate_components(const NurbsGeometry &sour
   }
   copy->geometry = std::move(candidate);
   return copy;
+}
+
+std::optional<GeometryCopyResult> duplicate_components(const NurbsGeometry &source,
+                                                       const ComponentSelection &selection,
+                                                       std::string *r_error)
+{
+  return append_components(source, source, selection, r_error);
 }
 
 }  // namespace blender::bke::nurbs

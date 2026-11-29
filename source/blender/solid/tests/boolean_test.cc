@@ -92,7 +92,7 @@ double volume(const Model &m)
           vertex(m, edge(m, ring[0].edge)->vertices[ring[0].reversed ? 1 : 0])->position;
       for (size_t i = 1; i + 1 < ring.size(); ++i) {
         const Edge *e = edge(m, ring[i].edge), *next = edge(m, ring[i + 1].edge);
-        result += dot(reference,
+        result += f.orientation * dot(reference,
                       cross(vertex(m, e->vertices[ring[i].reversed ? 1 : 0])->position,
                             vertex(m, next->vertices[ring[i + 1].reversed ? 1 : 0])->position)) /
                   6;
@@ -223,6 +223,15 @@ int main()
     check(closed->vertices.size() == 8 && closed->edges.size() == 12 && closed->faces.size() == 6,
           "Native face assembly retained duplicate or unreferenced topology");
     check(std::abs(volume(*closed) - 8) < 1e-12, "Native face assembly changed volume");
+    for (Model &piece : pieces) {
+      Selection unused;
+      const auto short_line = line({3, 0, 0}, {3 + 1e-9, 0, 0});
+      check(short_line && append_curve(piece, *short_line, 0, 1, 0, 0, false, &unused, &error),
+            error);
+    }
+    closed = boolean_sew_faces(pieces, 1e-8, true, &error);
+    check(closed && closed->vertices.size() == 8 && closed->edges.size() == 12,
+          "Unreferenced source geometry interfered with face assembly: " + error);
     pieces.pop_back();
     check(!boolean_sew_faces(pieces, 0, true, &error),
           "Open Boolean shell was accepted as closed");

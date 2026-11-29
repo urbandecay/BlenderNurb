@@ -239,8 +239,9 @@ struct FillResult {
  * edge/face is an unchanged full candidate. Four straight sides use an interpolating bilinear
  * NURBS support, including nonplanar corners. Other supported boundaries use an exact planar
  * chart; unavailable exact correspondence rejects rather than fitting or flattening. Initial
- * curved-plane support requires full clamped positive piecewise-Bezier curves and a simple
- * convex control polygon. No arbitrary trim validity, continuity or solid certificate is implied.
+ * curved-plane support certifies positive piecewise-Bezier spans with a simple convex control
+ * polygon, including exact trim restrictions or a complete subdivided closed carrier.
+ * No arbitrary trim validity, continuity or solid certificate is implied.
  * Source, selection and its identity counter remain unchanged. No display geometry is used.
  */
 std::optional<FillResult> fill_components(const NurbsGeometry &source,

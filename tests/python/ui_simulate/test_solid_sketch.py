@@ -662,3 +662,222 @@ def isolated_fillet_component_rotation():
 
 def connected_planar_face_move():
     yield from _partial_transform_cancel_and_undo(False)
+
+
+def trim_native_open_sheet():
+    import math
+    import os
+    import tempfile
+
+    import bmesh
+    import bpy
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from mathutils import Quaternion, Vector
+
+    events, t, window = ui.test_window()
+    area = ui.get_window_area_by_type(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    view = area.spaces.active.region_3d
+    yield events.cursor_position_set(*ui.get_area_center(area), move=True)
+
+    def draw_sheet(points):
+        bpy.ops.mesh.select_mode(type='EDGE')
+        bpy.ops.mesh.select_all(action='DESELECT')
+        t.assertEqual(bpy.ops.curve.draw_line(points=points), {'FINISHED'})
+        t.assertEqual(bpy.ops.solid.fill(), {'FINISHED'})
+
+    def snapshot():
+        mesh = bmesh.from_edit_mesh(window.view_layer.objects.active.data)
+        return sorted((tuple(sorted(tuple(v.co) for v in f.verts)), f.select) for f in mesh.faces)
+
+    def piece_areas(obj=None):
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            obj = obj or window.view_layer.objects.active
+            if obj.mode == 'EDIT':
+                mesh = bmesh.from_edit_mesh(obj.data)
+            else:
+                mesh = bmesh.new()
+                mesh.from_mesh(obj.data)
+            try:
+                remaining = set(mesh.faces)
+                areas = []
+                while remaining:
+                    pending = [remaining.pop()]
+                    area_sum = 0.
+                    while pending:
+                        face = pending.pop()
+                        area_sum += face.calc_area()
+                        for edge in face.edges:
+                            for neighbor in edge.link_faces:
+                                if neighbor in remaining:
+                                    remaining.remove(neighbor)
+                                    pending.append(neighbor)
+                    areas.append(area_sum)
+                return sorted(areas)
+            finally:
+                if obj.mode != 'EDIT':
+                    mesh.free()
+
+    for shape in ('KEEP', 'REMOVE', 'CURVED'):
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            if bpy.context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            for obj in tuple(window.scene.objects):
+                bpy.data.objects.remove(obj, do_unlink=True)
+            window.scene.cursor.location = (0, 0, 0)
+            if shape == 'CURVED':
+                t.assertEqual(bpy.ops.solid.sketch_add(type='CIRCLE', size=1), {'FINISHED'})
+                t.assertEqual(bpy.ops.solid.extrude(distance=2), {'FINISHED'})
+                draw_sheet('-2 -2 1\n2 -2 1\n2 2 1\n-2 2 1\n-2 -2 1')
+                is_cutter = lambda face: all(abs(v.co.z) < 1e-6 for v in face.verts)
+                is_operand = lambda face: True
+                pick = (0, 0, 1)
+                expected = [math.pi]
+            else:
+                t.assertEqual(bpy.ops.solid.sketch_add(type='EMPTY'), {'FINISHED'})
+                draw_sheet('-1 -1 0\n1 -1 0\n1 1 0\n-1 1 0\n-1 -1 0')
+                draw_sheet('0 -2 -1\n0 2 -1\n0 2 1\n0 -2 1\n0 -2 -1')
+                draw_sheet('2 -.5 0\n3 -.5 0\n3 .5 0\n2 .5 0\n2 -.5 0')
+                is_cutter = lambda face: all(abs(v.co.x) < 1e-6 for v in face.verts)
+                is_operand = lambda face: face.calc_center_median().x < 1.5
+                pick = (.5, 0, 0)
+                expected = [1, 2, 8] if shape == 'KEEP' else [1, 2]
+
+            obj = window.view_layer.objects.active
+            bpy.ops.mesh.select_mode(type='FACE')
+            mesh = bmesh.from_edit_mesh(obj.data)
+            for face in mesh.faces:
+                face.select_set(is_operand(face))
+            mesh.select_flush_mode()
+            mesh.select_history.clear()
+            mesh.select_history.add(next(face for face in mesh.faces if is_cutter(face)))
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+            area.spaces.active.shading.show_xray = False
+            view.view_perspective = 'ORTHO'
+            view.view_rotation = Quaternion((1, 0, 0, 0))
+            view.view_location = (0, 0, 0)
+            view.view_distance = 9
+            view.update()
+
+            def cursor(co):
+                point = location_3d_to_region_2d(region, view, obj.matrix_world @ Vector(co))
+                return (round(point.x) + region.x, round(point.y) + region.y)
+
+            keep_xy = cursor(pick)
+            unrelated_xy = cursor((2.5, 0, 0))
+            t.assertEqual(bpy.ops.ed.undo_push(message='Before Solid Trim Sheet'), {'FINISHED'})
+        original = snapshot()
+
+        def invoke():
+            with bpy.context.temp_override(window=window, area=area, region=region):
+                t.assertEqual(bpy.ops.curve.trim_sheet('INVOKE_DEFAULT', keep_cutter=True),
+                              {'RUNNING_MODAL'})
+
+        yield events.cursor_position_set(*keep_xy, move=True)
+        if shape == 'KEEP':
+            invoke()
+            yield
+            t.assertEqual(piece_areas(), [1, 2, 2])
+            yield events.cursor_position_set(*unrelated_xy, move=True)
+            yield events.leftmouse()
+            t.assertEqual(piece_areas(), [1, 2, 2])
+            yield events.esc()
+            t.assertEqual(snapshot(), original)
+            yield events.cursor_position_set(*keep_xy, move=True)
+        invoke()
+        yield
+        t.assertEqual(len(piece_areas()), 2 if shape == 'CURVED' else 3)
+        if shape != 'KEEP':
+            yield events.k()
+        yield events.leftmouse()
+        actual = piece_areas()
+        t.assertEqual(len(actual), len(expected))
+        for measured, reference in zip(actual, expected):
+            t.assertAlmostEqual(measured, reference, delta=.006)
+        if shape != 'CURVED':
+            mesh = bmesh.from_edit_mesh(window.view_layer.objects.active.data)
+            picked = [(min(v.co.x for v in f.verts), max(v.co.x for v in f.verts))
+                      for f in mesh.faces if f.select]
+            t.assertEqual(picked, [(0, 1)])
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(bpy.ops.ed.undo(), {'FINISHED'})
+        yield
+        t.assertEqual(snapshot(), original)
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(bpy.ops.ed.redo(), {'FINISHED'})
+        yield
+        t.assertEqual(piece_areas(), actual)
+
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        obj = window.view_layer.objects.active
+        t.assertEqual(bpy.ops.object.mode_set(mode='OBJECT'), {'FINISHED'})
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'trimmed-solid-sheet.blend')
+            t.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=path, copy=True), {'FINISHED'})
+            with bpy.data.libraries.load(path) as (_, loaded):
+                loaded.objects = [obj.name]
+            reopened = loaded.objects[0]
+            window.scene.collection.objects.link(reopened)
+            t.assertTrue(reopened.data.is_solid_model)
+            t.assertEqual(piece_areas(reopened), actual)
+
+
+def painted_boolean_extrusion_cancel():
+    import bpy
+    import bmesh
+
+    e, t, window = ui.test_window()
+    area = ui.get_window_area_by_type(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    yield e.cursor_position_set(*ui.get_area_center(area), move=True)
+    yield e.a().x().ret()
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        t.assertEqual(bpy.ops.solid.sketch_add(type='RECTANGLE'), {'FINISHED'})
+        t.assertEqual(bpy.ops.solid.extrude(distance=2), {'FINISHED'})
+        bpy.ops.mesh.select_mode(type='FACE')
+        bpy.ops.mesh.select_all(action='SELECT')
+        t.assertEqual(bpy.ops.solid.duplicate_move(
+            TRANSFORM_OT_translate={'value': (1.25, 0, 0)}), {'FINISHED'})
+        obj = window.view_layer.objects.active
+        bpy.ops.object.mode_set(mode='OBJECT')
+        mesh = obj.data
+        for name in ('Left', 'Right'):
+            mesh.materials.append(bpy.data.materials.new(name))
+        data = mesh.uv_layers.new(name='Paint', do_init=False).uv
+        for face in mesh.polygons:
+            face.material_index = int(face.center.x > .625)
+            for corner in face.loop_indices:
+                x, y, z = mesh.vertices[mesh.loops[corner].vertex_index].co
+                data[corner].vector = (x + y / 8, z + 2 * face.material_index)
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_all(action='SELECT')
+        t.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID'),
+                      {'FINISHED'})
+        bpy.ops.mesh.select_all(action='DESELECT')
+        bm = bmesh.from_edit_mesh(mesh)
+        cap = next(face for face in bm.faces if face.calc_center_median().x > 1 and
+                   all(v.co.z == 2 for v in face.verts))
+        cap.select_set(True)
+        bm.faces.active = cap
+        bm.select_history.add(cap)
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(mesh)
+
+    def appearance():
+        mesh = window.view_layer.objects.active.data
+        bm = bmesh.from_edit_mesh(mesh)
+        uv = bm.loops.layers.uv.get('Paint')
+        t.assertIsNotNone(uv)
+        t.assertEqual({face.material_index for face in bm.faces}, {0, 1})
+        return sorted((face.material_index, face.select,
+                       sorted((tuple(loop.vert.co), tuple(loop[uv].uv))
+                              for loop in face.loops))
+                      for face in bm.faces)
+
+    before = appearance()
+    yield e.e().text('0.25')
+    t.assertNotEqual(appearance(), before)
+    yield e.esc()
+    t.assertEqual(appearance(), before)
+    yield e.e().text('0.25').ret()
+    t.assertNotEqual(appearance(), before)

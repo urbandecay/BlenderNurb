@@ -434,6 +434,40 @@ class SolidSketchTest(unittest.TestCase):
         self.assertEqual(obj.data.solid_faces_count, 3446)
         self.assertEqual((len(obj.data.vertices), len(obj.data.polygons)), expected_display)
 
+    def test_solid_display_rebuild_keeps_authored_appearance(self):
+        self.assertEqual(bpy.ops.solid.sketch_add(type='RECTANGLE', size=1), {'FINISHED'})
+        self.assertEqual(bpy.ops.solid.extrude(distance=2), {'FINISHED'})
+        obj = bpy.context.object
+        self.assertEqual(bpy.ops.object.mode_set(mode='OBJECT'), {'FINISHED'})
+        mesh = obj.data
+        mesh.materials.append(bpy.data.materials.new('Solid base'))
+        mesh.materials.append(bpy.data.materials.new('Solid cap'))
+        for polygon in mesh.polygons:
+            polygon.material_index = int(polygon.normal.z > .9)
+
+        for index, name in enumerate(('AuthoredUV', 'DetailUV')):
+            layer = mesh.uv_layers.new(name=name, do_init=False)
+            for corner, coord in enumerate(layer.uv):
+                coord.vector = (corner / 32, index + corner / 64)
+        mesh.uv_layers.active = mesh.uv_layers['DetailUV']
+        mesh.uv_layers['AuthoredUV'].active_render = True
+
+        def appearance(data):
+            return (tuple(p.material_index for p in data.polygons),
+                    {layer.name: tuple(tuple(uv.vector) for uv in layer.uv)
+                     for layer in data.uv_layers},
+                    data.uv_layers.active.name,
+                    next(layer.name for layer in data.uv_layers if layer.active_render))
+
+        expected = appearance(mesh)
+        self.assertEqual(set(expected[0]), {0, 1})
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'solid-display-appearance.blend')
+            self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=path), {'FINISHED'})
+            self.assertEqual(bpy.ops.wm.open_mainfile(filepath=path), {'FINISHED'})
+
+        self.assertEqual(appearance(bpy.context.object.data), expected)
+
     def test_fillet_rotation_preserves_display_and_analytic_normals(self):
         from mathutils import Matrix
 
@@ -606,6 +640,185 @@ class SolidSketchTest(unittest.TestCase):
                     self.assertFalse(any(
                         edge.link_faces[0].normal.dot(edge.link_faces[1].normal) > 1 - 1e-6
                         for edge in bm.edges), 'Boolean left diagonals inside flat faces')
+
+    def test_native_solid_split_with_open_sheet(self):
+        def pieces(obj):
+            bpy.context.view_layer.update()
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            mesh = evaluated.to_mesh()
+            preview = bmesh.new()
+            try:
+                preview.from_mesh(mesh)
+                preview.normal_update()
+                remaining = set(preview.faces)
+                closed, open_areas = [], []
+                while remaining:
+                    pending = [remaining.pop()]
+                    area, volume = 0., 0.
+                    manifold = True
+                    while pending:
+                        face = pending.pop()
+                        face_area = face.calc_area()
+                        area += face_area
+                        volume += face_area * face.normal.dot(face.verts[0].co) / 3
+                        for edge in face.edges:
+                            self.assertLessEqual(len(edge.link_faces), 2)
+                            manifold &= edge.is_contiguous
+                            for other in edge.link_faces:
+                                if other in remaining:
+                                    remaining.remove(other)
+                                    pending.append(other)
+                    if manifold:
+                        closed.append(volume)
+                    else:
+                        open_areas.append(area)
+                return sorted(closed), sorted(open_areas)
+            finally:
+                preview.free()
+                evaluated.to_mesh_clear()
+
+        for shape in ('BOX', 'KEEP', 'PARTIAL', 'OBLIQUE_CYLINDER'):
+            with self.subTest(shape=shape):
+                self.setUp()
+                curved = shape == 'OBLIQUE_CYLINDER'
+                self.assertEqual(bpy.ops.solid.sketch_add(
+                    type='CIRCLE' if curved else 'RECTANGLE', size=1), {'FINISHED'})
+                self.assertEqual(bpy.ops.solid.extrude(distance=2), {'FINISHED'})
+                obj = bpy.context.object
+                self.source_select('FACE', lambda f: all(abs(v.co.z - 2) < 1e-6 for v in f.verts))
+                self.assertEqual(bpy.ops.solid.duplicate(), {'FINISHED'})
+                self.assertEqual(bpy.ops.transform.resize(
+                    value=(2, .5 if shape == 'PARTIAL' else 2, 1),
+                    center_override=(0, 0, 2)), {'FINISHED'})
+                self.assertEqual(bpy.ops.transform.translate(value=(0, 0, -1)), {'FINISHED'})
+                if curved:
+                    self.assertEqual(bpy.ops.transform.rotate(
+                        value=.35, orient_axis='Y', center_override=(0, 0, 1)), {'FINISHED'})
+                self.source_select('FACE', lambda f: True)
+                bm = bmesh.from_edit_mesh(obj.data)
+                bm.select_history.clear()
+                bm.select_history.add(next(
+                    f for f in bm.faces if (any(abs(v.co.x) > 1.5 for v in f.verts) if curved else
+                                             all(abs(v.co.z - 1) < 1e-6 for v in f.verts))))
+                bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+                original = pieces(obj)
+                self.assertEqual(tuple(map(len, original)), (1, 1))
+                if shape == 'PARTIAL':
+                    with self.assertRaisesRegex(RuntimeError, 'slit|complete section|does not divide'):
+                        bpy.ops.solid.boolean(operation_mode='SPLIT', solver='SOLID')
+                    self.assertEqual(pieces(obj), original)
+                    continue
+                self.assertEqual(bpy.ops.ed.undo_push(message='Before Solid Split with Sheet'),
+                                 {'FINISHED'})
+                self.assertEqual(bpy.ops.solid.boolean(
+                    operation_mode='SPLIT', solver='SOLID', keep_cutter=shape == 'KEEP'),
+                    {'FINISHED'})
+                closed, open_areas = pieces(obj)
+                self.assertEqual(len(closed), 2)
+                for volume in closed:
+                    self.assertAlmostEqual(volume, math.pi if curved else 4,
+                                           delta=.012 if curved else 1e-5)
+                self.assertEqual([round(area, 5) for area in open_areas],
+                                 [16] if shape == 'KEEP' else [])
+                if shape != 'BOX':
+                    continue
+                self.assertEqual(bpy.ops.ed.undo_push(message='After Solid Split with Sheet'),
+                                 {'FINISHED'})
+                self.assertEqual(bpy.ops.ed.undo(), {'FINISHED'})
+                self.assertEqual(pieces(bpy.context.object), original)
+                self.assertEqual(bpy.ops.ed.redo(), {'FINISHED'})
+                self.assertEqual(pieces(bpy.context.object), (closed, open_areas))
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, 'solid-sheet-split.blend')
+                    self.assertEqual(bpy.ops.object.mode_set(mode='OBJECT'), {'FINISHED'})
+                    self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=path), {'FINISHED'})
+                    self.assertEqual(bpy.ops.wm.open_mainfile(filepath=path), {'FINISHED'})
+                    self.assertEqual(pieces(bpy.context.object), (closed, open_areas))
+                    self.assertEqual(bpy.ops.object.mode_set(mode='EDIT'), {'FINISHED'})
+                    self.source_select('FACE', lambda face: True)
+                    self.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID'),
+                                     {'FINISHED'})
+                    joined, open_areas = pieces(bpy.context.object)
+                    self.assertEqual(len(joined), 1)
+                    self.assertAlmostEqual(joined[0], 8, places=5)
+                    self.assertFalse(open_areas)
+
+    def test_native_solid_open_sheet_split_and_section(self):
+        def draw_sheet(points):
+            self.source_select('EDGE', lambda edge: False)
+            self.assertEqual(bpy.ops.curve.draw_line(points=points), {'FINISHED'})
+            self.assertEqual(bpy.ops.solid.fill(), {'FINISHED'})
+
+        def select_pair(x, *, min_x=-math.inf):
+            self.source_select('FACE', lambda face: face.calc_center_median().x > min_x)
+            obj = bpy.context.object
+            mesh = bmesh.from_edit_mesh(obj.data)
+            cutter = next(face for face in mesh.faces if face.select and
+                          all(abs(v.co.x - x) < 1e-6 for v in face.verts))
+            mesh.select_history.clear()
+            mesh.select_history.add(cutter)
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+
+        def geometry():
+            mesh = bmesh.from_edit_mesh(bpy.context.object.data)
+            def point(vertex):
+                return tuple(round(value, 5) for value in vertex.co)
+            faces = sorted((round(f.calc_area(), 5), tuple(sorted(point(v) for v in f.verts)))
+                           for f in mesh.faces)
+            wires = sorted(tuple(sorted(point(v) for v in e.verts)) for e in mesh.edges if e.is_wire)
+            return faces, wires
+
+        def x_ranges():
+            return sorted((min(p[0] for p in points), max(p[0] for p in points), area)
+                          for area, points in geometry()[0])
+
+        for shape in ('SPLIT', 'KEEP', 'SLIT', 'SECTION'):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as directory:
+                self.setUp()
+                self.assertEqual(bpy.ops.solid.sketch_add(type='EMPTY'), {'FINISHED'})
+                draw_sheet('-1 -1 0\n1 -1 0\n1 1 0\n-1 1 0\n-1 -1 0')
+                y = .5 if shape == 'SLIT' else 2
+                draw_sheet(f'0 {-y} -1\n0 {y} -1\n0 {y} 1\n0 {-y} 1\n0 {-y} -1')
+                select_pair(0)
+                original = geometry()
+                if shape == 'SLIT':
+                    with self.assertRaisesRegex(RuntimeError, 'slit|does not separate'):
+                        bpy.ops.solid.boolean(operation_mode='SPLIT', solver='SOLID')
+                    self.assertEqual(geometry(), original)
+                    continue
+                if shape == 'SECTION':
+                    self.assertEqual(bpy.ops.solid.boolean(operation_mode='SECTION'), {'FINISHED'})
+                    self.assertEqual(geometry(), (original[0], [((0, -1, 0), (0, 1, 0))]))
+                    self.assertEqual(tuple(bpy.context.tool_settings.mesh_select_mode), (False, True, False))
+                    self.assertEqual(bpy.ops.transform.translate(value=(0, 0, 3)), {'FINISHED'})
+                    self.assertEqual(geometry(), (original[0], [((0, -1, 3), (0, 1, 3))]))
+                    continue
+                keep_cutter = shape == 'KEEP'
+                retained = [(0, 0, 8)] if keep_cutter else []
+                self.assertEqual(bpy.ops.ed.undo_push(message='Before Sheet Split'), {'FINISHED'})
+                self.assertEqual(bpy.ops.solid.boolean(operation_mode='SPLIT', solver='SOLID',
+                                                       keep_cutter=keep_cutter), {'FINISHED'})
+                self.assertEqual(x_ranges(), sorted([(-1, 0, 2), (0, 1, 2)] + retained))
+                self.assertEqual(bpy.ops.ed.undo_push(message='After Sheet Split'), {'FINISHED'})
+                self.assertEqual(bpy.ops.ed.undo(), {'FINISHED'})
+                self.assertEqual(geometry(), original)
+                self.assertEqual(bpy.ops.ed.redo(), {'FINISHED'})
+                self.source_select('FACE', lambda face: face.calc_center_median().x > .1)
+                self.assertEqual(bpy.ops.mesh.select_linked(), {'FINISHED'})
+                self.assertEqual(bpy.ops.transform.translate(value=(3, 0, 0)), {'FINISHED'})
+                moved = sorted([(-1, 0, 2), (3, 4, 2)] + retained)
+                self.assertEqual(x_ranges(), moved)
+                path = os.path.join(directory, 'open-solid-sheets.blend')
+                self.assertEqual(bpy.ops.object.mode_set(mode='OBJECT'), {'FINISHED'})
+                self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=path), {'FINISHED'})
+                self.assertEqual(bpy.ops.wm.open_mainfile(filepath=path), {'FINISHED'})
+                self.assertEqual(bpy.ops.object.mode_set(mode='EDIT'), {'FINISHED'})
+                self.assertEqual(x_ranges(), moved)
+                draw_sheet('3.5 -2 -1\n3.5 2 -1\n3.5 2 1\n3.5 -2 1\n3.5 -2 -1')
+                select_pair(3.5, min_x=2)
+                self.assertEqual(bpy.ops.solid.boolean(operation_mode='SPLIT', solver='SOLID'),
+                                 {'FINISHED'})
+                self.assertEqual(x_ranges(), sorted([(-1, 0, 2), (3, 3.5, 1), (3.5, 4, 1)] + retained))
 
     def test_native_boolean_inner_loops_and_reload(self):
         if 'SOLID' not in bpy.ops.solid.boolean.get_rna_type().properties['solver'].enum_items:
@@ -909,21 +1122,23 @@ class SolidSketchTest(unittest.TestCase):
         self.assertLess(obj.data.solid_vertices_count, 24)
         self.assertLess(obj.data.solid_faces_count, 24)
 
-    def test_skewed_cylinder_boolean_keeps_original_source(self):
+    def test_skewed_cylinder_union_stays_closed(self):
         bpy.ops.solid.sketch_add(type='CIRCLE', size=1)
         bpy.ops.solid.extrude(distance=2)
         obj = bpy.context.object
+        original_volume = self.volume(obj)
         self.source_select('FACE', lambda f: True)
         bpy.ops.solid.duplicate_move(TRANSFORM_OT_translate={'value': (.5, 0, .2)})
         bpy.ops.transform.rotate(value=.3, orient_axis='Y')
         self.source_select('FACE', lambda f: True)
-        before = [tuple(v.co) for v in bmesh.from_edit_mesh(obj.data).verts]
-        counts = (obj.data.solid_vertices_count, obj.data.solid_edges_count, obj.data.solid_faces_count)
-        with self.assertRaisesRegex(RuntimeError, 'parallel axes'):
-            bpy.ops.solid.boolean()
-        self.assertEqual(before, [tuple(v.co) for v in bmesh.from_edit_mesh(obj.data).verts])
-        self.assertEqual(counts, (obj.data.solid_vertices_count,
-                                  obj.data.solid_edges_count, obj.data.solid_faces_count))
+        self.assertEqual(bpy.ops.solid.boolean(), {'FINISHED'})
+        self.assertEqual(bpy.context.object, obj)
+        self.assertTrue(obj.data.is_solid_model)
+        mesh = bmesh.from_edit_mesh(obj.data)
+        self.assertTrue(all(edge.is_contiguous for edge in mesh.edges))
+        self.assertTrue(all(vertex.is_manifold for vertex in mesh.verts))
+        self.assertGreater(self.volume(obj), original_volume)
+        self.assertLess(self.volume(obj), 2 * original_volume)
 
     def test_boolean_skewed_extrusions_with_limited_dissolve(self):
         # Reproduce the line -> skewed face -> solid -> translated duplicate workflow

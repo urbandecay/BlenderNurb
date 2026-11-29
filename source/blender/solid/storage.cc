@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "SOL_geometry.hh"
+#include "SOL_spline.hh"
+#include "affine_source_internal.hh"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -25,6 +28,8 @@ struct Writer {
   std::vector<uint8_t> data;
   void integer(uint64_t value)
   {
+    if (data.size() > max_bytes - 8)
+      throw std::runtime_error("Analytic source byte budget exceeded");
     for (int i = 0; i < 8; i++)
       data.push_back(uint8_t(value >> (i * 8)));
   }
@@ -45,6 +50,31 @@ struct Writer {
     integer(items.size());
     for (const auto &item : items)
       write(item);
+  }
+  void spline(const RationalBSplineCurve &s)
+  {
+    integer(uint64_t(s.degree));
+    sequence(s.knots, [&](double t) { scalar(t); });
+    sequence(s.poles, [&](Vec3 p) { point(p); });
+    sequence(s.weights, [&](double w) { scalar(w); });
+  }
+  void spline(const RationalBSplineSurface &s)
+  {
+    integer(s.u_degree);
+    integer(s.v_degree);
+    integer(s.u_count);
+    integer(s.v_count);
+    sequence(s.u_knots, [&](double t) { scalar(t); });
+    sequence(s.v_knots, [&](double t) { scalar(t); });
+    sequence(s.poles, [&](Vec3 p) { point(p); });
+    sequence(s.weights, [&](double w) { scalar(w); });
+  }
+  void parameter_curve(const Curve &c)
+  {
+    integer(uint64_t(c.kind));
+    point(c.origin); point(c.u); point(c.v); point(c.w);
+    if (c.kind == CurveKind::BSpline)
+      spline(*c.spline);
   }
 };
 struct Reader {
@@ -82,17 +112,80 @@ struct Reader {
       items.push_back(read());
     return items;
   }
+  std::shared_ptr<const RationalBSplineCurve> spline()
+  {
+    auto s = std::make_shared<RationalBSplineCurve>();
+    const auto degree = integer();
+    if (degree == 0 || degree > 32)
+      throw std::runtime_error("Invalid stored spline degree");
+    s->degree = int(degree);
+    s->knots = sequence<double>([&]() { return scalar(); });
+    s->poles = sequence<Vec3>([&]() { return point(); });
+    s->weights = sequence<double>([&]() { return scalar(); });
+    return s;
+  }
+  std::shared_ptr<const RationalBSplineSurface> spline_surface()
+  {
+    auto s = std::make_shared<RationalBSplineSurface>();
+    const auto u_degree = integer(), v_degree = integer();
+    const auto u_count = integer(), v_count = integer();
+    if (!u_degree || u_degree > 32 || !v_degree || v_degree > 32 ||
+        !u_count || !v_count || u_count > max_records / v_count)
+      throw std::runtime_error("Invalid stored spline surface dimensions");
+    s->u_degree = int(u_degree);
+    s->v_degree = int(v_degree);
+    s->u_count = size_t(u_count);
+    s->v_count = size_t(v_count);
+    s->u_knots = sequence<double>([&]() { return scalar(); });
+    s->v_knots = sequence<double>([&]() { return scalar(); });
+    s->poles = sequence<Vec3>([&]() { return point(); });
+    s->weights = sequence<double>([&]() { return scalar(); });
+    return s;
+  }
+  std::shared_ptr<const Curve> parameter_curve()
+  {
+    auto c = std::make_shared<Curve>();
+    const auto kind = integer();
+    if (kind > uint64_t(CurveKind::BSpline))
+      throw std::runtime_error("Unsupported parameter curve type");
+    c->kind = CurveKind(kind);
+    c->origin = point(); c->u = point(); c->v = point(); c->w = point();
+    if (c->kind == CurveKind::BSpline)
+      c->spline = spline();
+    return c;
+  }
 };
 }  // namespace
 
-std::vector<uint8_t> encode(const Model &m, const Selection &input_selection)
+std::vector<uint8_t> encode(const Model &m, const Selection &input_selection) try
 {
-  if (!validate(m))
+  if (!validate_source(m))
     return {};
   const Selection selection = normalize_selection(m, input_selection);
+  const bool spline_surfaces = std::any_of(m.surfaces.begin(), m.surfaces.end(), [](const Surface &s) {
+    return s.kind == SurfaceKind::BSpline;
+  });
+  // Construction references are optional. Keep flat source layouts unchanged,
+  // and omit stale/oversized records rather than changing stored geometry.
+  const auto frame = recover_affine_source(m);
+  const bool framed = frame && m.affine_source->original.size()+
+      2*detail::encode_flat_source(m).size()+frame->transforms.size()*96+128 < max_bytes;
+  bool general = framed || spline_surfaces;
+  for (const Curve &c : m.curves)
+    general |= c.kind == CurveKind::BSpline;
+  for (const Face &f : m.faces) {
+    for (const Coedge &use : f.outer)
+      general |= bool(use.parameter_curve);
+    for (const auto &hole : f.holes)
+      for (const Coedge &use : hole)
+        general |= bool(use.parameter_curve);
+  }
   Writer out;
   out.integer(magic);
-  out.integer(6);
+  // Version 12 combines the full native source layout with a verified frame.
+  // Keep earlier layouts for unframed data and frames over legacy geometry.
+  const bool rich_frame = framed && (spline_surfaces || !validate(frame->model));
+  out.integer(rich_frame ? 12 : spline_surfaces ? 11 : framed ? 10 : general ? 9 : 6);
   out.integer(m.next_id);
   out.sequence(m.vertices, [&](const Vertex &v) {
     out.integer(v.id);
@@ -105,6 +198,9 @@ std::vector<uint8_t> encode(const Model &m, const Selection &input_selection)
     out.point(c.u);
     out.point(c.v);
     out.point(c.w);
+    if (c.kind == CurveKind::BSpline) {
+      out.spline(*c.spline);
+    }
   });
   out.sequence(m.edges, [&](const Edge &e) {
     out.integer(e.id);
@@ -132,10 +228,19 @@ std::vector<uint8_t> encode(const Model &m, const Selection &input_selection)
     out.integer(s.other_curve);
     out.integer(s.reverse_first);
     out.integer(s.reverse_second);
+    if (s.kind == SurfaceKind::BSpline) {
+      out.spline(*s.spline);
+    }
   });
   auto coedge = [&](const Coedge &use) {
     out.integer(use.edge);
     out.integer(use.reversed);
+    if (general)
+      out.integer(bool(use.parameter_curve));
+    if (general && use.parameter_curve) {
+      out.scalar(use.parameter_tolerance);
+      out.parameter_curve(*use.parameter_curve);
+    }
   };
   out.sequence(m.faces, [&](const Face &f) {
     out.integer(f.id);
@@ -151,8 +256,21 @@ std::vector<uint8_t> encode(const Model &m, const Selection &input_selection)
   out.sequence(selection.faces, id);
   out.integer(selection.mode);
   out.integer(selection.active);
+  if (framed) {
+    const auto &reference = *m.affine_source;
+    out.integer(reference.original.size());
+    out.data.insert(out.data.end(),reference.original.begin(),reference.original.end());
+    out.integer(reference.transforms.size());
+    for (const auto &matrix : reference.transforms) {
+      for (Vec3 column : matrix.columns) out.point(column);
+      out.point(matrix.translation);
+    }
+  }
   out.integer(checksum(out.data.data(), out.data.size()));
   return std::move(out.data);
+}
+catch (const std::exception &) {
+  return {};
 }
 
 std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *error)
@@ -167,7 +285,7 @@ std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *
     if (in.integer() != magic)
       throw std::runtime_error("Unsupported analytic source version");
     const uint64_t version = in.integer();
-    if (version < 1 || version > 6)
+    if (version < 1 || version > 12)
       throw std::runtime_error("Unsupported analytic source version");
     EditResult result;
     auto &m = result.model;
@@ -182,7 +300,8 @@ std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *
       Curve c;
       c.id = in.integer();
       const auto kind = in.integer();
-      if (kind > 3 || (version < 5 && kind > 2) || (version < 4 && kind > 1))
+      if (kind > 4 || (version < 7 && kind > 3) || (version < 5 && kind > 2) ||
+          (version < 4 && kind > 1))
         throw std::runtime_error("Unsupported analytic curve type");
       c.kind = CurveKind(kind);
       c.origin = in.point();
@@ -190,6 +309,9 @@ std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *
       c.v = in.point();
       if (version >= 4)
         c.w = in.point();
+      if (c.kind == CurveKind::BSpline) {
+        c.spline = in.spline();
+      }
       return c;
     });
     m.edges = in.sequence<Edge>([&]() {
@@ -206,7 +328,8 @@ std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *
       Surface s;
       s.id = in.integer();
       const auto kind = in.integer();
-      if (kind > 6 || (version < 6 && kind > 5) || (version < 5 && kind > 4) ||
+      if (kind > 7 || (version < 11 && kind > 6) || (version < 6 && kind > 5) ||
+          (version < 5 && kind > 4) ||
           (version < 4 && kind > 3) ||
           (version < 3 && kind > 2) || (version == 1 && kind > 1))
         throw std::runtime_error("Unsupported analytic surface type");
@@ -231,6 +354,9 @@ std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *
         s.reverse_first = in.integer() != 0;
         s.reverse_second = in.integer() != 0;
       }
+      if (s.kind == SurfaceKind::BSpline) {
+        s.spline = in.spline_surface();
+      }
       return s;
     });
     auto coedge = [&]() {
@@ -240,6 +366,22 @@ std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *
       if (sense > 1)
         throw std::runtime_error("Invalid coedge sense");
       use.reversed = bool(sense);
+      if (version >= 8) {
+        const auto has_parameters = in.integer();
+        if (has_parameters > 1)
+          throw std::runtime_error("Invalid face parameter-curve flag");
+        if (has_parameters) {
+          use.parameter_tolerance = in.scalar();
+          if (version >= 9)
+            use.parameter_curve = in.parameter_curve();
+          else {
+            auto c = std::make_shared<Curve>();
+            c->kind = CurveKind::BSpline;
+            c->spline = in.spline();
+            use.parameter_curve = std::move(c);
+          }
+        }
+      }
       return use;
     };
     m.faces = in.sequence<Face>([&]() {
@@ -266,7 +408,24 @@ std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *
       throw std::runtime_error("Invalid analytic selection mode");
     s.mode = int(mode);
     s.active = in.integer();
-    if (in.cursor != in.size || !validate(m, error))
+    if (version == 10 || version == 12) {
+      const uint64_t count = in.integer();
+      if (count < 16 || count > detail::max_affine_source_bytes || count > in.size-in.cursor)
+        throw std::runtime_error("Invalid affine original source size");
+      std::vector<uint8_t> original(in.data+in.cursor,in.data+in.cursor+count);
+      in.cursor += size_t(count);
+      const uint64_t steps = in.integer();
+      if (!steps || steps > detail::max_affine_steps || steps > (in.size-in.cursor)/96)
+        throw std::runtime_error("Invalid affine source transform count");
+      std::vector<Affine> transforms(size_t(steps),Affine{});
+      for (auto &matrix : transforms) {
+        for (auto &column : matrix.columns) column = in.point();
+        matrix.translation = in.point();
+      }
+      m.affine_source = detail::restore_affine_source(m,std::move(original),std::move(transforms));
+      if (!m.affine_source) throw std::runtime_error("Stored affine source does not reproduce current geometry");
+    }
+    if (in.cursor != in.size || !validate_source(m, error))
       return {};
     for (Id value : s.vertices)
       if (!vertex(m, value))

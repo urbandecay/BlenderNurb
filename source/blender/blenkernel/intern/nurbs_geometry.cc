@@ -6,7 +6,9 @@
  * \ingroup bke
  */
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "MEM_guardedalloc.h"
 
@@ -268,6 +270,57 @@ bool curve_validate_structure(const NurbsCurveGeometry &curve, std::string *r_er
   return true;
 }
 
+std::pair<double2, double2> surface_texture_domain(const NurbsSurfaceGeometry &surface)
+{
+  const double2 minimum(surface.texture_domain[0]);
+  const double2 maximum(surface.texture_domain[1]);
+  if (minimum.x < maximum.x && minimum.y < maximum.y) {
+    return {minimum, maximum};
+  }
+  return {{surface.knots_u[surface.order_u - 1], surface.knots_v[surface.order_v - 1]},
+          {surface.knots_u[surface.points_u], surface.knots_v[surface.points_v]}};
+}
+
+double2 surface_texture_parameter(const NurbsTextureProjection projection,
+                                  const double2 parameter,
+                                  const double2 interior)
+{
+  if (projection == NURBS_TEXTURE_SUPPORT) {
+    return parameter;
+  }
+  const double a = 1.0 / std::sqrt(2.0);
+  const double b = 1.0 / std::sqrt(6.0);
+  const double c = 1.0 / std::sqrt(3.0);
+  const auto sphere_point = [&](const double2 uv) {
+    const double squared = uv.x * uv.x + uv.y * uv.y;
+    const double3 q = double3(2 * uv.x, 2 * uv.y, 1 - squared) / (1 + squared);
+    if (projection != NURBS_TEXTURE_CENTERED_TO_OCTANT) {
+      return q;
+    }
+    /* The centered chart uses the same diagonal sphere basis as the NURBS support. */
+    return double3(a * q.x + b * q.y + c * q.z,
+                   -a * q.x + b * q.y + c * q.z,
+                   -2 * b * q.y + c * q.z);
+  };
+  const double3 q = sphere_point(parameter);
+  if (projection == NURBS_TEXTURE_STATION_TO_CENTERED) {
+    return double2(a * (q.x - q.y), b * (q.x + q.y - 2 * q.z)) /
+           (1 + c * (q.x + q.y + q.z));
+  }
+  /* Invert the rational quadratic quarter-circle parameter by its half-angle ratio. */
+  const auto quarter = [](const double adjacent, const double opposite) {
+    const double x = std::max(0.0, adjacent);
+    const double y = std::max(0.0, opposite);
+    const double scale = std::sqrt(2.0);
+    const double denominator = std::hypot(x, y) + x + (scale - 1) * y;
+    return denominator > 0 ? scale * y / denominator : 0.0;
+  };
+  const double equator = std::hypot(q.x, q.y);
+  const double3 azimuth = equator > 32 * std::numeric_limits<double>::epsilon() ?
+                              q : sphere_point(interior);
+  return {quarter(azimuth.x, azimuth.y), quarter(equator, q.z)};
+}
+
 bool surface_validate_structure(const NurbsSurfaceGeometry &surface, std::string *r_error)
 {
   if (r_error != nullptr) {
@@ -280,6 +333,25 @@ bool surface_validate_structure(const NurbsSurfaceGeometry &surface, std::string
   {
     if (r_error != nullptr) {
       *r_error = "Invalid surface dimensions, coefficients, weights or knots";
+    }
+    return false;
+  }
+  const double2 minimum(surface.texture_domain[0]);
+  const double2 maximum(surface.texture_domain[1]);
+  if (surface.texture_projection < NURBS_TEXTURE_SUPPORT ||
+      surface.texture_projection > NURBS_TEXTURE_STATION_TO_CENTERED)
+  {
+    if (r_error != nullptr) {
+      *r_error = "Invalid surface texture projection";
+    }
+    return false;
+  }
+  if ((minimum != double2(0) || maximum != double2(0)) &&
+      !(std::isfinite(minimum.x) && std::isfinite(minimum.y) && std::isfinite(maximum.x) &&
+        std::isfinite(maximum.y) && minimum.x < maximum.x && minimum.y < maximum.y))
+  {
+    if (r_error != nullptr) {
+      *r_error = "Invalid surface texture domain";
     }
     return false;
   }

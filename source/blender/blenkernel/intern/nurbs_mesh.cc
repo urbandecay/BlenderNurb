@@ -14,6 +14,7 @@
 #include "DNA_curve_types.h"
 
 #include "BLI_array.hh"
+#include "BLI_disjoint_set.hh"
 #include "BLI_listbase.h"
 #include "BLI_math_boolean.hh"
 #include "BLI_set.hh"
@@ -31,9 +32,9 @@
 
 namespace blender::bke::nurbs {
 
-/** Test the stored float positions exactly. Their exponent range is safe for the double
- * orientation predicate, including subnormals. An area epsilon would discard thin real faces. */
-static bool display_triangle_has_area(const float3 &a, const float3 &b, const float3 &c)
+/** Test the positions exactly. An area epsilon would discard thin real faces. */
+template<typename Vector3>
+static bool triangle_has_area(const Vector3 &a, const Vector3 &b, const Vector3 &c)
 {
   for (const int axis : IndexRange(3)) {
     const int other = (axis + 1) % 3;
@@ -45,6 +46,263 @@ static bool display_triangle_has_area(const float3 &a, const float3 &b, const fl
     }
   }
   return false;
+}
+
+static bool triangle_has_distinct_points(const Span<float3> positions, const int3 points)
+{
+  return positions[points[0]] != positions[points[1]] &&
+         positions[points[1]] != positions[points[2]] &&
+         positions[points[2]] != positions[points[0]];
+}
+
+/** Retain triangles whose samples still connect the visible mesh after float rounding.
+ * Zero-area triangles contribute no shading, but their edge incidence can close the shell. */
+static void retain_connected_slivers(const SurfacePreview &preview,
+                                     const Span<float3> positions,
+                                     const Map<int, int> &aliases,
+                                     const Span<int> collapsed,
+                                     Vector<int> &displayed)
+{
+  if (displayed.is_empty()) {
+    return;
+  }
+  const auto display_points = [&](const int index) {
+    int3 points = preview.triangles[index].points;
+    for (const int corner : IndexRange(3)) {
+      points[corner] = aliases.lookup_default(points[corner], points[corner]);
+    }
+    return points;
+  };
+  Map<int2, Vector<int, 2>> sliver_edges;
+  for (const int index : collapsed) {
+    const int3 points = display_points(index);
+    if (points.x == points.y || points.y == points.z || points.z == points.x ||
+        triangle_has_area(positions[points[0]], positions[points[1]], positions[points[2]]))
+    {
+      continue;
+    }
+    if (!triangle_has_distinct_points(positions, points)) {
+      // Samples on separate source edges can round to the same point.
+      // Keep their incidence only if the double triangle actually has area.
+      const int3 source = preview.triangles[index].points;
+      if (!triangle_has_area(preview.position(source.x), preview.position(source.y),
+                             preview.position(source.z)))
+      {
+        continue;
+      }
+    }
+    for (const int corner : IndexRange(3)) {
+      sliver_edges.lookup_or_add_default({points[corner], points[(corner + 1) % 3]}).append(index);
+    }
+  }
+  if (sliver_edges.is_empty()) {
+    return;
+  }
+  const int visible = displayed.size();
+  Set<int> retained;
+  for (int i = 0; i < displayed.size(); ++i) {
+    const int3 points = display_points(displayed[i]);
+    for (const int corner : IndexRange(3)) {
+      const auto *joined = sliver_edges.lookup_ptr({points[(corner + 1) % 3], points[corner]});
+      if (joined && joined->size() == 1 && retained.add(joined->first())) {
+        displayed.append(joined->first());
+      }
+    }
+  }
+  if (displayed.size() != visible) {
+    std::sort(displayed.begin(), displayed.end());
+  }
+}
+
+/** A run of coincident display samples on one source edge can share one mesh point.
+ * A shared surface edge that fully collapses to a float point joins its end samples too.
+ * The double preview retains every sample and native vertex identity. */
+static Map<int, int> coincident_display_samples(const BoundaryEvaluation &boundary,
+                                               const Span<float3> positions)
+{
+  Map<int, int> aliases;
+  if (boundary.uses.is_empty()) {
+    return aliases;
+  }
+  Array<int> surface_uses(boundary.edges.size(), 0);
+  for (const EvaluatedBoundaryUse &use : boundary.uses) {
+    ++surface_uses[use.edge_index];
+  }
+  std::optional<DisjointSet<int>> collapsed_vertices;
+  Vector<int> joined_vertices;
+  for (const int edge_index : boundary.edges.index_range()) {
+    if (!surface_uses[edge_index]) {
+      continue;
+    }
+    const auto &samples = boundary.edges[edge_index].samples;
+    for (int first = 0; first < samples.size();) {
+      int representative = samples[first].point_index;
+      bool distinct_vertices = false;
+      int end = first + 1;
+      for (; end < samples.size(); ++end) {
+        const int point = samples[end].point_index;
+        if (positions[point] != positions[representative]) {
+          break;
+        }
+        if (boundary.vertex_ids[point]) {
+          distinct_vertices |= boundary.vertex_ids[representative] != 0 && point != representative;
+          representative = point;
+        }
+      }
+      const bool fully_collapsed = first == 0 && end == samples.size() &&
+                                   surface_uses[edge_index] == 2;
+      if (!distinct_vertices || fully_collapsed) {
+        for (int i = first; i < end; ++i) {
+          const int point = samples[i].point_index;
+          if (point != representative) {
+            if (boundary.vertex_ids[point]) {
+              if (!collapsed_vertices) {
+                collapsed_vertices.emplace(boundary.vertex_ids.size());
+              }
+              collapsed_vertices->join(representative, point);
+              joined_vertices.append(point);
+              joined_vertices.append(representative);
+            }
+            else {
+              aliases.add_new(point, representative);
+            }
+          }
+        }
+      }
+      first = end;
+    }
+  }
+  if (collapsed_vertices) {
+    for (int &point : aliases.values()) {
+      point = collapsed_vertices->find_root(point);
+    }
+    for (const int point : joined_vertices) {
+      const int representative = collapsed_vertices->find_root(point);
+      if (point != representative) {
+        aliases.add_overwrite(point, representative);
+      }
+    }
+  }
+  return aliases;
+}
+
+/** Preserve skinny trim strips whose display samples are distinct but become collinear after
+ * float conversion. Flip an interior diagonal of the same face only when both replacements
+ * have display area and partition the same UV quadrilateral with the original orientation. */
+static bool retessellate_display_slivers(SurfacePreview &preview,
+                                         const Span<float3> positions,
+                                         const Span<int> collapsed)
+{
+  if (collapsed.is_empty()) {
+    return false;
+  }
+  const auto has_area = [&](const int3 points) {
+    return triangle_has_area(positions[points[0]], positions[points[1]], positions[points[2]]);
+  };
+  Map<int64_t, Vector<int>> pending_by_face;
+  for (const int i : collapsed) {
+    pending_by_face.lookup_or_add_default(preview.triangles[i].face_id).append(i);
+  }
+
+  Map<int64_t, Vector<int>> triangles_by_face;
+  for (const int i : preview.triangles.index_range()) {
+    const int64_t face = preview.triangles[i].face_id;
+    if (pending_by_face.contains(face)) {
+      triangles_by_face.lookup_or_add_default(face).append(i);
+    }
+  }
+  const auto edge_key = [](const int a, const int b) { return int2(std::min(a, b), std::max(a, b)); };
+  bool changed = false;
+  for (auto item : pending_by_face.items()) {
+    Vector<int> &pending = item.value;
+    const Vector<int> &triangles = triangles_by_face.lookup(item.key);
+    if (pending.size() == triangles.size()) {
+      continue;
+    }
+    Map<int2, Vector<int, 2>> uses;
+    for (const int index : triangles) {
+      const int3 points = preview.triangles[index].points;
+      for (const int corner : IndexRange(3)) {
+        uses.lookup_or_add_default(edge_key(points[corner], points[(corner + 1) % 3]))
+            .append(index);
+      }
+    }
+    while (!pending.is_empty()) {
+      const int index = pending.pop_last();
+      SurfacePreviewTriangle &sliver = preview.triangles[index];
+      if (has_area(sliver.points)) {
+        continue;
+      }
+      // The longest side spans the middle point of a collinear triangle.
+      int start = 0;
+      double longest = -1;
+      for (const int corner : IndexRange(3)) {
+        const double3 delta = double3(positions[sliver.points[corner]]) -
+                              double3(positions[sliver.points[(corner + 1) % 3]]);
+        const double length = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+        if (length > longest) {
+          longest = length;
+          start = corner;
+        }
+      }
+      const int end = (start + 1) % 3, middle = (start + 2) % 3;
+      const int a = sliver.points[start], b = sliver.points[middle], c = sliver.points[end];
+      const int2 old_diagonal = edge_key(a, c);
+      const Vector<int, 2> &diagonal_uses = uses.lookup(old_diagonal);
+      if (diagonal_uses.size() != 2 || sliver.display_edges[start]) {
+        continue;
+      }
+      const int neighbor = diagonal_uses[0] == index ? diagonal_uses[1] : diagonal_uses[0];
+      SurfacePreviewTriangle &adjacent = preview.triangles[neighbor];
+      int across = 0;
+      while (across < 3 &&
+             !(adjacent.points[across] == c && adjacent.points[(across + 1) % 3] == a))
+      {
+        across++;
+      }
+      if (across == 3 || adjacent.display_edges[across] || !has_area(adjacent.points)) {
+        continue;
+      }
+      const int opposite = (across + 2) % 3, shared = (across + 1) % 3;
+      const int d = adjacent.points[opposite];
+      const int2 new_diagonal = edge_key(b, d);
+      if (uses.contains(new_diagonal) || !has_area(int3(a, d, b)) || !has_area(int3(c, b, d))) {
+        continue;
+      }
+      const double2 uv_a = sliver.parameters[start], uv_b = sliver.parameters[middle];
+      const double2 uv_c = sliver.parameters[end], uv_d = adjacent.parameters[opposite];
+      const int orientation = orient2d(uv_a, uv_c, uv_b);
+      if (uv_a != adjacent.parameters[shared] || uv_c != adjacent.parameters[across] ||
+          orientation == 0 || orient2d(uv_c, uv_a, uv_d) != orientation ||
+          orient2d(uv_a, uv_d, uv_b) != orientation || orient2d(uv_c, uv_b, uv_d) != orientation)
+      {
+        continue;
+      }
+      const int64_t face = sliver.face_id;
+      const auto sliver_edges = sliver.display_edges, adjacent_edges = adjacent.display_edges;
+      sliver = {{a, d, b}, face, {uv_a, uv_d, uv_b},
+                {adjacent_edges[shared], false, sliver_edges[middle]}};
+      adjacent = {{c, b, d}, face, {uv_c, uv_b, uv_d},
+                  {sliver_edges[end], false, adjacent_edges[opposite]}};
+      uses.remove(old_diagonal);
+      uses.add_new(new_diagonal, {index, neighbor});
+      const auto transfer = [&](const int2 key, const int from, const int to) {
+        auto &edge_uses = uses.lookup(key);
+        *std::find(edge_uses.begin(), edge_uses.end(), from) = to;
+      };
+      transfer(edge_key(a, d), neighbor, index);
+      transfer(edge_key(b, c), index, neighbor);
+      for (const int2 key : {edge_key(a, d), edge_key(b, a), edge_key(c, b), edge_key(d, c)}) {
+        for (const int candidate : uses.lookup(key)) {
+          if (!has_area(preview.triangles[candidate].points)) {
+            pending.append(candidate);
+          }
+        }
+      }
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 /** A uniform translation leaves every support derivative and oriented normal unchanged. */
@@ -340,7 +598,9 @@ static bool source_matches_component_translation(const NurbsGeometry &source,
           !std::equal(
               surface.knots_u, surface.knots_u + surface.knots_u_num, old_surface->knots_u) ||
           !std::equal(
-              surface.knots_v, surface.knots_v + surface.knots_v_num, old_surface->knots_v))
+              surface.knots_v, surface.knots_v + surface.knots_v_num, old_surface->knots_v) ||
+          surface.texture_projection != old_surface->texture_projection ||
+          surface_texture_domain(surface) != surface_texture_domain(*old_surface))
       {
         return false;
       }
@@ -369,6 +629,19 @@ static bool source_matches_component_translation(const NurbsGeometry &source,
   }
   return true;
 }
+
+enum class DisplayLayoutReuse {
+  None,
+  Evaluated,
+  Translated,
+};
+
+static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &source,
+                                                            SurfacePreview &&preview,
+                                                            const MeshEvaluation *previous,
+                                                            DisplayLayoutReuse reuse,
+                                                            double evaluation_start,
+                                                            std::string *r_error);
 
 std::optional<MeshEvaluation> translate_mesh_preview(const ReadSnapshot &source,
                                                      const ObjectEvaluation &previous,
@@ -460,19 +733,58 @@ std::optional<MeshEvaluation> translate_mesh_preview(const ReadSnapshot &source,
     result.max_float_position_deviation = std::max(
         result.max_float_position_deviation, std::hypot(difference.x, difference.y, difference.z));
   }
+  const Span<float3> old_positions = display_mesh.vert_positions();
+  const auto rebuild_display = [&]() -> std::optional<MeshEvaluation> {
+    /* Coordinate rounding can weld or separate nearby samples within an edge. Keep the proved
+     * source translation and rebuild just the rounded mesh connectivity. If an entire edge
+     * collapses, let ordinary evaluation choose a new sample layout from the original charts. */
+    for (const EvaluatedBoundaryEdge &edge : preview->boundary.edges) {
+      const int first = edge.samples.first().point_index;
+      const int last = edge.samples.last().point_index;
+      if (first != last && old_positions[first] != old_positions[last] &&
+          positions[first] == positions[last])
+      {
+        return std::nullopt;
+      }
+    }
+    preview->reused_faces = source.geometry().faces.count();
+    return assemble_display_mesh(
+        source, std::move(*preview), &original, DisplayLayoutReuse::Translated, start, nullptr);
+  };
+  result.display_edge_sample_aliases = coincident_display_samples(preview->boundary, positions);
+  if (result.display_edge_sample_aliases.size() != original.display_edge_sample_aliases.size()) {
+    return rebuild_display();
+  }
+  for (const auto alias : result.display_edge_sample_aliases.items()) {
+    if (original.display_edge_sample_aliases.lookup_default(alias.key, -1) != alias.value) {
+      return rebuild_display();
+    }
+  }
   /* Translation at large coordinates can collapse or recover float triangles. Retain the
    * cached connectivity only when the complete visibility map stays identical. */
   int displayed = 0;
   for (const int i : preview->triangles.index_range()) {
     const int3 triangle = preview->triangles[i].points;
-    const bool visible = display_triangle_has_area(
+    const bool visible = triangle_has_area(
         positions[triangle.x], positions[triangle.y], positions[triangle.z]);
+    if (!visible && triangle_has_distinct_points(positions, triangle) !=
+                        triangle_has_distinct_points(old_positions, triangle))
+    {
+      return std::nullopt;
+    }
     const bool was_visible = displayed < result.mesh_to_preview_triangle.size() &&
                              result.mesh_to_preview_triangle[displayed] == i;
     if (visible != was_visible) {
-      return std::nullopt;
+      const bool retained_sliver = was_visible &&
+                                   triangle_has_distinct_points(positions, triangle) &&
+                                   !triangle_has_area(old_positions[triangle.x],
+                                                      old_positions[triangle.y],
+                                                      old_positions[triangle.z]);
+      if (!retained_sliver) {
+        return std::nullopt;
+      }
     }
-    displayed += visible;
+    displayed += was_visible;
   }
   result.mesh.reset(BKE_mesh_copy_for_eval(display_mesh));
   /* The object evaluator attaches its current material slots after this derived evaluation. */
@@ -524,6 +836,7 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
     result.skipped_degenerate_float_triangles = cached.skipped_degenerate_float_triangles;
     result.max_float_position_deviation = cached.max_float_position_deviation;
     result.skipped_repeated_point_segments = cached.skipped_repeated_point_segments;
+    result.display_edge_sample_aliases = cached.display_edge_sample_aliases;
     result.undefined_normal_corners = cached.undefined_normal_corners;
     result.reused_tessellation = result.reused_normals = result.reused_evaluation = true;
     result.is_translation_preview = cached.is_translation_preview;
@@ -536,15 +849,6 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
                     int(result.preview->triangles.size()));
     return result;
   }
-  double position_ms = 0.0, triangle_filter_ms = 0.0, edge_build_ms = 0.0;
-  double mesh_build_ms = 0.0, normal_ms = 0.0;
-  int normal_evaluations = 0;
-  auto fail = [&](const char *message) -> std::optional<MeshEvaluation> {
-    if (r_error != nullptr) {
-      *r_error = message;
-    }
-    return std::nullopt;
-  };
   bool reused = false;
   auto preview = previous && previous->result ?
                      refresh_surface_preview(source.geometry(),
@@ -561,18 +865,41 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
                     r_error ? r_error->c_str() : "no diagnostic");
     return std::nullopt;
   }
-  if (preview->triangles.size() > std::numeric_limits<int>::max() / 3) {
+  const MeshEvaluation *cached = previous && previous->result ? &*previous->result : nullptr;
+  return assemble_display_mesh(source,
+                               std::move(*preview),
+                               cached,
+                               reused ? DisplayLayoutReuse::Evaluated : DisplayLayoutReuse::None,
+                               evaluation_start,
+                               r_error);
+}
+
+static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &source,
+                                                            SurfacePreview &&preview,
+                                                            const MeshEvaluation *previous,
+                                                            DisplayLayoutReuse reuse,
+                                                            double evaluation_start,
+                                                            std::string *r_error)
+{
+  const bool transported = reuse == DisplayLayoutReuse::Translated;
+  bool reused = reuse != DisplayLayoutReuse::None;
+  double position_ms = 0.0, triangle_filter_ms = 0.0, edge_build_ms = 0.0;
+  double mesh_build_ms = 0.0, normal_ms = 0.0;
+  int normal_evaluations = 0;
+  auto fail = [&](const char *message) -> std::optional<MeshEvaluation> {
+    if (r_error != nullptr) {
+      *r_error = message;
+    }
+    return std::nullopt;
+  };
+  if (preview.triangles.size() > std::numeric_limits<int>::max() / 3) {
     return fail("NURBS display mesh exceeds the corner index range");
   }
-  MeshEvaluation result{source,
-                        std::make_shared<const SurfacePreview>(std::move(*preview)),
-                        nullptr,
-                        {}};
-  result.reused_tessellation = reused;
-  Array<float3> positions(result.preview->points_num());
+  Array<float3> positions(preview.points_num());
+  double max_float_position_deviation = 0.0;
   const double position_start = BLI_time_now_seconds();
   for (const int i : positions.index_range()) {
-    const double3 position = result.preview->position(i);
+    const double3 position = preview.position(i);
     for (const int axis : IndexRange(3)) {
       if (!std::isfinite(position[axis]) ||
           std::abs(position[axis]) > std::numeric_limits<float>::max())
@@ -582,36 +909,77 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
       positions[i][axis] = float(position[axis]);
     }
     const double3 difference = position - double3(positions[i]);
-    result.max_float_position_deviation = std::max(
-        result.max_float_position_deviation, std::hypot(difference.x, difference.y, difference.z));
+    max_float_position_deviation = std::max(
+        max_float_position_deviation, std::hypot(difference.x, difference.y, difference.z));
   }
   position_ms = (BLI_time_now_seconds() - position_start) * 1000.0;
   const double triangle_filter_start = BLI_time_now_seconds();
-  for (const int i : result.preview->triangles.index_range()) {
-    const int3 triangle = result.preview->triangles[i].points;
-    if (display_triangle_has_area(
-            positions[triangle.x], positions[triangle.y], positions[triangle.z]))
-    {
-      result.mesh_to_preview_triangle.append(i);
+  const auto visible = [&](const int index) {
+    const int3 points = preview.triangles[index].points;
+    return triangle_has_area(positions[points[0]], positions[points[1]], positions[points[2]]);
+  };
+  Vector<int> display_triangles, collapsed;
+  for (const int i : preview.triangles.index_range()) {
+    if (visible(i)) {
+      display_triangles.append(i);
     }
     else {
-      result.skipped_degenerate_float_triangles++;
+      collapsed.append(i);
     }
   }
+  const bool retessellated = retessellate_display_slivers(preview, positions, collapsed);
+  if (retessellated) {
+    reused = false;
+    for (const int i : collapsed) {
+      if (visible(i)) {
+        display_triangles.append(i);
+      }
+    }
+    std::sort(display_triangles.begin(), display_triangles.end());
+  }
+  auto aliases = coincident_display_samples(preview.boundary, positions);
+  if (transported) {
+    /* Losing a whole native face may require different samples on the exact source. Keep
+     * the original fallback for that situation, even if other components are still visible. */
+    Set<int64_t> visible_faces;
+    for (const int triangle : display_triangles) {
+      visible_faces.add(preview.triangles[triangle].face_id);
+    }
+    for (const int triangle : previous->mesh_to_preview_triangle) {
+      if (!visible_faces.contains(previous->preview->triangles[triangle].face_id)) {
+        return std::nullopt;
+      }
+    }
+  }
+  retain_connected_slivers(preview, positions, aliases, collapsed, display_triangles);
+  MeshEvaluation result{source,
+                        std::make_shared<const SurfacePreview>(std::move(preview)),
+                        nullptr,
+                        std::move(display_triangles)};
+  result.reused_tessellation = reused || transported;
+  result.is_translation_preview = transported;
+  result.max_float_position_deviation = max_float_position_deviation;
+  result.skipped_degenerate_float_triangles = result.preview->triangles.size() -
+                                              result.mesh_to_preview_triangle.size();
   triangle_filter_ms = (BLI_time_now_seconds() - triangle_filter_start) * 1000.0;
   const double edge_build_start = BLI_time_now_seconds();
+  result.display_edge_sample_aliases = std::move(aliases);
+  const bool has_aliases = !result.display_edge_sample_aliases.is_empty();
+  const auto display_point = [&](const int point) {
+    return has_aliases ? result.display_edge_sample_aliases.lookup_default(point, point) : point;
+  };
   Vector<int2> edges;
   Set<int2> edge_keys;
   for (const EvaluatedBoundaryEdge &edge : result.preview->boundary.edges) {
     for (const int i : IndexRange(edge.samples.size() - 1)) {
-      const int a = edge.samples[i].point_index, b = edge.samples[i + 1].point_index;
+      const int a = display_point(edge.samples[i].point_index);
+      const int b = display_point(edge.samples[i + 1].point_index);
       if (a == b) {
         result.skipped_repeated_point_segments++;
         continue;
       }
-      /* Deduplication is by derived indices, not coordinates. Coincident source vertices remain
-       * distinct indices. Separate source edges with the same sampled interval retain their own
-       * identities/parameters in the preview, independently of this display edge representation.
+      /* Deduplicate by derived indices. Native edges retain their own identities and parameters
+       * in the preview, including when a shared surface edge collapses to one display point.
        */
       if (edge_keys.add(int2(std::min(a, b), std::max(a, b)))) {
         edges.append({a, b});
@@ -650,36 +1018,61 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
       surfaces.add_new(surface.id, &surface);
     }
     Array<float3> normals(mesh.corners_num, float3(0));
-    const MeshEvaluation *previous_result = previous && previous->result ? &*previous->result :
-                                                                           nullptr;
-    const bool same_display_triangles = previous_result &&
-                                        previous_result->mesh_to_preview_triangle.size() ==
+    const bool same_display_triangles = previous &&
+                                        previous->mesh_to_preview_triangle.size() ==
                                             result.mesh_to_preview_triangle.size() &&
                                         std::equal(
-                                            previous_result->mesh_to_preview_triangle.begin(),
-                                            previous_result->mesh_to_preview_triangle.end(),
+                                            previous->mesh_to_preview_triangle.begin(),
+                                            previous->mesh_to_preview_triangle.end(),
                                             result.mesh_to_preview_triangle.begin());
     const char *normal_reuse_reason = nullptr;
-    const bool support_translation =
-        previous_result && same_display_triangles &&
-                previous_result->corner_normals.size() == mesh.corners_num ?
-            supports_differ_only_by_translation(
-                source.geometry(), previous_result->source.geometry(), &normal_reuse_reason) :
-            false;
-    const bool reuse_normals = reused && same_display_triangles && previous_result &&
-                               previous_result->corner_normals.size() == mesh.corners_num &&
+    const bool support_translation = transported ||
+                                     (previous && same_display_triangles &&
+                                      previous->corner_normals.size() == mesh.corners_num &&
+                                      supports_differ_only_by_translation(source.geometry(),
+                                                                          previous->source.geometry(),
+                                                                          &normal_reuse_reason));
+    const bool reuse_normals = reused && same_display_triangles && previous &&
+                               previous->corner_normals.size() == mesh.corners_num &&
                                support_translation;
-    Array<uint8_t> reuse_triangle_normals(faces_num, 0);
-    if (!reuse_normals && reused && same_display_triangles && previous_result &&
-        previous_result->preview && previous_result->undefined_normal_corners == 0 &&
-        previous_result->corner_normals.size() == mesh.corners_num)
+    Array<int> prior_normal_triangle(faces_num, -1);
+    if (transported && !reuse_normals) {
+      /* Matching triangles keep the original source normals, even when a differently rounded
+       * neighbor enters or leaves the float mesh. A flipped display diagonal has new knot-side
+       * choices and must use ordinary source evaluation for its corners. */
+      int old = 0;
+      for (const int i : result.mesh_to_preview_triangle.index_range()) {
+        const int current = result.mesh_to_preview_triangle[i];
+        while (old < previous->mesh_to_preview_triangle.size() &&
+               previous->mesh_to_preview_triangle[old] < current)
+        {
+          old++;
+        }
+        if (old == previous->mesh_to_preview_triangle.size()) {
+          break;
+        }
+        if (previous->mesh_to_preview_triangle[old] != current) {
+          continue;
+        }
+        const auto &triangle = result.preview->triangles[current];
+        const auto &original = previous->preview->triangles[current];
+        if (triangle.points == original.points &&
+            std::equal(triangle.parameters, triangle.parameters + 3, original.parameters))
+        {
+          prior_normal_triangle[i] = old;
+        }
+      }
+    }
+    else if (!reuse_normals && reused && same_display_triangles && previous &&
+        previous->preview && previous->undefined_normal_corners == 0 &&
+        previous->corner_normals.size() == mesh.corners_num)
     {
       Map<int64_t, const NurbsTopologyFace *> previous_faces;
       Map<int64_t, const NurbsSurfaceGeometry *> previous_surfaces;
-      for (const NurbsTopologyFace &face : previous_result->source.geometry().faces) {
+      for (const NurbsTopologyFace &face : previous->source.geometry().faces) {
         previous_faces.add_new(face.id, &face);
       }
-      for (const NurbsSurfaceGeometry &surface : previous_result->source.geometry().surfaces) {
+      for (const NurbsSurfaceGeometry &surface : previous->source.geometry().surfaces) {
         previous_surfaces.add_new(surface.id, &surface);
       }
       Set<int64_t> unchanged_faces;
@@ -697,31 +1090,34 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
       }
       for (const int i : result.mesh_to_preview_triangle.index_range()) {
         const int current_index = result.mesh_to_preview_triangle[i];
-        const int previous_index = previous_result->mesh_to_preview_triangle[i];
+        const int previous_index = previous->mesh_to_preview_triangle[i];
         const SurfacePreviewTriangle &current = result.preview->triangles[current_index];
-        const SurfacePreviewTriangle &old = previous_result->preview->triangles[previous_index];
+        const SurfacePreviewTriangle &old = previous->preview->triangles[previous_index];
         if (current.face_id == old.face_id && unchanged_faces.contains(current.face_id) &&
             std::equal(current.parameters,
                        current.parameters + 3,
                        old.parameters,
                        [](const double2 &a, const double2 &b) { return a == b; }))
         {
-          reuse_triangle_normals[i] = 1;
+          prior_normal_triangle[i] = i;
         }
       }
     }
-    const int reused_normal_triangles = std::count(
-        reuse_triangle_normals.begin(), reuse_triangle_normals.end(), uint8_t(1));
-    if (!reused) {
+    const int reused_normal_triangles = faces_num - int(std::count(
+        prior_normal_triangle.begin(), prior_normal_triangle.end(), -1));
+    if (transported) {
+      normal_reuse_reason = "float connectivity changed during translation";
+    }
+    else if (!reused) {
       normal_reuse_reason = "preview layout was rebuilt";
     }
     else if (!same_display_triangles) {
       normal_reuse_reason = "display triangle map changed";
     }
-    else if (!previous_result) {
+    else if (!previous) {
       normal_reuse_reason = "no previous object evaluation";
     }
-    else if (previous_result->corner_normals.size() != mesh.corners_num) {
+    else if (previous->corner_normals.size() != mesh.corners_num) {
       normal_reuse_reason = "previous normal array size changed";
     }
     result.reused_normals = reuse_normals;
@@ -739,16 +1135,16 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
       NURBS_DEBUG_LOG("normal cache not reused: %s", normal_reuse_reason);
     }
     if (reuse_normals) {
-      std::copy(previous_result->corner_normals.begin(),
-                previous_result->corner_normals.end(),
+      std::copy(previous->corner_normals.begin(),
+                previous->corner_normals.end(),
                 normals.begin());
-      result.undefined_normal_corners = previous_result->undefined_normal_corners;
+      result.undefined_normal_corners = previous->undefined_normal_corners;
     }
     Map<int64_t, Vector<int>> face_triangles;
     for (const int i : result.mesh_to_preview_triangle.index_range()) {
       const auto &triangle = result.preview->triangles[result.mesh_to_preview_triangle[i]];
       for (const int j : IndexRange(3)) {
-        corner_verts[i * 3 + j] = triangle.points[j];
+        corner_verts[i * 3 + j] = display_point(triangle.points[j]);
       }
       if (!reuse_normals) {
         face_triangles.lookup_or_add_default(triangle.face_id).append(i);
@@ -764,9 +1160,9 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
         Vector<int> triangles_to_evaluate;
         triangles_to_evaluate.reserve(triangles->size());
         for (const int i : *triangles) {
-          if (reuse_triangle_normals[i]) {
+          if (const int prior = prior_normal_triangle[i]; prior >= 0) {
             for (const int corner : IndexRange(3)) {
-              normals[i * 3 + corner] = previous_result->corner_normals[i * 3 + corner];
+              normals[i * 3 + corner] = previous->corner_normals[prior * 3 + corner];
             }
           }
           else {
@@ -845,13 +1241,48 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
                                                                   AttrDomain::Face);
     auto sharp_faces = attributes.lookup_or_add_for_write_span<bool>("sharp_face",
                                                                      AttrDomain::Face);
+    constexpr StringRefNull uv_name = "UVMap";
+    auto uv_map = attributes.lookup_or_add_for_write_only_span<float2>(uv_name,
+                                                                      AttrDomain::Corner);
+    struct FaceAppearance {
+      int material_index;
+      NurbsTextureProjection projection;
+      double2 minimum;
+      double2 extent;
+    };
+    Map<int64_t, FaceAppearance> appearance;
+    for (const NurbsTopologyFace &face : source.geometry().faces) {
+      const NurbsSurfaceGeometry &surface = *surfaces.lookup(face.surface_id);
+      const auto [minimum, maximum] = surface_texture_domain(surface);
+      appearance.add_new(face.id,
+                         {face.material_index, surface.texture_projection, minimum, maximum - minimum});
+    }
     for (const int i : result.mesh_to_preview_triangle.index_range()) {
       const auto &triangle = result.preview->triangles[result.mesh_to_preview_triangle[i]];
-      materials.span[i] = index->face(triangle.face_id)->material_index;
+      const FaceAppearance &face = appearance.lookup(triangle.face_id);
+      materials.span[i] = face.material_index;
       sharp_faces.span[i] = false;
+      /* The same position can have separate coordinates at a shared edge or a collapsed pole.
+       * Normalize in the support's full domain so a new trim does not stretch the texture. */
+      const double2 interior = face.projection == NURBS_TEXTURE_SUPPORT ?
+                                   double2(0) :
+                                   (triangle.parameters[0] + triangle.parameters[1] +
+                                    triangle.parameters[2]) / 3.0;
+      for (const int corner : IndexRange(3)) {
+        const double2 parameter = triangle.parameters[corner];
+        const double2 uv = face.projection == NURBS_TEXTURE_SUPPORT ?
+                              parameter :
+                              surface_texture_parameter(face.projection, parameter, interior);
+        const double2 local = uv - face.minimum;
+        uv_map.span[i * 3 + corner] = {float(local.x / face.extent.x),
+                                       float(local.y / face.extent.y)};
+      }
     }
     materials.finish();
     sharp_faces.finish();
+    uv_map.finish();
+    mesh.uv_maps_active_set(uv_name);
+    mesh.uv_maps_default_set(uv_name);
     mesh_calc_edges(mesh, true, false);
     if (result.undefined_normal_corners == 0) {
       /* Blender's free corner normals accept these already normalized source vectors directly.
@@ -893,7 +1324,7 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
       "%.3f edges, %.3f mesh build, %.3f normals; %d faces, %d boundaries, %d preview "
       "points, %d triangles, %d display triangles, %d source normal evaluations, normals "
       "%s, %d degenerate triangles",
-      reused ? "cache hit" : "cache miss",
+      transported ? "transported layout" : reused ? "cache hit" : "cache miss",
       (BLI_time_now_seconds() - evaluation_start) * 1000.0,
       (mesh_build_start - evaluation_start) * 1000.0,
       position_ms,

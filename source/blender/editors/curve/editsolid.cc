@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <numbers>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -22,7 +23,9 @@
 #include "DNA_workspace_types.h"
 
 #include "BLI_bit_vector.hh"
+#include "BLI_kdopbvh.hh"
 #include "BLI_listbase_iterator.hh"
+#include "BLI_math_geom.h"
 #include "BLI_math_matrix.h"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.h"
@@ -60,6 +63,9 @@
 #include "RNA_access.hh"
 #include "RNA_define.hh"
 
+#include "SOL_parameter_curves.hh"
+#include "SOL_spline.hh"
+
 #include "WM_api.hh"
 #include "WM_toolsystem.hh"
 #include "WM_types.hh"
@@ -71,15 +77,42 @@ namespace ed::solid_editor {
 
 constexpr float solid_bevel_mouse_pixel_margin = 5.0f;
 
+struct AppearanceBackup {
+  BMEditMesh *edit;
+  std::string active_uv;
+  std::string render_uv;
+
+  explicit AppearanceBackup(const Mesh &mesh)
+      : edit(BKE_editmesh_copy(mesh.runtime->edit_mesh.get())),
+        active_uv(mesh.active_uv_map_name()),
+        render_uv(mesh.default_uv_map_name())
+  {
+    BKE_editmesh_looptris_calc(edit);
+  }
+
+  ~AppearanceBackup()
+  {
+    BKE_editmesh_free_data(edit);
+    MEM_delete(edit);
+  }
+};
+
+static bool has_appearance(const Mesh &mesh)
+{
+  const BMEditMesh *edit = mesh.runtime->edit_mesh.get();
+  return edit && (mesh.totcol > 1 ||
+                  CustomData_has_layer(&edit->bm->ldata, CD_PROP_FLOAT2));
+}
+
 bool edit_poll(bContext *C)
 {
   const Object *object = CTX_data_edit_object(C);
   return object && object->type == OB_MESH && id_cast<const Mesh *>(object->data)->solid_storage;
 }
 
-/* A partial rigid drag is safe only when no edge, face or analytic support
- * straddles the selected and stationary portions of the source. */
-static bool isolated_selection(const bke::solid_host::Snapshot &source)
+/* A rigid preview must move every vertex of the selected connected pieces.
+ * Shared analytic supports need extra handling when the source is committed. */
+static bool complete_components(const bke::solid_host::Snapshot &source, bool &shared_support)
 {
   const auto &m = *source.model;
   const std::unordered_set<solid::Id> vertices(source.selection.vertices.begin(),
@@ -87,14 +120,15 @@ static bool isolated_selection(const bke::solid_host::Snapshot &source)
   if (vertices.empty())
     return false;
   std::unordered_map<solid::Id, bool> edges, curves, surfaces;
-  auto assign = [](auto &map, solid::Id id, bool moving) {
+  auto record_use = [&](auto &map, solid::Id id, bool moving) {
     const auto [it, inserted] = map.emplace(id, moving);
-    return inserted || it->second == moving;
+    shared_support |= !inserted && it->second != moving;
   };
   for (const auto &e : m.edges) {
     const bool moving = vertices.contains(e.vertices[0]);
-    if (moving != vertices.contains(e.vertices[1]) || !assign(curves, e.curve, moving))
+    if (moving != vertices.contains(e.vertices[1]))
       return false;
+    record_use(curves, e.curve, moving);
     edges[e.id] = moving;
   }
   for (const auto &f : m.faces) {
@@ -105,16 +139,16 @@ static bool isolated_selection(const bke::solid_host::Snapshot &source)
       return std::all_of(
           loop.begin(), loop.end(), [&](const auto &use) { return edges.at(use.edge) == moving; });
     };
-    if (!same(f.outer) || !std::all_of(f.holes.begin(), f.holes.end(), same) ||
-        !assign(surfaces, f.surface, moving))
+    if (!same(f.outer) || !std::all_of(f.holes.begin(), f.holes.end(), same))
       return false;
+    record_use(surfaces, f.surface, moving);
   }
   for (const auto &surface : m.surfaces) {
     if (!surfaces.contains(surface.id))
       continue;
     for (solid::Id curve : {surface.curve, surface.other_curve})
       if (curve && (!curves.contains(curve) || curves.at(curve) != surfaces.at(surface.id)))
-        return false;
+        shared_support = true;
   }
   return true;
 }
@@ -122,8 +156,12 @@ static bool isolated_selection(const bke::solid_host::Snapshot &source)
 Session::Session(Object &object, bke::solid_host::Snapshot source)
     : object_(&object), source_(std::move(source)), revision_(source_.revision)
 {
-  rigid_selection_ = source_.selection.vertices.size() == source_.model->vertices.size() ||
-                     isolated_selection(source_);
+  bool shared_support = false;
+  const bool complete = source_.selection.vertices.size() == source_.model->vertices.size() ||
+                        complete_components(source_, shared_support);
+  /* Stored spline and trim geometry can copy a shared support on translation. */
+  shared_translation_only_ = complete && shared_support && !solid::validate(*source_.model);
+  rigid_selection_ = complete && (!shared_support || shared_translation_only_);
   if (!rigid_selection_ && source_.selection.mode == 4) {
     const auto &model = *source_.model;
     const auto walls = solid::extrusion_cap_wall_surfaces(model, source_.selection);
@@ -258,6 +296,799 @@ static bool update_display_vertices(Mesh &mesh,
   return true;
 }
 
+/* Invert the affine frame of conic sweeps so a new sample of the actual surface
+ * interpolates between old angular and axial coordinates rather than their chords. */
+struct CylinderUVChart {
+  solid::Vec3 origin;
+  std::array<solid::Vec3, 3> inverse;
+  double radius, height;
+
+  static std::optional<CylinderUVChart> from_face(const solid::Model &model,
+                                                  const solid::Face &face)
+  {
+    const solid::Surface &surface = *solid::surface(model, face.surface);
+    solid::Vec3 origin = surface.origin, u = surface.u, v = surface.v, w = surface.w;
+    if (surface.kind == solid::SurfaceKind::Extrusion) {
+      const solid::Curve &curve = *solid::curve(model, surface.curve);
+      if (curve.kind != solid::CurveKind::Conic) {
+        return {};
+      }
+      origin = curve.origin;
+      u = curve.u;
+      v = curve.v;
+      w = surface.u;
+    }
+    else if (surface.kind != solid::SurfaceKind::Cylinder) {
+      return {};
+    }
+    const solid::Vec3 x = cross(v, w), y = cross(w, u), z = cross(u, v);
+    const double determinant = dot(u, x);
+    if (determinant == 0 || !std::isfinite(determinant)) {
+      return {};
+    }
+    const double radius = std::sqrt(length(u) * length(v)), height = length(w);
+    if (!(radius > 0 && height > 0 && std::isfinite(radius) && std::isfinite(height))) {
+      return {};
+    }
+    return CylinderUVChart{
+        origin, {x / determinant, y / determinant, z / determinant}, radius, height};
+  }
+
+  float3 project(const float3 &point) const
+  {
+    const solid::Vec3 p = solid::Vec3{point.x, point.y, point.z} - origin;
+    return {float(radius * std::atan2(dot(p, inverse[1]), dot(p, inverse[0]))),
+            float(height * dot(p, inverse[2])),
+            0.0f};
+  }
+
+  double period() const
+  {
+    return 2 * std::numbers::pi * radius;
+  }
+};
+
+struct FaceAppearance {
+  struct SourceCoordinates {
+    solid::Vec3 origin;
+    std::array<solid::Vec3, 3> inverse_rows;
+  };
+
+  solid::Id source;
+  bool inherit_uv = true;
+  std::optional<SourceCoordinates> source_coordinates = std::nullopt;
+  /** Signed source axes in a recharted spherical support, numbered from one. */
+  std::optional<std::array<int, 3>> sphere_axes = std::nullopt;
+  bool new_face = false;
+
+  float3 source_point(const float3 &point) const
+  {
+    if (!source_coordinates) {
+      return point;
+    }
+    const auto &transform = *source_coordinates;
+    const auto &axes = transform.inverse_rows;
+    const solid::Vec3 p{point.x, point.y, point.z};
+    const solid::Vec3 q = p - transform.origin;
+    return float3(
+        solid::dot(q, axes[0]), solid::dot(q, axes[1]), solid::dot(q, axes[2]));
+  }
+};
+
+static std::unordered_map<solid::Id, FaceAppearance> appearance_faces(
+    const solid::Model &source,
+    const solid::Model &result,
+    const FaceOrigins *origins,
+    std::span<const solid::EditedFaceSource> edited_faces)
+{
+  std::unordered_map<solid::Id, FaceAppearance> faces;
+  if (origins) {
+    for (const auto &[face, origin] : *origins) {
+      faces.emplace(face, FaceAppearance{origin});
+    }
+    return faces;
+  }
+  const solid::IdIndex<solid::Face> source_faces(source.faces), result_faces(result.faces);
+  const solid::IdIndex<solid::Surface> source_surfaces(source.surfaces),
+      result_surfaces(result.surfaces);
+  const solid::IdIndex<solid::Curve> source_curves(source.curves), result_curves(result.curves);
+  const auto same_curve = [&](solid::Id id) {
+    return id == 0 || (source_curves.contains(id) && result_curves.contains(id) &&
+                       *source_curves.at(id) == *result_curves.at(id));
+  };
+  for (const solid::Face &face : result.faces) {
+    if (!source_faces.contains(face.id)) {
+      continue;
+    }
+    const solid::Surface &before = *source_surfaces.at(source_faces.at(face.id)->surface);
+    const solid::Surface &after = *result_surfaces.at(face.surface);
+    const bool same_support = before == after && same_curve(before.curve) &&
+                              same_curve(before.other_curve);
+    faces.emplace(face.id, FaceAppearance{face.id, same_support});
+  }
+  for (const solid::EditedFaceSource &face : edited_faces) {
+    if (!source_faces.contains(face.source) || !result_faces.contains(face.face)) {
+      continue;
+    }
+    FaceAppearance mapping{face.source, false};
+    mapping.new_face = face.face != face.source;
+    if (face.placement) {
+      const auto &[a, b, c] = face.placement->columns;
+      const solid::Vec3 x = solid::cross(b, c);
+      const double determinant = solid::dot(a, x);
+      if (determinant != 0 && std::isfinite(determinant)) {
+        mapping.inherit_uv = true;
+        mapping.source_coordinates = FaceAppearance::SourceCoordinates{
+            face.placement->translation,
+            {x / determinant, solid::cross(c, a) / determinant, solid::cross(a, b) / determinant}};
+      }
+    }
+    faces.insert_or_assign(face.face, mapping);
+  }
+  return faces;
+}
+
+struct AppearanceChart {
+  double u_origin = 0, v_origin = 0;
+  double u_span = 1, v_span = 1;
+  double period = 0;
+
+  static std::optional<AppearanceChart> for_surface(const solid::Surface &surface)
+  {
+    if (surface.kind == solid::SurfaceKind::Sphere || surface.kind == solid::SurfaceKind::Cone) {
+      return AppearanceChart{0, 0, 1, 1, 2 * std::numbers::pi};
+    }
+    if (surface.kind == solid::SurfaceKind::BSpline && surface.spline) {
+      if (const auto domain = solid::spline_domain(*surface.spline)) {
+        const auto &[u, v] = *domain;
+        const double width = u.max - u.min, height = v.max - v.min;
+        if (width > 0 && height > 0 && std::isfinite(width) && std::isfinite(height)) {
+          return AppearanceChart{u.min, v.min, width, height, 0};
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  float3 project(const std::array<double, 2> &uv) const
+  {
+    const double u = (uv[0] - u_origin) / u_span;
+    return float3(period > 0 ? std::remainder(u, period) : u, (uv[1] - v_origin) / v_span, 0);
+  }
+};
+
+/* The edit mesh may have been saved by an earlier build or reordered since
+ * tessellation. Use the cached chart only after matching the physical face and
+ * every current polygon corner to its sample. Match the cyclic loop order even
+ * when BMesh starts its loop at a different corner. */
+static std::optional<size_t> match_polygon_samples(const BMFace &face,
+                                                   const solid::DisplayMesh &samples,
+                                                   size_t polygon)
+{
+  if (polygon >= samples.polygons.size() || samples.polygons[polygon].size() != size_t(face.len)) {
+    return std::nullopt;
+  }
+  const std::vector<int> &vertices = samples.polygons[polygon];
+  const auto matches_corner = [&](const BMLoop &loop, size_t index) {
+    const solid::Vec3 p = samples.positions[vertices[index]];
+    return float3(loop.v->co) == float3(p.x, p.y, p.z);
+  };
+  const BMLoop *first = BM_FACE_FIRST_LOOP(&face);
+  std::optional<size_t> match;
+  for (size_t i = 0; i < vertices.size(); ++i) {
+    if (!matches_corner(*first, i)) {
+      continue;
+    }
+    const BMLoop *loop = first->next;
+    size_t steps = 1;
+    for (; steps < vertices.size(); ++steps, loop = loop->next) {
+      if (!matches_corner(*loop, (i + steps) % vertices.size())) {
+        break;
+      }
+    }
+    if (steps == vertices.size()) {
+      if (match) {
+        return std::nullopt;
+      }
+      match = i;
+    }
+  }
+  return match;
+}
+
+static std::optional<std::array<int, 3>> sphere_chart_axes(const solid::Surface &before,
+                                                         const solid::Surface &after)
+{
+  if (before.kind != solid::SurfaceKind::Sphere || after.kind != solid::SurfaceKind::Sphere ||
+      before.origin != after.origin)
+  {
+    return {};
+  }
+  const std::array original_axes{before.u, before.v, before.w};
+  const std::array new_axes{after.u, after.v, after.w};
+  std::array<int, 3> result{};
+  for (int i = 0; i < 3; ++i) {
+    for (int j = 0; j < 3; ++j) {
+      if (original_axes[i] == new_axes[j]) {
+        result[i] = j + 1;
+        break;
+      }
+      if (original_axes[i] == new_axes[j] * -1) {
+        result[i] = -(j + 1);
+        break;
+      }
+    }
+    if (!result[i]) {
+      return {};
+    }
+  }
+  return result;
+}
+
+static solid::Vec3 sphere_direction(const std::array<double, 2> &uv,
+                                    const std::array<int, 3> &axes)
+{
+  const double radial = std::cos(uv[1]);
+  const solid::Vec3 current{radial * std::cos(uv[0]),
+                           radial * std::sin(uv[0]),
+                           std::sin(uv[1])};
+  solid::Vec3 original;
+  for (int i = 0; i < 3; ++i) {
+    const int axis = axes[i];
+    original[i] = current[std::abs(axis) - 1] * (axis > 0 ? 1 : -1);
+  }
+  return original;
+}
+
+struct SphericalTextureMap {
+  int polar_axis;
+  double2 origin, value, u_rate, v_rate;
+  double error;
+
+  static std::optional<double2> parameter(solid::Vec3 q, const int polar_axis)
+  {
+    const double x = q[(polar_axis + 1) % 3];
+    const double y = q[(polar_axis + 2) % 3];
+    const double radial = std::hypot(x, y);
+    if (radial <= 64 * std::numeric_limits<double>::epsilon()) {
+      return {};
+    }
+    return double2(std::atan2(y, x), std::atan2(q[polar_axis], radial));
+  }
+
+  double2 evaluate(const double2 uv) const
+  {
+    const double2 offset = uv - origin;
+    return value + u_rate * offset.x + v_rate * offset.y;
+  }
+};
+
+/* A painted angular UV map can be affine in a different spherical chart
+ * than the current trim. Verify the affine map against the original loops.
+ * Arbitrary painted data continues to use the source triangles. */
+static std::optional<SphericalTextureMap> fit_spherical_texture(
+    const std::vector<std::pair<solid::Vec3, double2>> &samples)
+{
+  std::optional<SphericalTextureMap> best;
+  for (int axis = 0; axis < 3; ++axis) {
+    std::vector<std::pair<double2, double2>> values;
+    values.reserve(samples.size());
+    double scale = 1;
+    for (const auto &[direction, uv] : samples) {
+      if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) {
+        return {};
+      }
+      if (const auto parameter = SphericalTextureMap::parameter(direction, axis)) {
+        values.emplace_back(*parameter, uv);
+        scale = std::max({scale, std::abs(uv.x), std::abs(uv.y)});
+      }
+    }
+    if (values.size() < 4) {
+      continue;
+    }
+    const auto &[origin, value] = values.front();
+    const auto delta = [&](const auto &pair) { return pair.first - origin; };
+    const auto first = std::ranges::max_element(values, {}, [&](const auto &pair) {
+      return math::length_squared(delta(pair));
+    });
+    const double2 a = delta(*first);
+    const auto area = [&](const auto &pair) {
+      const double2 b = delta(pair);
+      return a.x * b.y - a.y * b.x;
+    };
+    const auto second = std::ranges::max_element(values, {}, [&](const auto &pair) {
+      return std::abs(area(pair));
+    });
+    const double determinant = area(*second);
+    if (std::abs(determinant) <= 1e-10) {
+      continue;
+    }
+    const double2 b = delta(*second);
+    const double2 da = first->second - value, db = second->second - value;
+    SphericalTextureMap candidate{axis,
+                                  origin,
+                                  value,
+                                  (da * b.y - db * a.y) / determinant,
+                                  (db * a.x - da * b.x) / determinant,
+                                  0};
+    for (const auto &[parameter, uv] : values) {
+      const double2 offset = candidate.evaluate(parameter) - uv;
+      candidate.error = std::max({candidate.error, std::abs(offset.x), std::abs(offset.y)});
+    }
+    if (candidate.error <= 6e-6 * scale && (!best || candidate.error < best->error)) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+/* Appearance lives on the editable display mesh. Sample only the original face
+ * identified by native topology or editing ancestry, including on shared supports. */
+static void transfer_appearance(const BMEditMesh &edit,
+                                StringRef active_uv,
+                                StringRef render_uv,
+                                bke::solid_host::Snapshot &source_snapshot,
+                                const solid::Model &result_model,
+                                const FaceOrigins *origins,
+                                std::span<const solid::EditedFaceSource> edited_faces,
+                                const solid::DisplayMesh &samples,
+                                Mesh &result)
+{
+  BMesh &bm = *edit.bm;
+  const solid::Model &source_model = *source_snapshot.model;
+  const int uv_count = CustomData_number_of_layers(&bm.ldata, CD_PROP_FLOAT2);
+  auto mappings = appearance_faces(source_model, result_model, origins, edited_faces);
+  const int patch_offset = CustomData_get_offset_named(
+      &bm.pdata, CD_PROP_INT32_2D, ".solid_face_patch_id");
+  const int id_offset = patch_offset >= 0 ? patch_offset :
+      CustomData_get_offset_named(&bm.pdata, CD_PROP_INT32_2D, ".solid_face_id");
+  if (id_offset < 0) {
+    return;
+  }
+  const auto native_face_id = [&](const BMFace &face) {
+    const int2 &value = *static_cast<const int2 *>(BM_ELEM_CD_GET_VOID_P(&face, id_offset));
+    return uint64_t(uint32_t(value.x)) | (uint64_t(uint32_t(value.y)) << 32);
+  };
+  struct Triangle {
+    std::array<BMLoop *, 3> loops;
+    std::array<float3, 3> points;
+  };
+  struct SourceFace {
+    std::vector<Triangle> triangles;
+    std::optional<CylinderUVChart> chart;
+    std::optional<AppearanceChart> native_chart;
+    std::vector<std::optional<SphericalTextureMap>> sphere_textures;
+    std::unique_ptr<BVHTree, decltype(&BLI_bvhtree_free)> tree{nullptr, BLI_bvhtree_free};
+    int material = 0;
+    bool varying_material = false;
+    bool has_polygon = false;
+    bool planar = false;
+    bool need_samples = false;
+    bool spherical = false;
+
+    float3 project(const float3 &point) const
+    {
+      return chart ? chart->project(point) : point;
+    }
+
+    float3 unwrap(float3 point, const float3 &reference) const
+    {
+      const double turn = period();
+      if (turn > 0) {
+        point.x = float(reference.x + std::remainder(double(point.x) - reference.x, turn));
+      }
+      return point;
+    }
+
+    double period() const
+    {
+      return use_chart_triangles() ? native_chart->period : chart ? chart->period() : 0;
+    }
+
+    bool use_chart_triangles() const
+    {
+      return native_chart && !spherical;
+    }
+  };
+  std::unordered_map<solid::Id, SourceFace> sources;
+  const solid::IdIndex<solid::Face> native_faces(source_model.faces);
+  const solid::IdIndex<solid::Face> result_faces(result_model.faces);
+  const solid::IdIndex<solid::Surface> source_surfaces(source_model.surfaces),
+      result_surfaces(result_model.surfaces);
+  const solid::IdIndex<solid::Curve> source_curves(source_model.curves),
+      result_curves(result_model.curves);
+  const auto same_chart = [&](solid::Surface before, solid::Surface after) {
+    const auto same_profile = [&](solid::Id a, solid::Id b) {
+      if (!a || !b) {
+        return a == b;
+      }
+      solid::Curve first = *source_curves.at(a), second = *result_curves.at(b);
+      first.id = second.id = 0;
+      return first == second;
+    };
+    if (!same_profile(before.curve, after.curve) ||
+        !same_profile(before.other_curve, after.other_curve))
+    {
+      return false;
+    }
+    before.curve = after.curve = before.other_curve = after.other_curve = 0;
+    before.id = after.id = 0;
+    return before == after;
+  };
+  for (auto &[face, mapping] : mappings) {
+    const auto [entry, inserted] = sources.try_emplace(mapping.source);
+    entry->second.need_samples |= mapping.inherit_uv;
+    if (inserted && native_faces.contains(mapping.source)) {
+      const solid::Face &original = *native_faces.at(mapping.source);
+      const solid::Surface &surface = *source_surfaces.at(original.surface);
+      entry->second.planar = surface.kind == solid::SurfaceKind::Plane;
+      entry->second.spherical = surface.kind == solid::SurfaceKind::Sphere;
+      if (!entry->second.planar) {
+        entry->second.chart = CylinderUVChart::from_face(source_model, original);
+        if (!samples.corner_parameters.empty()) {
+          entry->second.native_chart = AppearanceChart::for_surface(surface);
+        }
+      }
+    }
+    if (entry->second.native_chart && mapping.inherit_uv) {
+      const solid::Surface &before = *source_surfaces.at(native_faces.at(mapping.source)->surface);
+      if (mapping.source_coordinates || !result_faces.contains(face)) {
+        entry->second.native_chart.reset();
+      }
+      else {
+        const solid::Surface &after = *result_surfaces.at(result_faces.at(face)->surface);
+        if (!same_chart(before, after)) {
+          mapping.sphere_axes = sphere_chart_axes(before, after);
+          if (!mapping.sphere_axes) {
+            entry->second.native_chart.reset();
+          }
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < samples.corner_parameters.size(); ++i) {
+    const auto mapping = mappings.find(samples.face_patch[i]);
+    if (mapping == mappings.end() || !mapping->second.inherit_uv) {
+      continue;
+    }
+    auto &chart = sources.at(mapping->second.source).native_chart;
+    const auto &parameters = samples.corner_parameters[i];
+    if (chart && (parameters.size() != samples.polygons[i].size() ||
+                  !std::ranges::all_of(parameters, [&](const auto &uv) {
+                    const float3 p = chart->project(uv);
+                    return std::isfinite(p.x) && std::isfinite(p.y);
+                  })))
+    {
+      chart.reset();
+    }
+  }
+  BMIter iter;
+  BMFace *face;
+  BM_ITER_MESH (face, &iter, &bm, BM_FACES_OF_MESH) {
+    const auto found = sources.find(native_face_id(*face));
+    if (found == sources.end()) {
+      continue;
+    }
+    SourceFace &entry = found->second;
+    entry.varying_material |= entry.has_polygon && entry.material != face->mat_nr;
+    entry.material = face->mat_nr;
+    entry.has_polygon = true;
+  }
+  std::unordered_map<const BMLoop *, std::array<double, 2>> source_parameters;
+  if (std::ranges::any_of(sources, [&](const auto &entry) {
+        return entry.second.native_chart && entry.second.need_samples &&
+               (uv_count || entry.second.varying_material);
+      }))
+  {
+    if (!source_snapshot.display_samples) {
+      if (auto sampled = solid::tessellate(source_model, 64, nullptr, samples.has_analytic_normals))
+      {
+        source_snapshot.display_samples =
+            std::make_shared<const solid::DisplayMesh>(std::move(*sampled));
+      }
+    }
+    const auto *original = source_snapshot.display_samples.get();
+    BM_mesh_elem_index_ensure(&bm, BM_FACE);
+    BM_ITER_MESH (face, &iter, &bm, BM_FACES_OF_MESH) {
+      const auto found = sources.find(native_face_id(*face));
+      if (found == sources.end() || !found->second.native_chart ||
+          (!uv_count && !found->second.varying_material))
+      {
+        continue;
+      }
+      SourceFace &entry = found->second;
+      const size_t i = size_t(BM_elem_index_get(face));
+      const auto start = original && i < original->corner_parameters.size() &&
+                                 original->face_patch[i] == found->first &&
+                                 original->corner_parameters[i].size() == size_t(face->len) ?
+                             match_polygon_samples(*face, *original, i) :
+                             std::nullopt;
+      if (!start) {
+        entry.native_chart.reset();
+        continue;
+      }
+      const auto &parameters = original->corner_parameters[i];
+      const BMLoop *loop = BM_FACE_FIRST_LOOP(face);
+      for (size_t j = 0; j < parameters.size(); ++j, loop = loop->next) {
+        const auto &parameter = parameters[(*start + j) % parameters.size()];
+        const float3 p = entry.native_chart->project(parameter);
+        if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+          entry.native_chart.reset();
+          break;
+        }
+        source_parameters.emplace(loop, parameter);
+      }
+    }
+  }
+  const auto add_triangle = [&](SourceFace &entry, const std::array<BMLoop *, 3> &loops) {
+    const auto project = [&](const BMLoop *loop) {
+      return entry.use_chart_triangles() ?
+                 entry.native_chart->project(source_parameters.at(loop)) :
+                                  entry.project(float3(loop->v->co));
+    };
+    const float3 a = project(loops[0]);
+    const float3 b = entry.unwrap(project(loops[1]), a);
+    const float3 c = entry.unwrap(project(loops[2]), a);
+    if (!entry.use_chart_triangles() || math::cross(b - a, c - a).z != 0) {
+      entry.triangles.push_back({loops, {a, b, c}});
+    }
+  };
+  if (uv_count || std::ranges::any_of(sources, [](const auto &entry) {
+        return entry.second.varying_material;
+      }))
+  {
+    for (const std::array<BMLoop *, 3> &loops : edit.looptris) {
+      const auto found = sources.find(native_face_id(*loops[0]->f));
+      if (found != sources.end() && found->second.need_samples &&
+          (uv_count || found->second.varying_material))
+      {
+        add_triangle(found->second, loops);
+      }
+    }
+    std::unordered_set<solid::Id> degenerate_charts;
+    for (auto &[id, entry] : sources) {
+      if (entry.use_chart_triangles() && entry.need_samples && entry.triangles.empty()) {
+        entry.native_chart.reset();
+        degenerate_charts.insert(id);
+      }
+    }
+    if (!degenerate_charts.empty()) {
+      for (const std::array<BMLoop *, 3> &loops : edit.looptris) {
+        const solid::Id id = native_face_id(*loops[0]->f);
+        if (degenerate_charts.contains(id)) {
+          add_triangle(sources.at(id), loops);
+        }
+      }
+    }
+  }
+  for (auto &[id, entry] : sources) {
+    if (entry.triangles.empty()) {
+      continue;
+    }
+    entry.tree.reset(BLI_bvhtree_new(int(entry.triangles.size()), 0.0f, 4, 6));
+    for (const int i : IndexRange(entry.triangles.size())) {
+      const Triangle &tri = entry.triangles[i];
+      BLI_bvhtree_insert(entry.tree.get(), i, tri.points[0], 3);
+    }
+    BLI_bvhtree_balance(entry.tree.get());
+  }
+  const auto nearest_triangle = [](SourceFace &entry, const float3 &point) -> const Triangle * {
+    if (!entry.tree) {
+      return nullptr;
+    }
+    BVHTreeNearest nearest{};
+    nearest.index = -1;
+    nearest.dist_sq = FLT_MAX;
+    const auto find = [&](const float3 &query) {
+      BLI_bvhtree_find_nearest(
+          entry.tree.get(),
+          query,
+          &nearest,
+          [](void *data, int i, const float co[3], BVHTreeNearest *nearest) {
+            const auto &p = static_cast<const SourceFace *>(data)->triangles[i].points;
+            float3 closest;
+            closest_on_tri_to_point_v3(closest, co, p[0], p[1], p[2]);
+            const float distance = len_squared_v3v3(closest, co);
+            if (distance < nearest->dist_sq) {
+              nearest->dist_sq = distance;
+              nearest->index = i;
+              copy_v3_v3(nearest->co, closest);
+            }
+          },
+          &entry);
+    };
+    find(point);
+    if (entry.period() > 0 && nearest.dist_sq > 0) {
+      const float3 period(float(entry.period()), 0, 0);
+      find(point - period);
+      find(point + period);
+    }
+    return nearest.index < 0 ? nullptr : &entry.triangles[nearest.index];
+  };
+  using namespace bke;
+  MutableAttributeAccessor attributes = result.attributes_for_write();
+  auto materials = attributes.lookup_or_add_for_write_span<int>("material_index", AttrDomain::Face);
+  std::vector<SpanAttributeWriter<float2>> uv_layers;
+  std::vector<int> uv_offsets;
+  for (int i = 0; i < uv_count; ++i) {
+    const char *name = CustomData_get_layer_name(&bm.ldata, CD_PROP_FLOAT2, i);
+    uv_offsets.push_back(CustomData_get_offset_named(&bm.ldata, CD_PROP_FLOAT2, name));
+    uv_layers.push_back(attributes.lookup_or_add_for_write_span<float2>(name, AttrDomain::Corner));
+  }
+  if (uv_count) {
+    for (auto &[id, entry] : sources) {
+      if (!entry.spherical || !entry.native_chart || entry.triangles.empty()) {
+        continue;
+      }
+      const solid::Surface &sphere = *source_surfaces.at(native_faces.at(id)->surface);
+      const solid::Vec3 x = solid::cross(sphere.v, sphere.w);
+      const double determinant = solid::dot(sphere.u, x);
+      if (determinant == 0 || !std::isfinite(determinant)) {
+        continue;
+      }
+      const std::array inverse{x / determinant,
+                               solid::cross(sphere.w, sphere.u) / determinant,
+                               solid::cross(sphere.u, sphere.v) / determinant};
+      std::unordered_set<const BMLoop *> seen;
+      std::vector<std::pair<const BMLoop *, solid::Vec3>> directions;
+      for (const Triangle &triangle : entry.triangles) {
+        for (const BMLoop *loop : triangle.loops) {
+          if (seen.insert(loop).second) {
+            const float3 p(loop->v->co);
+            const solid::Vec3 d = solid::Vec3{p.x, p.y, p.z} - sphere.origin;
+            directions.emplace_back(loop,
+                                    solid::Vec3{solid::dot(d, inverse[0]),
+                                                solid::dot(d, inverse[1]),
+                                                solid::dot(d, inverse[2])});
+          }
+        }
+      }
+      std::vector<std::pair<solid::Vec3, double2>> points;
+      points.reserve(directions.size());
+      for (const int offset : uv_offsets) {
+        points.clear();
+        for (const auto &[loop, direction] : directions) {
+          points.emplace_back(direction, double2(*BM_ELEM_CD_GET_FLOAT2_P(loop, offset)));
+        }
+        entry.sphere_textures.push_back(fit_spherical_texture(points));
+      }
+      if (std::ranges::none_of(entry.sphere_textures, [](const auto &fit) { return bool(fit); })) {
+        entry.sphere_textures.clear();
+      }
+    }
+  }
+  const auto positions = result.vert_positions();
+  const auto corners = result.corner_verts();
+  const auto faces = result.faces();
+  for (const int i : faces.index_range()) {
+    const auto origin = mappings.find(samples.face_patch[i]);
+    if (origin == mappings.end()) {
+      continue;
+    }
+    const FaceAppearance &mapping = origin->second;
+    SourceFace &entry = sources.at(mapping.source);
+    materials.span[i] = entry.material;
+    const IndexRange face_corners = faces[i];
+    if (!mapping.inherit_uv && mapping.new_face && uv_count) {
+      const solid::Face &native = *result_faces.at(samples.face_patch[i]);
+      const solid::Surface &surface = *result_surfaces.at(native.surface);
+      // Generated planar extrusion walls have an authored frame spanning
+      // the base edge and the full sweep. Use it for the new texture island.
+      if (surface.kind == solid::SurfaceKind::Plane) {
+        const solid::Vec3 normal = solid::cross(surface.u, surface.v);
+        const double area_squared = solid::dot(normal, normal);
+        if (area_squared > 0 && std::isfinite(area_squared)) {
+          for (const int corner : face_corners) {
+            const float3 p = positions[corners[corner]];
+            const solid::Vec3 d = solid::Vec3{p.x, p.y, p.z} - surface.origin;
+            const float2 uv(
+                solid::dot(solid::cross(d, surface.v), normal) / area_squared,
+                solid::dot(solid::cross(surface.u, d), normal) / area_squared);
+            for (auto &layer : uv_layers) {
+              layer.span[corner] = uv;
+            }
+          }
+        }
+      }
+      else if (surface.kind == solid::SurfaceKind::Extrusion && surface.start != surface.end) {
+        if (auto chart = CylinderUVChart::from_face(result_model, native)) {
+          float3 center(0.0f);
+          for (const int corner : face_corners) {
+            center += positions[corners[corner]];
+          }
+          const double angle = chart->project(center / float(face_corners.size())).x / chart->radius;
+          const double middle = (surface.start + surface.end) / 2;
+          const double turn = 2 * std::numbers::pi;
+          const double branch = angle + turn * std::round((middle - angle) / turn);
+          for (const int corner : face_corners) {
+            const float3 p = chart->project(positions[corners[corner]]);
+            const double u = branch + std::remainder(p.x / chart->radius - branch, turn);
+            const float2 uv(std::clamp((u - surface.start) / (surface.end - surface.start),
+                                       0.0,
+                                       1.0),
+                            std::clamp(p.y / chart->height, 0.0, 1.0));
+            for (auto &layer : uv_layers) {
+              layer.span[corner] = uv;
+            }
+          }
+        }
+      }
+    }
+    if (!mapping.inherit_uv || !entry.tree) {
+      continue;
+    }
+    const auto sample_corner = [&](const int corner) {
+      return entry.use_chart_triangles() ?
+                 entry.native_chart->project(
+                     samples.corner_parameters[i][corner - face_corners.start()]) :
+                 entry.project(mapping.source_point(positions[corners[corner]]));
+    };
+    float3 center(0.0f);
+    if (entry.use_chart_triangles()) {
+      const float3 reference = sample_corner(face_corners.start());
+      for (const int corner : face_corners) {
+        center += entry.unwrap(sample_corner(corner), reference);
+      }
+      center /= float(face_corners.size());
+    }
+    else {
+      for (const int corner : face_corners) {
+        center += positions[corners[corner]];
+      }
+      center = entry.project(mapping.source_point(center / float(face_corners.size())));
+    }
+    if (entry.varying_material) {
+      if (const Triangle *tri = nearest_triangle(entry, center)) {
+        materials.span[i] = tri->loops[0]->f->mat_nr;
+      }
+    }
+    for (const int corner : face_corners) {
+      const float3 point = sample_corner(corner);
+      const float3 inside = entry.unwrap(center, point);
+      /* Select the interior side of any seam and evaluate at the exact corner. */
+      const Triangle *tri = nearest_triangle(entry, point + (inside - point) * 1e-5f);
+      if (!tri) {
+        continue;
+      }
+      const auto &[a, b, c] = tri->points;
+      const float3 sample = entry.unwrap(point, a);
+      float3 texture_point = sample, weights;
+      if (!entry.planar && !entry.use_chart_triangles()) {
+        closest_on_tri_to_point_v3(texture_point, sample, a, b, c);
+      }
+      /* The true curved border of a planar face may extend beyond its old
+       * display chords. Evaluate the selected triangle's affine UV map there. */
+      interp_weights_tri_v3(weights, a, b, c, texture_point);
+      const solid::Vec3 direction = entry.sphere_textures.empty() ?
+                                       solid::Vec3{} :
+                                       sphere_direction(
+                                           samples.corner_parameters[i][corner - face_corners.start()],
+                                           mapping.sphere_axes.value_or(std::array{1, 2, 3}));
+      for (const int layer : IndexRange(uv_count)) {
+        if (!entry.sphere_textures.empty()) {
+          if (const auto &map = entry.sphere_textures[layer]) {
+            if (const auto uv = SphericalTextureMap::parameter(direction, map->polar_axis)) {
+              uv_layers[layer].span[corner] = float2(map->evaluate(*uv));
+              continue;
+            }
+          }
+        }
+        float2 uv(0.0f);
+        for (int k = 0; k < 3; ++k) {
+          uv += float2(*BM_ELEM_CD_GET_FLOAT2_P(tri->loops[k], uv_offsets[layer])) * weights[k];
+        }
+        uv_layers[layer].span[corner] = uv;
+      }
+    }
+  }
+  materials.finish();
+  for (auto &layer : uv_layers) {
+    layer.finish();
+  }
+  result.uv_maps_active_set(active_uv);
+  result.uv_maps_default_set(render_uv);
+}
+
 static bool replace_display(bContext *C,
                             Object &object,
                             bke::solid_host::Snapshot candidate,
@@ -265,7 +1096,11 @@ static bool replace_display(bContext *C,
                             std::string *error,
                             bool reuse_topology = false,
                             BMPartialUpdate **partial_cache = nullptr,
-                            std::vector<bool> *partial_mask = nullptr)
+                            std::vector<bool> *partial_mask = nullptr,
+                            const FaceOrigins *face_origins = nullptr,
+                            bke::solid_host::Snapshot *appearance_source = nullptr,
+                            std::span<const solid::EditedFaceSource> edited_faces = {},
+                            std::unique_ptr<AppearanceBackup> *appearance_backup = nullptr)
 {
   Mesh &mesh = *id_cast<Mesh *>(object.data);
   candidate.selection = solid::normalize_selection(*candidate.model,
@@ -284,8 +1119,38 @@ static bool replace_display(bContext *C,
   }
   const bool reused = reuse_topology &&
                       update_display_vertices(mesh, *candidate.display_samples, false);
-  auto display = reused ? bke::solid_host::OwnedMesh{} :
-                          bke::solid_host::display_mesh(candidate, 64, error, analytic);
+  const bool restore_appearance = !reused && appearance_source && appearance_backup &&
+                                  *appearance_backup && candidate.model == appearance_source->model;
+  bke::solid_host::OwnedMesh display;
+  if (restore_appearance) {
+    const AppearanceBackup &backup = **appearance_backup;
+    BMeshToMeshParams params{};
+    display.reset(BKE_mesh_from_bmesh_nomain(backup.edit->bm, &params, &mesh));
+    display->uv_maps_active_set(backup.active_uv);
+    display->uv_maps_default_set(backup.render_uv);
+  }
+  else if (!reused) {
+    display = bke::solid_host::display_mesh(candidate, 64, error, analytic);
+  }
+  const BMEditMesh *edit = mesh.runtime->edit_mesh.get();
+  const bool painted = has_appearance(mesh);
+  // A later modal step can rebuild even when the first step reuses topology.
+  // Preserve the original coordinates and paint before publishing any preview.
+  if (painted && reuse_topology && appearance_backup && !*appearance_backup) {
+    *appearance_backup = std::make_unique<AppearanceBackup>(mesh);
+  }
+  const AppearanceBackup *backup = appearance_backup ? appearance_backup->get() : nullptr;
+  if (display && !restore_appearance && appearance_source && edit && (painted || backup)) {
+    transfer_appearance(backup ? *backup->edit : *edit,
+                        backup ? StringRef(backup->active_uv) : StringRef(mesh.active_uv_map_name()),
+                        backup ? StringRef(backup->render_uv) : StringRef(mesh.default_uv_map_name()),
+                        *appearance_source,
+                        *candidate.model,
+                        face_origins,
+                        edited_faces,
+                        *candidate.display_samples,
+                        *display);
+  }
   const auto profile_display = std::chrono::steady_clock::now();
   if ((!reused && !display) || !bke::solid_host::publish(mesh, candidate, revision, error))
     return false;
@@ -406,13 +1271,48 @@ static bool replace_display(bContext *C,
   return true;
 }
 
+static void record_affine_face_sources(solid::EditResult &result,
+                                       const bke::solid_host::Snapshot &source,
+                                       const solid::Affine &affine)
+{
+  const auto &model = *source.model;
+  const solid::IdIndex<solid::Face> originals(model.faces);
+  const solid::IdIndex<solid::Edge> edges(model.edges);
+  const std::unordered_set<solid::Id> selected(source.selection.vertices.begin(),
+                                               source.selection.vertices.end());
+  const bool whole_model = selected.size() == model.vertices.size();
+  const auto whole_loop = [&](const std::vector<solid::Coedge> &loop) {
+    return std::ranges::all_of(loop, [&](const solid::Coedge &use) {
+      const solid::Edge &edge = *edges.at(use.edge);
+      return selected.contains(edge.vertices[0]) && selected.contains(edge.vertices[1]);
+    });
+  };
+  for (const solid::Face &face : result.model.faces) {
+    if (!originals.contains(face.id)) {
+      continue;
+    }
+    const solid::Face &original = *originals.at(face.id);
+    if (whole_model || (whole_loop(original.outer) &&
+                        std::ranges::all_of(original.holes, whole_loop)))
+    {
+      result.face_sources.push_back({face.id, original.id, affine});
+    }
+  }
+}
+
 bool Session::apply(bContext *C,
                     solid::EditResult candidate,
                     std::string *error,
                     bool reuse_topology,
                     const solid::Affine *affine,
-                    std::shared_ptr<const solid::DisplayMesh> samples)
+                    std::shared_ptr<const solid::DisplayMesh> samples,
+                    const FaceOrigins *face_origins)
 {
+  if (affine && !face_origins && candidate.face_sources.empty() &&
+      has_appearance(*id_cast<Mesh *>(object_->data)))
+  {
+    record_affine_face_sources(candidate, source_, *affine);
+  }
   bke::solid_host::Snapshot next{std::make_shared<const solid::Model>(std::move(candidate.model)),
                                  std::move(candidate.selection),
                                  revision_};
@@ -463,13 +1363,18 @@ bool Session::apply(bContext *C,
                          error,
                          reuse_topology || partial,
                          partial ? &partial_cache_ : nullptr,
-                         partial ? &partial_mask_ : nullptr);
+                         partial ? &partial_mask_ : nullptr,
+                         face_origins,
+                         &source_,
+                         candidate.face_sources,
+                         &appearance_backup_);
 }
 
 bool Session::apply(bContext *C,
                     bke::solid_host::Snapshot candidate,
                     std::string *error,
-                    bool reuse_topology)
+                    bool reuse_topology,
+                    std::span<const solid::EditedFaceSource> face_sources)
 {
   const bool partial_reuse = reuse_topology;
   if (!partial_reuse && partial_cache_) {
@@ -485,7 +1390,11 @@ bool Session::apply(bContext *C,
                          error,
                          reuse_topology,
                          partial_reuse ? &partial_cache_ : nullptr,
-                         partial_reuse ? &partial_mask_ : nullptr);
+                         partial_reuse ? &partial_mask_ : nullptr,
+                         nullptr,
+                         &source_,
+                         face_sources,
+                         &appearance_backup_);
 }
 
 /* Complete rigid components and convex straight planar face translations can update the
@@ -495,6 +1404,8 @@ bool Session::can_preview_affine(const solid::Affine &m) const
   if (revision_ != source_.revision || (!rigid_selection_ && !extrusion_cap_translation_ && planar_faces_.empty()))
     return false;
   const auto &a = m.columns[0], &b = m.columns[1], &c = m.columns[2];
+  if (shared_translation_only_ && m.columns != solid::Affine{}.columns)
+    return false;
   if (!rigid_selection_) {
     if (a != solid::Vec3{1, 0, 0} || b != solid::Vec3{0, 1, 0} ||
         c != solid::Vec3{0, 0, 1})
@@ -780,6 +1691,7 @@ bool Session::commit_affine(bContext *C, std::string *error)
 {
   if (!display_preview_)
     return true;
+  const solid::detail::ScopedParameterCurveProofs parameter_proofs;
   const auto start = std::chrono::steady_clock::now();
   auto result = solid::transform_selected(
       *source_.model, source_.selection, display_matrix_, error);
@@ -842,7 +1754,18 @@ bool Session::restore(bContext *C, std::string *error)
     display_restored_ = true;
     return true;
   }
-  return replace_display(C, *object_, source_, revision_, error);
+  return replace_display(C,
+                         *object_,
+                         source_,
+                         revision_,
+                         error,
+                         false,
+                         nullptr,
+                         nullptr,
+                         nullptr,
+                         &source_,
+                         {},
+                         &appearance_backup_);
 }
 
 }  // namespace ed::solid_editor
@@ -1314,6 +2237,7 @@ static wmOperatorStatus extrude_repeat_exec(bContext *C, wmOperator *op)
   const auto &source = session->source();
   solid::Model model = *source.model;
   solid::Selection selection = source.selection;
+  std::unordered_map<solid::Id, solid::EditedFaceSource> face_sources;
   for (int i = 0; i < steps; ++i) {
     std::optional<solid::EditResult> next;
     bool used_profile = false;
@@ -1339,11 +2263,33 @@ static wmOperatorStatus extrude_repeat_exec(bContext *C, wmOperator *op)
     }
     if (!next)
       break;
+    for (solid::EditedFaceSource entry : next->face_sources) {
+      if (const auto previous = face_sources.find(entry.source); previous != face_sources.end()) {
+        entry.source = previous->second.source;
+        if (entry.placement && previous->second.placement) {
+          // Repeat uses only translated caps, so the displacements add in object space.
+          entry.placement->translation = entry.placement->translation +
+                                         previous->second.placement->translation;
+        }
+        else {
+          entry.placement.reset();
+        }
+      }
+      face_sources.insert_or_assign(entry.face, entry);
+    }
     model = std::move(next->model);
     selection = std::move(next->selection);
   }
 
-  if (error.empty() && !session->apply(C, {std::move(model), std::move(selection)}, &error)) {
+  std::vector<solid::EditedFaceSource> appearance;
+  for (const solid::Face &face : model.faces) {
+    if (const auto entry = face_sources.find(face.id); entry != face_sources.end()) {
+      appearance.push_back(entry->second);
+    }
+  }
+  if (error.empty() &&
+      !session->apply(C, {std::move(model), std::move(selection), std::move(appearance)}, &error))
+  {
     BKE_report(op->reports, RPT_ERROR, error.c_str());
     return OPERATOR_CANCELLED;
   }
@@ -1489,7 +2435,8 @@ static void update(bContext *C, wmOperator *op)
                                         std::move(extrusion->validation)};
     candidate.selection = selection_for_face(
         *candidate.model, candidate.selection.active, data.selection_mode);
-    data.valid = data.preview->apply(C, std::move(candidate), &data.error, true);
+    data.valid = data.preview->apply(
+        C, std::move(candidate), &data.error, true, extrusion->face_sources);
   }
   else if (region_extrusion) {
     bke::solid_host::Snapshot candidate{std::move(region_extrusion->model),
@@ -1497,7 +2444,8 @@ static void update(bContext *C, wmOperator *op)
                                         source.revision,
                                         std::move(region_extrusion->samples),
                                         std::move(region_extrusion->validation)};
-    data.valid = data.preview->apply(C, std::move(candidate), &data.error, true);
+    data.valid = data.preview->apply(
+        C, std::move(candidate), &data.error, true, region_extrusion->face_sources);
   }
   else if (data.bevel && data.distance <= 0) {
     data.valid = data.preview->restore(C, &data.error);
@@ -1740,6 +2688,31 @@ static wmOperatorStatus extrude_modal(bContext *C, wmOperator *op, const wmEvent
   {
     if (!data.valid) {
       return OPERATOR_RUNNING_MODAL;
+    }
+    // Verify optional construction history once on confirmation. Mouse previews
+    // keep their existing cached geometry path and avoid whole-source replay.
+    if (!data.bevel && !data.elements && data.profile && data.profile->has_source_frame()) {
+      std::string error;
+      auto final = data.profile->evaluate(data.distance, &error);
+      if (final) {
+        final->selection = selection_for_face(
+            final->model, final->selection.active, data.selection_mode);
+      }
+      if (!final || !data.preview->apply(C, std::move(*final), &error)) {
+        BKE_report(op->reports, RPT_ERROR, error.c_str());
+        return OPERATOR_RUNNING_MODAL;
+      }
+    }
+    else if (!data.bevel && data.elements && data.method == 0 && !data.per_face_extrude &&
+        data.region_extrusion && data.preview->source().model->affine_source)
+    {
+      const auto &source = data.preview->source();
+      std::string error;
+      auto final = solid::extrude_elements(*source.model,source.selection,data.offset,&error);
+      if (!final || !data.preview->apply(C,std::move(*final),&error)) {
+        BKE_report(op->reports,RPT_ERROR,error.c_str());
+        return OPERATOR_RUNNING_MODAL;
+      }
     }
     if (data.bevel)
       RNA_float_set(op->ptr, "offset", std::abs(data.distance));

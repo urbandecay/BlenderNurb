@@ -199,11 +199,11 @@ void recalc_solid(TransInfo *t)
       t->state = TRANS_CANCEL;
       continue;
     }
-    const auto local = inverse * data->linear * world;
+    const bool translating = t->mode == TFM_TRANSLATION;
+    const auto local = translating ? double3x3::identity() : inverse * data->linear * world;
     const double3 center = inverse * (double3(t->center_global) -
                                       double3(tc->obedit->object_to_world().location()));
-    const double3 translation = t->mode == TFM_TRANSLATION ? inverse * data->offset :
-                                                             center - local * center;
+    const double3 translation = translating ? inverse * data->offset : center - local * center;
     solid::Affine matrix;
     for (int i = 0; i < 3; ++i)
       matrix.columns[i] = {local[i].x, local[i].y, local[i].z};

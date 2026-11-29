@@ -3,10 +3,14 @@
 
 #include "SOL_boolean.hh"
 #include "SOL_planar_clip.hh"
+#include "native_curve_area.hh"
+#include "native_section_contacts.hh"
+#include "rational_quadratic.hh"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <set>
 #include <stdexcept>
@@ -42,6 +46,8 @@ double loop_area(const Model &model, const std::vector<Coedge> &loop, Vec3 origi
       integral = integral + cross(c.origin - origin, c.u) * (last.x - first.x) +
                  cross(c.origin - origin, c.v) * (last.y - first.y) + cross(c.u, c.v) * (b - a);
     }
+    else if (c.kind == CurveKind::RationalQuadratic)
+      integral = integral + detail::rational_quadratic_area(c, a, b, origin);
     else
       throw std::runtime_error("Native planar clipping requires line/conic source trims");
   }
@@ -82,6 +88,14 @@ Range face_range(const Model &model, const Face &face, const Surface &cut)
             throw std::runtime_error("Native conic parameter exceeds precision");
         }
       }
+      else if (c.kind == CurveKind::RationalQuadratic) {
+        const auto distances = detail::rational_quadratic_ordinates(c, cut.origin, n);
+        for (long double t : detail::rational_quadratic_extrema(c, distances)) {
+          if (t > low && t < high) {
+            range.add(detail::rational_quadratic_ordinate(c, distances, t));
+          }
+        }
+      }
     }
   };
   add(face.outer);
@@ -109,14 +123,66 @@ void reverse_loop(std::vector<Coedge> &loop)
     use.reversed = !use.reversed;
 }
 
-}  // namespace
+/** These mask planes already participated in the body partition. A stored
+ * endpoint can represent a solved cut even when evaluating its curve again
+ * puts it just to one side. Reuse that vertex without changing its position. */
+std::map<Id, EdgePlaneIntersection> partition_contacts(const Model &model,
+                                                       const Face &face,
+                                                       const Surface &cut)
+{
+  const Vec3 direction = normal(cut);
+  std::set<Id> contacts;
+  std::set<Id> edges;
+  const auto collect = [&](const std::vector<Coedge> &loop) {
+    for (const Coedge &use : loop) {
+      const Edge &e = *edge(model, use.edge);
+      if (!edges.insert(e.id).second) {
+        continue;
+      }
+      for (Id id : e.vertices) {
+        const Vec3 p = vertex(model, id)->position;
+        const double precision = 64 * std::numeric_limits<double>::epsilon() *
+                                 (length(p) + length(cut.origin));
+        if (std::abs(precise_dot(p - cut.origin, direction)) <= precision) {
+          contacts.insert(id);
+        }
+      }
+    }
+  };
+  collect(face.outer);
+  for (const auto &hole : face.holes) {
+    collect(hole);
+  }
+  std::map<Id, EdgePlaneIntersection> resolved;
+  std::string error;
+  for (Id id : edges) {
+    const Edge &e = *edge(model, id);
+    if (!contacts.contains(e.vertices[0]) && !contacts.contains(e.vertices[1])) {
+      continue;
+    }
+    if (contacts.contains(e.vertices[0]) && contacts.contains(e.vertices[1]) &&
+        curve(model, e.curve)->kind == CurveKind::Line)
+    {
+      resolved.emplace(id, EdgePlaneIntersection{EdgePlaneState::Coincident, {}, false});
+    }
+    else {
+      const auto hits = detail::section_edge_intersection(model, e, cut, contacts, &error);
+      if (!hits) {
+        throw std::runtime_error(error);
+      }
+      resolved.emplace(id, *hits);
+    }
+  }
+  return resolved;
+}
 
-std::optional<Model> boolean_clip_planar_face(const Model &source,
-                                              Id source_id,
-                                              const Model &mask,
-                                              Id mask_id,
-                                              IntersectionTolerance tolerance,
-                                              std::string *error)
+std::optional<Model> clip_planar_face(const Model &source,
+                                     Id source_id,
+                                     const Model &mask,
+                                     Id mask_id,
+                                     IntersectionTolerance tolerance,
+                                     bool reused_partition_planes,
+                                     std::string *error)
 {
   try {
     std::string message;
@@ -211,7 +277,11 @@ std::optional<Model> boolean_clip_planar_face(const Model &source,
         if (range.high <= 0)
           kept.push_back(piece(current, {f.id}));
         else if (range.low < 0) {
-          const auto split = boolean_split_face_by_plane(current, f.id, cut, &message);
+          const auto split = reused_partition_planes ?
+                                 detail::split_face_by_plane(current, f.id, cut,
+                                                             partition_contacts(current, f, cut),
+                                                             &message) :
+                                 boolean_split_face_by_plane(current, f.id, cut, &message);
           if (!split)
             throw std::runtime_error(message);
           if (!split->negative.empty())
@@ -232,6 +302,28 @@ std::optional<Model> boolean_clip_planar_face(const Model &source,
       *error = exception.what();
     return std::nullopt;
   }
+}
+
+}  // namespace
+
+std::optional<Model> boolean_clip_planar_face(const Model &source,
+                                              Id source_id,
+                                              const Model &mask,
+                                              Id mask_id,
+                                              IntersectionTolerance tolerance,
+                                              std::string *error)
+{
+  return clip_planar_face(source, source_id, mask, mask_id, tolerance, false, error);
+}
+
+std::optional<Model> detail::clip_partitioned_planar_face(const Model &source,
+                                                         Id source_id,
+                                                         const Model &mask,
+                                                         Id mask_id,
+                                                         IntersectionTolerance tolerance,
+                                                         std::string *error)
+{
+  return clip_planar_face(source, source_id, mask, mask_id, tolerance, true, error);
 }
 
 }  // namespace blender::solid

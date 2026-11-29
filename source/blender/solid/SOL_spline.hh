@@ -8,7 +8,7 @@
 
 namespace blender::solid {
 
-/** Standalone rational B-spline math. These are not yet stored Solid Curve/Surface kinds.
+/** Rational B-spline math for native CurveKind::BSpline and SurfaceKind::BSpline.
  * Knots are expanded, including repetitions. Degrees must be positive. Interior knot
  * multiplicity is at most degree (continuous geometry); end/exterior knots may repeat
  * degree + 1 times. Non-clamped knot vectors are supported. Weights are mandatory,
@@ -50,6 +50,18 @@ std::optional<SplineDomain> spline_domain(const RationalBSplineCurve &spline,
 std::optional<std::array<SplineDomain, 2>> spline_domain(
     const RationalBSplineSurface &spline, std::string *error = nullptr);
 
+/** An original clamped boundary whose positive-weight controls all coincide.
+ * The input surface must already be validated. */
+std::optional<Vec3> collapsed_spline_boundary(const RationalBSplineSurface &spline,
+                                              int fixed_axis,
+                                              bool upper);
+
+/** A straight UV interval mapped entirely to the given native pole. */
+bool collapsed_spline_chart_join(const RationalBSplineSurface &spline,
+                                 Vec3 first,
+                                 Vec3 last,
+                                 Vec3 position);
+
 /** Analytic rational first derivatives in the original knot parameterization.
  * At interior knots use the right-hand span; at the upper domain end use the left-hand
  * span. A repeated knot may have unequal one-sided derivatives. Out-of-domain/nonfinite
@@ -61,5 +73,12 @@ std::optional<SplineSurfaceSample> evaluate_spline(const RationalBSplineSurface 
                                                   double u,
                                                   double v,
                                                   std::string *error = nullptr);
+
+/** Restrict a surface at one native knot parameter. The output retains the
+ * other axis's degree, knots and domain, with newly owned rational controls. */
+std::optional<RationalBSplineCurve> spline_isocurve(const RationalBSplineSurface &spline,
+                                                   int fixed_axis,
+                                                   double parameter,
+                                                   std::string *error = nullptr);
 
 }  // namespace blender::solid

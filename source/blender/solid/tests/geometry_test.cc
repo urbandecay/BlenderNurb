@@ -182,6 +182,19 @@ int main()
   }
   annulus.faces.front().holes.push_back(hole);
   require(validate(annulus, &error), error);
+  // A downward plane frame can still carry an outward, upward traversal.
+  annulus.surfaces.front().u = {1, 0, 0};
+  annulus.surfaces.front().v = {0, -1, 0};
+  const auto annular_display = tessellate(annulus, 64, &error);
+  require(bool(annular_display), error);
+  for (size_t i = 0; i < annular_display->polygons.size(); ++i) {
+    const auto &triangle = annular_display->polygons[i];
+    const auto &p = annular_display->positions;
+    require(triangle.size() == 3 &&
+                cross(p[triangle[1]] - p[triangle[0]], p[triangle[2]] - p[triangle[0]]).z > 0 &&
+                annular_display->corner_normals[i].front().z > 0,
+            "Display reversed a planar hole's face against its stored traversal");
+  }
   annulus.faces.front().holes.front().pop_back();
   require(!validate(annulus, &error), "Open inner boundary was accepted");
   Model bad_plane = profile->model;

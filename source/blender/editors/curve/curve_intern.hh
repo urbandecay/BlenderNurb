@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "BLI_math_matrix_types.hh"
 #include "BLI_sys_types.h"
 
 #include "DNA_curve_types.h"
@@ -35,6 +36,7 @@ void SOLID_OT_extrude(wmOperatorType *ot);
 void SOLID_OT_extrude_individual(wmOperatorType *ot);
 void SOLID_OT_extrude_repeat(wmOperatorType *ot);
 void SOLID_OT_boolean(wmOperatorType *ot);
+void CURVE_OT_trim_sheet(wmOperatorType *ot);
 void SOLID_OT_fill(wmOperatorType *ot);
 void SOLID_OT_duplicate(wmOperatorType *ot);
 void SOLID_OT_translate_delta(wmOperatorType *ot);
@@ -194,8 +196,12 @@ bool ed_editnurb_extrude_flag(EditNurb *editnurb, eBezTriple_Flag flag);
  * \param axis: is in world-space.
  * \param cent: is in object-space.
  */
-bool ed_editnurb_spin(
-    float viewmat[4][4], View3D *v3d, Object *obedit, const float axis[3], const float cent[3]);
+bool ed_editnurb_spin(float viewmat[4][4],
+                      View3D *v3d,
+                      EditNurb &edit,
+                      const float4x4 &object_to_world,
+                      const float axis[3],
+                      const float cent[3]);
 
 /* `editcurve_select.cc` */
 
@@ -216,6 +222,7 @@ enum eNurbsControlPointsModalEvent {
 };
 void CURVE_OT_bevel(wmOperatorType *ot);
 void CURVE_OT_remove_doubles(wmOperatorType *ot);
+void CURVE_OT_stitch_solid(wmOperatorType *ot);
 void CURVE_OT_loopcut_slide(wmOperatorType *ot);
 void CURVE_OT_select_linked(wmOperatorType *ot);
 void CURVE_OT_select_linked_pick(wmOperatorType *ot);

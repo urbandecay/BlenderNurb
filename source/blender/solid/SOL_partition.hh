@@ -19,14 +19,15 @@ std::optional<std::vector<BooleanCell>> boolean_partition_body(const Model &sour
                                                                double assembly_tolerance = 0,
                                                                size_t max_cells = 4096,
                                                                std::string *error = nullptr);
-/** Plane-partition Boolean path with a convex closed planar operand.
+/** Plane-partition Boolean path with a closed, straight-bordered planar operand.
  * Target may have supported curved surfaces and prior trims. Shared planar
- * interface regions reconstruct union and reversed subtraction boundaries. */
-std::optional<Model> boolean_with_convex_planar_cutter(const Model &source,
-                                                       std::span<const Id> target_faces,
-                                                       std::span<const Id> cutter_faces,
-                                                       BooleanOperation operation,
-                                                       std::string *error = nullptr);
+ * interface regions reconstruct union and reversed subtraction boundaries.
+ * For nonconvex cutters, material membership is classified per sign cell. */
+std::optional<Model> boolean_with_planar_cutter(const Model &source,
+                                                std::span<const Id> target_faces,
+                                                std::span<const Id> cutter_faces,
+                                                BooleanOperation operation,
+                                                std::string *error = nullptr);
 std::optional<Model> boolean_planar_minus_body(const Model &source,
                                                std::span<const Id> planar_faces,
                                                std::span<const Id> body_faces,

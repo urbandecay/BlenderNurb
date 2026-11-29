@@ -30,6 +30,7 @@ void ED_operatortypes_curve()
   WM_operatortype_append(SOLID_OT_extrude_individual);
   WM_operatortype_append(SOLID_OT_extrude_repeat);
   WM_operatortype_append(SOLID_OT_boolean);
+  WM_operatortype_append(CURVE_OT_trim_sheet);
   WM_operatortype_append(SOLID_OT_fill);
   WM_operatortype_append(SOLID_OT_duplicate);
   WM_operatortype_append(SOLID_OT_translate_delta);
@@ -80,6 +81,7 @@ void ED_operatortypes_curve()
   WM_operatortype_append(CURVE_OT_nurbs_control_points_sequence);
   WM_operatortype_append(CURVE_OT_bevel);
   WM_operatortype_append(CURVE_OT_remove_doubles);
+  WM_operatortype_append(CURVE_OT_stitch_solid);
   WM_operatortype_append(CURVE_OT_loopcut_slide);
   WM_operatortype_append(CURVE_OT_duplicate);
   WM_operatortype_append(CURVE_OT_delete);

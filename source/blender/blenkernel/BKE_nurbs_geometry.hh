@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "BLI_map.hh"
 #include "BLI_math_vector_types.hh"
@@ -31,6 +32,13 @@ namespace blender::bke::nurbs {
 /** Null-safe ownership services for the experimental native payload. */
 NurbsGeometry *geometry_copy(const NurbsGeometry *geometry);
 void geometry_free(NurbsGeometry *geometry);
+
+/** Domain from which a validated support's per-corner texture coordinates are normalized. */
+std::pair<double2, double2> surface_texture_domain(const NurbsSurfaceGeometry &surface);
+/** Inverse of an authored chart change. Use the triangle's interior as a hint at a pole. */
+double2 surface_texture_parameter(NurbsTextureProjection projection,
+                                  double2 parameter,
+                                  double2 interior);
 
 struct GeometryDeleter {
   void operator()(NurbsGeometry *geometry) const
@@ -99,6 +107,13 @@ std::optional<GeometryCopyResult> copy_component_closure(const NurbsGeometry &so
 std::optional<GeometryCopyResult> duplicate_components(const NurbsGeometry &source,
                                                        const ComponentSelection &selection,
                                                        std::string *r_error = nullptr);
+
+/** Append a component closure from an independent geometry, allocating IDs in the destination.
+ * The returned map refers to IDs in the addition. Neither input is modified. */
+std::optional<GeometryCopyResult> append_components(const NurbsGeometry &destination,
+                                                    const NurbsGeometry &addition,
+                                                    const ComponentSelection &selection,
+                                                    std::string *r_error = nullptr);
 
 void geometry_blend_write(BlendWriter *writer, const NurbsGeometry &geometry);
 void geometry_blend_read(BlendDataReader *reader, NurbsGeometry &geometry);

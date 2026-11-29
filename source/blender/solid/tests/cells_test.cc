@@ -137,7 +137,7 @@ int main()
   check_closed(*boundary);
   for (const Face &face : boundary->faces) {
     bool interface = true;
-    for (const Coedge use : face.outer) {
+    for (const Coedge &use : face.outer) {
       for (const Id id : edge(*boundary, use.edge)->vertices) {
         interface &= vertex(*boundary, id)->position.x == 1;
       }

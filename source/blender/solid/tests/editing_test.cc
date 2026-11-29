@@ -1,6 +1,8 @@
 /* SPDX-FileCopyrightText: 2026 Blender Authors
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "SOL_geometry.hh"
+#include "SOL_parameter_curves.hh"
+#include "SOL_spline.hh"
 #include "extrusion.hh"
 #include <algorithm>
 #include <array>
@@ -143,6 +145,62 @@ int main()
        {-1, 1, 1}},
       {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}});
   check(std::abs(volume(cube) - 8) < 1e-12, "Fixture volume");
+  {
+    // Curved Boolean results retain native spatial curves and a map for each
+    // incident face. Copying a shell must preserve those maps and shared edges.
+    Model mapped = cube;
+    const Edge &rim = mapped.edges.front();
+    const auto [lower, upper] = std::minmax(rim.start, rim.end);
+    Curve &border = *std::find_if(mapped.curves.begin(), mapped.curves.end(), [&](const Curve &c) {
+      return c.id == rim.curve;
+    });
+    auto spline = bspline_curve({1, {lower, lower, upper, upper},
+                                 {evaluate(border, lower), evaluate(border, upper)}, {1, 1}}, &error);
+    check(bool(spline), error);
+    spline->id = border.id;
+    border = *spline;
+    Selection all;
+    all.mode = 4;
+    for (Face &f : mapped.faces) {
+      all.faces.push_back(f.id);
+      for (Coedge &use : f.outer) {
+        if (use.edge != rim.id) {
+          continue;
+        }
+        const auto uv = planar_parameter_curve(border, rim, *surface(mapped, f.surface), 1e-9, &error);
+        check(bool(uv), error);
+        use.parameter_curve = std::make_shared<const Curve>(*uv);
+      }
+    }
+    const auto original = encode(mapped, all);
+    const auto duplicate = duplicate_elements(mapped, all, &error);
+    check(duplicate && duplicate->selection.faces.size() == all.faces.size() &&
+              validate_source_body(duplicate->model, duplicate->selection.faces.front(), &error),
+          "Could not copy the mapped native shell: " + error);
+    Affine offset;
+    offset.translation = {4, .5, .25};
+    const auto translated = transform_selected(duplicate->model, duplicate->selection, offset, &error);
+    check(bool(translated), "Could not move the copied native shell: " + error);
+    check(validate_source_body(translated->model, translated->selection.faces.front(), &error),
+          "The moved copy is not closed: " + error);
+    std::set<Id> mapped_copy_edges;
+    size_t uses = 0;
+    for (Id id : translated->selection.faces) {
+      for (const Coedge &use : face(translated->model, id)->outer) {
+        if (use.parameter_curve) {
+          mapped_copy_edges.insert(use.edge);
+          ++uses;
+        }
+      }
+    }
+    check(uses == 2 && mapped_copy_edges.size() == 1 && !mapped_copy_edges.contains(rim.id) &&
+              encode(mapped, all) == original,
+          "Copying a mapped shell lost paired maps, reused a source ID or changed its input");
+    const auto packed = encode(translated->model, translated->selection);
+    const auto reopened = decode(packed.data(), packed.size(), &error);
+    check(reopened && encode(reopened->model, reopened->selection) == packed,
+          "The copied native shell lost its geometry or selection after saving: " + error);
+  }
   {
     Selection selected_face;
     selected_face.mode = 4;

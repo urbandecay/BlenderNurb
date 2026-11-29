@@ -5250,11 +5250,14 @@ bool ED_curve_editnurb_select_pick(bContext *C,
 /** \name Spin Operator
  * \{ */
 
-bool ed_editnurb_spin(
-    float viewmat[4][4], View3D *v3d, Object *obedit, const float axis[3], const float cent[3])
+bool ed_editnurb_spin(float viewmat[4][4],
+                      View3D *v3d,
+                      EditNurb &edit,
+                      const float4x4 &object_to_world,
+                      const float axis[3],
+                      const float cent[3])
 {
-  Curve *cu = id_cast<Curve *>(obedit->data);
-  ListBaseT<Nurb> *editnurb = object_editcurve_get(obedit);
+  ListBaseT<Nurb> *editnurb = &edit.nurbs;
   float cmat[3][3], tmat[3][3], imat[3][3];
   float bmat[3][3], rotmat[3][3], scalemat1[3][3], scalemat2[3][3];
   float persmat[3][3], persinv[3][3];
@@ -5265,7 +5268,7 @@ bool ed_editnurb_spin(
   invert_m3_m3(persinv, persmat);
 
   /* imat and center and size */
-  copy_m3_m4(bmat, obedit->object_to_world().ptr());
+  copy_m3_m4(bmat, object_to_world.ptr());
   invert_m3_m3(imat, bmat);
 
   axis_angle_to_mat3(cmat, axis, M_PI_4);
@@ -5293,7 +5296,7 @@ bool ed_editnurb_spin(
   ok = true;
 
   for (a = 0; a < 7; a++) {
-    ok = ed_editnurb_extrude_flag(cu->editnurb, BEZT_FLAG_SELECT);
+    ok = ed_editnurb_extrude_flag(&edit, BEZT_FLAG_SELECT);
 
     if (ok == false) {
       return changed;
@@ -5362,7 +5365,7 @@ static wmOperatorStatus spin_exec(bContext *C, wmOperator *op)
     invert_m4_m4(obedit->runtime->world_to_object.ptr(), obedit->object_to_world().ptr());
     mul_m4_v3(obedit->world_to_object().ptr(), cent);
 
-    if (!ed_editnurb_spin(viewmat, v3d, obedit, axis, cent)) {
+    if (!ed_editnurb_spin(viewmat, v3d, *cu->editnurb, obedit->object_to_world(), axis, cent)) {
       count_failed += 1;
       continue;
     }

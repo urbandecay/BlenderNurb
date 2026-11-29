@@ -350,18 +350,27 @@ struct RoundBevelCorner {
  * Both the support and the projected boundary curves remain positive rational NURBS. */
 struct SphericalCornerChart {
   const RoundBevelCorner &corner;
+  bool origin_at_station;
   /** Plane axes followed by its normal, in the corner's local sphere frame. */
   std::array<BoundedVector, 3> basis;
   std::array<BoundedVector, 3> inverse_axes;
 
-  explicit SphericalCornerChart(const RoundBevelCorner &corner) : corner(corner)
+  explicit SphericalCornerChart(const RoundBevelCorner &corner, bool origin_at_station = false)
+      : corner(corner), origin_at_station(origin_at_station)
   {
-    const auto a = bounded_divide({1}, root({2}));
-    const auto b = bounded_divide({1}, root({6}));
-    const auto c = bounded_divide({1}, root({3}));
-    basis[0] = {a, {-a.value, a.error}, {}};
-    basis[1] = {b, b, bounded_multiply({-2}, b)};
-    basis[2] = {c, c, c};
+    if (origin_at_station) {
+      for (int axis = 0; axis < 3; ++axis) {
+        basis[axis][axis] = {1};
+      }
+    }
+    else {
+      const auto a = bounded_divide({1}, root({2}));
+      const auto b = bounded_divide({1}, root({6}));
+      const auto c = bounded_divide({1}, root({3}));
+      basis[0] = {a, {-a.value, a.error}, {}};
+      basis[1] = {b, b, bounded_multiply({-2}, b)};
+      basis[2] = {c, c, c};
+    }
     std::array<BoundedVector, 3> axes;
     for (int i = 0; i < 3; i++) {
       for (int axis = 0; axis < 3; axis++) {
@@ -495,11 +504,11 @@ struct SphericalCornerChart {
 
   std::optional<SurfaceConstruction> make_surface(const double max_error) const
   {
-    /* Exact binary domain covers the projected octant. Its tensor Bernstein weights are
-     * positive, including the middle weight 1 - 2*(5/8)^2 = 7/32. */
-    constexpr double h = 0.625;
-    constexpr double linear[3] = {-h, 0, h};
-    constexpr double squared[3] = {h * h, -h * h, h * h};
+    /* Both binary domains have positive tensor Bernstein weights. */
+    const double low = origin_at_station ? 0.0 : -0.625;
+    const double high = origin_at_station ? 1.0 : 0.625;
+    const double linear[3] = {low, (low + high) / 2, high};
+    const double squared[3] = {low * low, low * high, high * high};
     SurfaceConstruction result;
     result.surface.reset(MEM_new<NurbsSurfaceGeometry>(__func__));
     auto &surface = *result.surface;
@@ -510,7 +519,7 @@ struct SphericalCornerChart {
     surface.knots_u = MEM_new_array<double>(6, __func__);
     surface.knots_v = MEM_new_array<double>(6, __func__);
     for (int i = 0; i < 6; i++) {
-      surface.knots_u[i] = surface.knots_v[i] = i < 3 ? -h : h;
+      surface.knots_u[i] = surface.knots_v[i] = i < 3 ? low : high;
     }
     for (int v = 0; v < 3; v++) {
       for (int u = 0; u < 3; u++) {
@@ -825,13 +834,16 @@ static std::optional<Vector<std::array<double2, 4>>> interpolate_corner_row(
  * regular rational chart and aligned cubic trims, avoiding the old chart's collapsed pole.
  * All face supports and shared edge curves retain the exact rounded NURBS surface.
  */
+enum class CornerChartSource { New, CollapsedOctant, CenteredSphere };
+
 static bool partition_rounded_corner_patches(TopologyCutResult &cut,
                                              const Map<int64_t, RoundBevelCorner> &corners,
                                              const int segments,
                                              const double max_error,
                                              const BevelMeshReference *mesh_reference,
                                              const bool cage_only,
-                                             std::string *r_error)
+                                             std::string *r_error,
+                                             const CornerChartSource chart_source = CornerChartSource::New)
 {
   auto fail = [&](const char *message) {
     if (r_error) {
@@ -839,7 +851,7 @@ static bool partition_rounded_corner_patches(TopologyCutResult &cut,
     }
     return false;
   };
-  if (corners.is_empty() || segments <= 1) {
+  if (corners.is_empty() || segments < 1) {
     return true;
   }
   if (segments > 100) {
@@ -899,6 +911,9 @@ static bool partition_rounded_corner_patches(TopologyCutResult &cut,
 
   for (const auto &item : corners.items()) {
     const RoundBevelCorner &corner = item.value;
+    if (segments == 1 && (!corner.affine_octant_support || cage_only)) {
+      continue;
+    }
     NurbsTopologyFace *face = builder.faces.lookup(corner.face_id);
     const NurbsTopologyFace face_template = *face;
     const int64_t support_id = face->surface_id;
@@ -912,8 +927,10 @@ static bool partition_rounded_corner_patches(TopologyCutResult &cut,
     auto edge_chain = [&](const int64_t original,
                           const int64_t start,
                           const int64_t end) -> std::optional<EdgeChain> {
-      const auto *pieces = cut.edge_descendants.lookup_ptr(original);
-      if (!pieces || pieces->size() != segments) {
+      const auto *descendants = cut.edge_descendants.lookup_ptr(original);
+      const Span<int64_t> pieces = descendants ? descendants->as_span() :
+                                                 Span<int64_t>(&original, 1);
+      if (pieces.size() != segments) {
         return std::nullopt;
       }
       EdgeChain chain;
@@ -922,8 +939,8 @@ static bool partition_rounded_corner_patches(TopologyCutResult &cut,
       int64_t current = start;
       for (int step = 0; step < segments; step++) {
         int chosen = -1;
-        for (const int i : pieces->index_range()) {
-          const auto &edge = *builder.edges.lookup((*pieces)[i]);
+        for (const int i : pieces.index_range()) {
+          const auto &edge = *builder.edges.lookup(pieces[i]);
           if (!used[i] && ELEM(current, edge.vertex_ids[0], edge.vertex_ids[1])) {
             chosen = i;
             break;
@@ -933,7 +950,7 @@ static bool partition_rounded_corner_patches(TopologyCutResult &cut,
           return std::nullopt;
         }
         used[chosen] = true;
-        const auto &edge = *builder.edges.lookup((*pieces)[chosen]);
+        const auto &edge = *builder.edges.lookup(pieces[chosen]);
         const bool reverse = edge.vertex_ids[1] == current;
         const int64_t *pcurve_id = pcurves.lookup_ptr(edge.id);
         if (!pcurve_id) {
@@ -1264,12 +1281,60 @@ static bool partition_rounded_corner_patches(TopologyCutResult &cut,
     const NurbsSurfaceGeometry *curve_support = &support;
     std::optional<SphericalCornerChart> regular_chart;
     if (corner.affine_octant_support && !cage_only) {
-      regular_chart.emplace(corner);
-      const SphericalCornerChart &chart = *regular_chart;
-      auto regular = chart.make_surface(max_error);
+      const auto stations_match = [&](const SphericalCornerChart &candidate) {
+        const std::array expected{double2(1, 0), double2(0, 1), double2(0, 0)};
+        for (int i = 0; i < 3; ++i) {
+          const auto uv = candidate.parameters(
+              double3(builder.vertices.lookup(corner.stations[i])->position));
+          if (!uv || *uv != expected[i]) {
+            return false;
+          }
+        }
+        for (const auto item : corner_edges.items()) {
+          const auto &edge = *builder.edges.lookup(item.value.edge);
+          const auto map = candidate.project_curve(*builder.curves.lookup(edge.curve_id), max_error);
+          if (!map) {
+            return false;
+          }
+          for (int i = 0; i < map->curve->points_num; ++i) {
+            const auto &position = map->curve->points[i].position;
+            if (position[0] < 0 || position[0] > 1 || position[1] < 0 || position[1] > 1) {
+              return false;
+            }
+          }
+        }
+        return true;
+      };
+      if (segments == 1 && chart_source == CornerChartSource::CenteredSphere) {
+        // A single patch can put the original stations at exact chart
+        // corners, preserving the spatial arcs and the intended octant.
+        regular_chart.emplace(corner, true);
+        if (!stations_match(*regular_chart)) {
+          regular_chart.reset();
+        }
+      }
+      if (!regular_chart) {
+        regular_chart.emplace(corner);
+      }
+      auto regular = regular_chart->make_surface(max_error);
+      if (regular_chart->origin_at_station) {
+        bool anchors_match = bool(regular);
+        if (regular) {
+          const std::array<int, 3> indices{2, 6, 0};
+          for (int i = 0; i < 3; ++i) {
+            anchors_match &= double3(regular->surface->points[indices[i]].position) ==
+                             double3(builder.vertices.lookup(corner.stations[i])->position);
+          }
+        }
+        if (!anchors_match) {
+          regular_chart.emplace(corner);
+          regular = regular_chart->make_surface(max_error);
+        }
+      }
       if (!regular) {
         return fail("Rounded NURBS corner could not construct a regular sphere chart");
       }
+      const SphericalCornerChart &chart = *regular_chart;
       double chart_error = regular->geometry_error_bound;
       double metric_bound = 0;
       for (const double3 &axis : corner.axes) {
@@ -1321,6 +1386,22 @@ static bool partition_rounded_corner_patches(TopologyCutResult &cut,
       }
       regular->surface->id = builder.id();
       auto *installed = regular->surface.release();
+      if (chart_source != CornerChartSource::New) {
+        const auto [minimum, maximum] = surface_texture_domain(support);
+        for (const int axis : IndexRange(2)) {
+          installed->texture_domain[0][axis] = minimum[axis];
+          installed->texture_domain[1][axis] = maximum[axis];
+        }
+        installed->texture_projection = support.texture_projection;
+        if (chart_source == CornerChartSource::CollapsedOctant) {
+          installed->texture_projection = NURBS_TEXTURE_CENTERED_TO_OCTANT;
+        }
+        else if (chart.origin_at_station) {
+          installed->texture_projection = support.texture_projection == NURBS_TEXTURE_CENTERED_TO_OCTANT ?
+                                              NURBS_TEXTURE_STATION_TO_OCTANT :
+                                              NURBS_TEXTURE_STATION_TO_CENTERED;
+        }
+      }
       BLI_addtail(&builder.geometry->surfaces, installed);
       builder.surfaces.add_new(installed->id, installed);
       child_support_id = installed->id;
@@ -2961,6 +3042,30 @@ static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometr
         int(combined.faces.size()),
         options.segments);
   }
+  bool rechart_single_round = false;
+  if (rounded && options.segments == 1 && options.surface_shape != BevelSurfaceShape::Subdivision)
+  {
+    for (const RoundBevelCorner &corner : round_corners.values()) {
+      rechart_single_round |= corner.affine_octant_support;
+    }
+  }
+  if (rechart_single_round) {
+    // A single triangle still needs a regular UV chart. Its two side trims
+    // end at different UVs on the pole of the original spherical support.
+    TopologyCutResult charted;
+    charted.edit.geometry = std::move(result.geometry);
+    if (!partition_rounded_corner_patches(
+            charted, round_corners, 1, options.max_error, nullptr, false, r_error))
+    {
+      return std::nullopt;
+    }
+    result.geometry_error_bound = add_upper(result.geometry_error_bound,
+                                            charted.edit.geometry_error_bound);
+    if (result.geometry_error_bound > options.max_error) {
+      return fail("Rounded bevel charts exceed the source construction error budget");
+    }
+    result.geometry = std::move(charted.edit.geometry);
+  }
   double subdivision_deviation = 0;
   if (rounded && options.surface_shape == BevelSurfaceShape::Subdivision) {
     auto smooth = detail::subdivision_bevel_surfaces(*result.geometry, options.max_error, r_error);
@@ -3626,6 +3731,352 @@ static std::optional<TopologyEditResult> bevel_ruled_edge(const NurbsGeometry &s
 }
 
 }  // namespace
+
+OwnedGeometry detail::rechart_collapsed_octants(const NurbsGeometry &source,
+                                               Span<int64_t> faces,
+                                               double max_error)
+{
+  const auto index = TopologyIndex::build(source);
+  if (!index) {
+    return {};
+  }
+  Map<int64_t, const NurbsSurfaceGeometry *> surfaces;
+  Map<int64_t, const NurbsCurveGeometry *> curves;
+  for (const auto &surface : source.surfaces) {
+    surfaces.add_new(surface.id, &surface);
+  }
+  for (const auto &curve : source.curves) {
+    curves.add_new(curve.id, &curve);
+  }
+  const std::array chart_sides{std::array{double2(0, 0), double2(1, 0)},
+                               std::array{double2(1, 0), double2(1, 1)},
+                               std::array{double2(0, 1), double2(0, 0)}};
+  const std::array<double, 6> chart_knots{0, 0, 0, 1, 1, 1};
+  Map<int64_t, RoundBevelCorner> corners;
+  double transport_error = 0;
+  for (const int64_t id : faces) {
+    const auto *face = index->face(id);
+    if (!face || face->loops.count() != 1) {
+      continue;
+    }
+    const auto &loop = *static_cast<const NurbsTopologyLoop *>(face->loops.first);
+    const auto &surface = *surfaces.lookup(face->surface_id);
+    if (loop.is_inner || loop.edge_uses.count() != 3 ||
+        surface.order_u != 3 || surface.order_v != 3 ||
+        surface.points_u != 3 || surface.points_v != 3 ||
+        surface.knots_u_num != 6 || surface.knots_v_num != 6 ||
+        !std::equal(chart_knots.begin(), chart_knots.end(), surface.knots_u) ||
+        !std::equal(chart_knots.begin(), chart_knots.end(), surface.knots_v))
+    {
+      continue;
+    }
+    RoundBevelCorner corner{};
+    corner.face_id = id;
+    corner.affine_octant_support = true;
+    std::array<int64_t, 3> ends{};
+    for (const auto &use : loop.edge_uses) {
+      const auto *edge = index->edge(use.edge_id);
+      const auto &trim = *curves.lookup(use.pcurve_id);
+      if (!edge || trim.dimension != 2 || trim.order != 2 || trim.points_num != 2 ||
+          trim.knots_num != 4 || trim.points[0].weight != trim.points[1].weight ||
+          trim.knots[0] != edge->parameter_range[0] || trim.knots[1] != trim.knots[0] ||
+          trim.knots[3] != edge->parameter_range[1] || trim.knots[2] != trim.knots[3])
+      {
+        break;
+      }
+      const int start = use.reversed ? 1 : 0;
+      const std::array<double2, 2> side{
+          double2(double3(trim.points[start].position)),
+          double2(double3(trim.points[1 - start].position))};
+      const auto slot = std::find(chart_sides.begin(), chart_sides.end(), side);
+      if (slot == chart_sides.end() || corner.boundary_edges[slot - chart_sides.begin()]) {
+        break;
+      }
+      const size_t i = size_t(slot - chart_sides.begin());
+      corner.boundary_edges[i] = edge->id;
+      corner.stations[i] = edge->vertex_ids[start];
+      ends[i] = edge->vertex_ids[1 - start];
+    }
+    if (!ends[0] || !ends[1] || !ends[2] ||
+        ends != std::array{corner.stations[1], corner.stations[2], corner.stations[0]})
+    {
+      continue;
+    }
+
+    const auto pole = [&](int i) { return double3(surface.points[i].position); };
+    if (pole(6) != pole(7) || pole(6) != pole(8)) {
+      continue;
+    }
+    corner.center = pole(0) + pole(2) - pole(1);
+    corner.axes = {pole(0) - corner.center, pole(2) - corner.center, pole(6) - corner.center};
+    const auto represented = rational_octant_surface(corner.center, corner.axes, max_error);
+    if (!represented) {
+      continue;
+    }
+    double error = 0, scale = 0;
+    for (int i = 0; i < 9; ++i) {
+      const auto &expected = represented->surface->points[i];
+      if (surface.points[i].weight != expected.weight) {
+        error = INFINITY;
+        break;
+      }
+      for (int axis = 0; axis < 3; ++axis) {
+        scale = std::max(scale, std::abs(pole(i)[axis]));
+      }
+      error = std::max(error, distance_upper(pole(i), double3(expected.position)));
+    }
+    // Equal bases and weights make the maximum control displacement an
+    // enclosure for the old support over the whole original chart.
+    error = add_upper(error, represented->geometry_error_bound);
+    if (!(error <= std::min(max_error / 8,
+                           128 * std::numeric_limits<double>::epsilon() * scale)))
+    {
+      continue;
+    }
+    transport_error = std::max(transport_error, error);
+    corners.add_overwrite(id, std::move(corner));
+  }
+  if (corners.is_empty()) {
+    return {};
+  }
+  TopologyCutResult charted;
+  charted.edit.geometry.reset(geometry_copy(&source));
+  charted.edit.geometry_error_bound = transport_error;
+  if (!partition_rounded_corner_patches(
+          charted, corners, 1, max_error, nullptr, false, nullptr, CornerChartSource::CollapsedOctant))
+  {
+    return {};
+  }
+  return std::move(charted.edit.geometry);
+}
+
+OwnedGeometry detail::rechart_saved_round_octants(const NurbsGeometry &source,
+                                                  Span<int64_t> faces,
+                                                  double max_error)
+{
+  const auto index = TopologyIndex::build(source);
+  if (!index) {
+    return {};
+  }
+  Map<int64_t, const NurbsSurfaceGeometry *> surfaces;
+  Map<int64_t, const NurbsCurveGeometry *> curves;
+  for (const auto &surface : source.surfaces) {
+    surfaces.add_new(surface.id, &surface);
+  }
+  for (const auto &curve : source.curves) {
+    curves.add_new(curve.id, &curve);
+  }
+  struct Candidate {
+    const NurbsTopologyFace *face;
+    const NurbsSurfaceGeometry *support;
+    std::array<const NurbsTopologyEdge *, 3> edges;
+    std::array<const NurbsCurveGeometry *, 3> trims;
+    std::array<const NurbsTopologyVertex *, 3> vertices;
+    double3 center;
+  };
+  Vector<Candidate> candidates;
+  constexpr std::array support_knots{-.625, -.625, -.625, .625, .625, .625};
+  constexpr std::array profile_knots{0., 0., 0., 1., 1., 1.};
+  const auto is_quadratic_span = [&](const NurbsCurveGeometry &curve) {
+    return curve.order == 3 && curve.points_num == 3 && curve.knots_num == 6 &&
+           std::equal(profile_knots.begin(), profile_knots.end(), curve.knots);
+  };
+  for (const int64_t id : faces) {
+    const auto *face = index->face(id);
+    if (!face || face->loops.count() != 1) {
+      continue;
+    }
+    const auto &loop = *static_cast<const NurbsTopologyLoop *>(face->loops.first);
+    const auto &support = *surfaces.lookup(face->surface_id);
+    if (loop.is_inner || loop.edge_uses.count() != 3 ||
+        support.order_u != 3 || support.order_v != 3 || support.points_num != 9 ||
+        support.points_u != 3 || support.points_v != 3 ||
+        support.knots_u_num != 6 || support.knots_v_num != 6 ||
+        !std::equal(support_knots.begin(), support_knots.end(), support.knots_u) ||
+        !std::equal(support_knots.begin(), support_knots.end(), support.knots_v))
+    {
+      continue;
+    }
+    Candidate candidate{face, &support, {}, {}, {}, {}};
+    int count = 0;
+    for (const auto &use : loop.edge_uses) {
+      const auto *edge = index->edge(use.edge_id);
+      const auto *trim = curves.lookup(use.pcurve_id);
+      const auto *spatial = edge ? curves.lookup(edge->curve_id) : nullptr;
+      if (!edge || !trim || !spatial || trim->dimension != 2 || spatial->dimension != 3 ||
+          !is_quadratic_span(*trim) || !is_quadratic_span(*spatial) ||
+          edge->parameter_range[0] != 0 || edge->parameter_range[1] != 1)
+      {
+        break;
+      }
+      candidate.edges[count] = edge;
+      candidate.trims[count] = trim;
+      candidate.vertices[count] = index->vertex(edge->vertex_ids[use.reversed ? 1 : 0]);
+      if (!candidate.vertices[count]) {
+        break;
+      }
+      ++count;
+    }
+    if (count != 3) {
+      continue;
+    }
+    for (int coordinate = 0; coordinate < 3; ++coordinate) {
+      std::array values{candidate.vertices[0]->position[coordinate],
+                        candidate.vertices[1]->position[coordinate],
+                        candidate.vertices[2]->position[coordinate]};
+      std::sort(values.begin(), values.end());
+      candidate.center[coordinate] = values[1];
+    }
+    std::array<bool, 3> used_axes{};
+    bool distinct_axes = true;
+    for (const auto *vertex : candidate.vertices) {
+      int axis = -1;
+      for (int coordinate = 0; coordinate < 3; ++coordinate) {
+        if (vertex->position[coordinate] != candidate.center[coordinate]) {
+          if (axis != -1) {
+            distinct_axes = false;
+          }
+          axis = coordinate;
+        }
+      }
+      if (axis == -1 || used_axes[axis]) {
+        distinct_axes = false;
+        break;
+      }
+      used_axes[axis] = true;
+    }
+    if (distinct_axes) {
+      candidates.append(candidate);
+    }
+  }
+  if (candidates.is_empty() || candidates.size() > 512) {
+    return {};
+  }
+
+  struct Frame {
+    double3 center;
+    std::array<double3, 3> axes;
+  };
+  Vector<Frame> authored;
+  Map<int64_t, RoundBevelCorner> corners;
+  double geometry_error = 0;
+  const auto match = [&](const Candidate &entry,
+                         const RoundBevelCorner &corner,
+                         const double3 authored_center) {
+    RoundBevelCorner old;
+    old.center = authored_center;
+    old.axes = corner.axes;
+    const auto net = SphericalCornerChart(old).make_surface(max_error);
+    if (!net) {
+      return false;
+    }
+    double transport_error = 0;
+    const BoundedVector translate = difference(corner.center, authored_center);
+    for (int i = 0; i < 9; ++i) {
+      const auto &expected = net->surface->points[i];
+      const auto &stored = entry.support->points[i];
+      if (expected.weight != stored.weight) {
+        return false;
+      }
+      double pole_error = 0;
+      for (int coordinate = 0; coordinate < 3; ++coordinate) {
+        const auto positioned = bounded_add({expected.position[coordinate]}, translate[coordinate]);
+        const auto deviation = bounded_subtract(positioned, {stored.position[coordinate]});
+        if (!deviation.valid()) {
+          return false;
+        }
+        pole_error = add_upper(pole_error,
+                               add_upper(std::abs(deviation.value), deviation.error));
+      }
+      // The identical positive weights and knot basis bound the displacement
+      // of the whole support by the maximum control-point displacement.
+      transport_error = std::max(transport_error, pole_error);
+    }
+    const SphericalCornerChart old_chart(corner);
+    for (int i = 0; i < 3; ++i) {
+      const auto &edge = *entry.edges[i];
+      const auto map = old_chart.project_curve(*curves.lookup(edge.curve_id), max_error);
+      if (!map) {
+        return false;
+      }
+      for (int k = 0; k < 3; ++k) {
+        const auto &point = map->curve->points[k];
+        const auto &stored = entry.trims[i]->points[k];
+        double2 uv(point.position[0], point.position[1]);
+        if (k != 1) {
+          const auto projected = old_chart.parameters(
+              double3(index->vertex(edge.vertex_ids[k / 2])->position));
+          if (!projected) {
+            return false;
+          }
+          uv = *projected;
+        }
+        if (stored.weight != point.weight || stored.position[0] != uv.x ||
+            stored.position[1] != uv.y || stored.position[2] != 0)
+        {
+          return false;
+        }
+      }
+    }
+    const double error = add_upper(net->geometry_error_bound, transport_error);
+    if (error > max_error / 8) {
+      return false;
+    }
+    geometry_error = std::max(geometry_error, error);
+    return true;
+  };
+  for (const bool translated : {false, true}) {
+    for (const Candidate &entry : candidates) {
+      if (corners.contains(entry.face->id)) {
+        continue;
+      }
+      std::array<int, 3> order{0, 1, 2};
+      do {
+        RoundBevelCorner corner;
+        corner.center = entry.center;
+        corner.face_id = entry.face->id;
+        corner.affine_octant_support = true;
+        for (int i = 0; i < 3; ++i) {
+          corner.stations[i] = entry.vertices[order[i]]->id;
+          corner.axes[i] = double3(entry.vertices[order[i]]->position) - entry.center;
+          // Each edge joins two distinct stations of the same triangular loop.
+          corner.boundary_edges[i] = entry.edges[
+              (order[i] + 1) % 3 == order[(i + 1) % 3] ? order[i] : order[(i + 1) % 3]]->id;
+        }
+        bool recognized = false;
+        if (translated) {
+          for (const Frame &frame : authored) {
+            if (frame.axes == corner.axes && match(entry, corner, frame.center)) {
+              recognized = true;
+              break;
+            }
+          }
+        }
+        else if (match(entry, corner, corner.center)) {
+          authored.append({corner.center, corner.axes});
+          recognized = true;
+        }
+        if (recognized) {
+          corners.add_new(corner.face_id, std::move(corner));
+          break;
+        }
+      } while (std::next_permutation(order.begin(), order.end()));
+    }
+  }
+  if (corners.is_empty()) {
+    return {};
+  }
+  TopologyCutResult charted;
+  charted.edit.geometry.reset(geometry_copy(&source));
+  charted.edit.geometry_error_bound = geometry_error;
+  if (!partition_rounded_corner_patches(
+          charted, corners, 1, max_error, nullptr, false, nullptr, CornerChartSource::CenteredSphere) ||
+      charted.edit.geometry_error_bound > max_error)
+  {
+    return {};
+  }
+  return std::move(charted.edit.geometry);
+}
 
 std::optional<TopologyEditResult> bevel_edges(const NurbsGeometry &source,
                                               const Span<int64_t> edges,
