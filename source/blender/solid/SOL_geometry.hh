@@ -214,6 +214,7 @@ struct EditResult {
   Selection selection;
   std::vector<EditedFaceSource> face_sources = {};
 };
+class ValidatedModel;
 std::optional<EditResult> extrude(const Profile &profile,
                                   double distance,
                                   std::string *error = nullptr);
@@ -221,12 +222,14 @@ std::optional<EditResult> extrude(const Profile &profile,
 std::optional<EditResult> extrude_elements(const Model &model,
                                            Selection selection,
                                            Vec3 offset,
-                                           std::string *error = nullptr);
+                                           std::string *error = nullptr,
+                                           const ValidatedModel *validation = nullptr);
 enum class MergeMode { Center, First, Last, Cursor, Distance, Collapse };
 /** Copy selected topology with independent identities and shared supports within the copy. */
 std::optional<EditResult> duplicate_elements(const Model &model,
                                              Selection selection,
-                                             std::string *error = nullptr);
+                                             std::string *error = nullptr,
+                                             const ValidatedModel *validation = nullptr);
 std::optional<EditResult> merge_vertices(const Model &model,
                                          Selection selection,
                                          MergeMode mode,
@@ -283,6 +286,11 @@ class ValidatedModel {
  public:
   static std::optional<ValidatedModel> create(std::shared_ptr<const Model> model,
                                              std::string *error = nullptr);
+  /** Recheck appended records after verifying that the original records are unchanged. */
+  static std::optional<ValidatedModel> create_appended(std::shared_ptr<const Model> model,
+                                                      const ValidatedModel &source,
+                                                      std::string *error = nullptr);
+  bool validate_append(const Model &model, std::string *error = nullptr) const;
   const Model &model() const { return *model_; }
   bool matches(const std::shared_ptr<const Model> &model) const { return model == model_; }
 };
@@ -359,6 +367,11 @@ std::optional<DisplayMesh> tessellate(const ValidatedModel &model,
                                       int circle_segments = 64,
                                       std::string *error = nullptr,
                                       bool calculate_normals = true);
+
+/** Extend matching 64-segment samples after a certified append edit. */
+std::optional<DisplayMesh> tessellate_appended(const Model &source,
+                                               const Model &appended,
+                                               const DisplayMesh &samples);
 
 /** Versioned, bounded, endian-independent source storage. Display data is never serialized. */
 std::vector<uint8_t> encode(const Model &model, const Selection &selection);

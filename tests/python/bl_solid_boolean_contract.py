@@ -71,6 +71,51 @@ class SolidBooleanContractTest(unittest.TestCase):
             self.assertEqual(self.native_counts(reopened), native_counts)
             self.assertAlmostEqual(self.volume(reopened), 5 * math.pi, delta=.04)
 
+    def test_boolean_of_translated_boxes_with_mitered_top_bevels(self):
+        shift, radius = .5, .4
+        # Every line through the XZ projection has one continuous overlap.
+        # Its length changes by exactly the Y translation.
+        projection_area = 4 - 2 * radius ** 2 * (1 - math.pi / 4)
+        swept_volume = shift * projection_area
+        for operation in ('UNION', 'INTERSECT', 'SUBTRACT', 'SPLIT'):
+            with self.subTest(operation=operation):
+                self.setUp()
+                self.assertEqual(bpy.ops.solid.sketch_add(type='RECTANGLE', size=1), {'FINISHED'})
+                self.assertEqual(bpy.ops.solid.extrude(distance=2), {'FINISHED'})
+                obj = bpy.context.object
+                self.source_select('EDGE', lambda edge: all(v.co.z == 2 for v in edge.verts))
+                self.assertEqual(bpy.ops.solid.bevel(offset=radius, segments=1,
+                                                     corner_topology='QUADS'), {'FINISHED'})
+                initial = self.volume(obj)
+                self.source_select('FACE', lambda face: True)
+                self.assertEqual(bpy.ops.solid.duplicate_move(
+                    TRANSFORM_OT_translate={'value': (0, shift, 0)}), {'FINISHED'})
+                self.source_select('FACE', lambda face: True)
+                self.assertEqual(bpy.ops.solid.boolean(operation_mode=operation, solver='SOLID'),
+                                 {'FINISHED'})
+                self.assertTrue(obj.data.is_solid_model)
+                expected = {'UNION': initial + swept_volume,
+                            'INTERSECT': initial - swept_volume,
+                            'SUBTRACT': swept_volume, 'SPLIT': initial}
+                self.assertAlmostEqual(self.volume(obj), expected[operation], delta=.006)
+
+    def test_union_of_offset_boxes_with_mitered_top_bevels(self):
+        height = 1.81
+        self.assertEqual(bpy.ops.solid.sketch_add(type='RECTANGLE', size=1), {'FINISHED'})
+        self.assertEqual(bpy.ops.solid.extrude(distance=height), {'FINISHED'})
+        self.source_select('EDGE', lambda edge: all(abs(v.co.z - height) < 1e-5 for v in edge.verts))
+        self.assertEqual(bpy.ops.solid.bevel(offset=.68, segments=1, corner_topology='QUADS'),
+                         {'FINISHED'})
+        self.source_select('FACE', lambda face: True)
+        self.assertEqual(bpy.ops.solid.duplicate_move(
+            TRANSFORM_OT_translate={'value': (-.0295313, .5271033, .07245929)}), {'FINISHED'})
+        self.source_select('FACE', lambda face: True)
+        self.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID'), {'FINISHED'})
+        obj = bpy.context.object
+        self.assertTrue(obj.data.is_solid_model)
+        # Integrate the union of the two rounded rectangular sections across Z.
+        self.assertAlmostEqual(self.volume(obj), 8.58825279, delta=.009)
+
     def make_rotated_cylinder_pair(self, offset, stretch=1, radial_scale=1):
         self.assertEqual(bpy.ops.solid.sketch_add(type='CIRCLE', size=1), {'FINISHED'})
         self.assertEqual(bpy.ops.solid.extrude(distance=2), {'FINISHED'})

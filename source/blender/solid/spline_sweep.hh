@@ -13,6 +13,13 @@ struct AxisAlignedSplineSweep {
   std::array<double, 2> interval;
 };
 
+/** Recognize a monotone Bézier profile with rulings along one world axis.
+ * The positive weights and consistently oriented rulings give an injective
+ * chart even when the axial extents vary along the profile. */
+std::optional<int> axis_aligned_spline_ruling(const Surface &surface);
+
+bool have_same_spline_ruling_profile(const Surface &first, const Surface &second, int axis);
+
 /** Recognize an injective rational Bézier profile swept linearly along one
  * world axis. U follows the profile and V spans the sweep on [0, 1]. */
 std::optional<AxisAlignedSplineSweep> axis_aligned_spline_sweep(const Surface &surface);

@@ -28,6 +28,7 @@
 namespace blender::bke::solid_host {
 namespace {
 struct Runtime {
+  std::optional<solid::ValidatedModel> validation;
   std::shared_ptr<const solid::Model> model;
   std::shared_ptr<const solid::DisplayMesh> display_samples;
   solid::Selection selection;
@@ -142,8 +143,11 @@ std::optional<Snapshot> read(const Mesh &mesh, std::string *error)
       *error = runtime.error;
     return {};
   }
-  return Snapshot{
-      runtime.model, runtime.selection, mesh.solid_storage->revision, runtime.display_samples};
+  return Snapshot{runtime.model,
+                  runtime.selection,
+                  mesh.solid_storage->revision,
+                  runtime.display_samples,
+                  runtime.validation};
 }
 
 std::optional<Snapshot> read_edit(const Mesh &mesh, std::string *error)
@@ -303,18 +307,24 @@ void sync_edit_selection(Mesh &mesh)
 bool publish(Mesh &mesh, Snapshot candidate, uint64_t expected, std::string *error)
 {
   if (!mesh.solid_storage || mesh.solid_storage->revision != expected || !candidate.model ||
-      expected == std::numeric_limits<uint64_t>::max() ||
-      (!(candidate.validation && candidate.validation->matches(candidate.model)) &&
-       !solid::validate_source(*candidate.model, error)))
+      expected == std::numeric_limits<uint64_t>::max())
   {
     if (error && error->empty())
       *error = "Analytic source changed before the edit could be committed";
     return false;
   }
   auto &runtime = ensure(*mesh.solid_storage);
+  if (!candidate.validation || !candidate.validation->matches(candidate.model)) {
+    candidate.validation = candidate.model == runtime.model && runtime.validation ?
+                               runtime.validation :
+                               solid::ValidatedModel::create(candidate.model, error);
+    if (!candidate.validation)
+      return false;
+  }
   if (candidate.model != runtime.model || candidate.display_samples)
     runtime.display_samples = candidate.display_samples;
   runtime.model = std::move(candidate.model);
+  runtime.validation = std::move(candidate.validation);
   runtime.selection = solid::normalize_selection(*runtime.model, std::move(candidate.selection));
   runtime.error.clear();
   mesh.solid_storage->revision++;

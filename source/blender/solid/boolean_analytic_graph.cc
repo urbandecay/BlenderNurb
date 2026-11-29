@@ -44,14 +44,15 @@ struct PreparedAnalyticRegions {
 namespace {
 enum class Coverage { SuppliedGraph, CompleteOperandPairs };
 
-struct CoplanarLineSegment {
+struct CoplanarRim {
   Id edge;
   std::array<Vec3, 2> ends;
+  bool exact_line_endpoints = true;
 };
 
 struct SupportPlaneFaceOutline {
   Id face;
-  std::vector<CoplanarLineSegment> lines;
+  std::vector<CoplanarRim> rims;
   std::vector<Vec3> controls;
   bool has_conics = false;
   bool has_rounded_endpoints = false;
@@ -164,9 +165,9 @@ std::optional<NativeFaceAssembly> join_bodies_at_matched_plane_faces(
   if (a_face.outer.size() != b_face.outer.size() || a_face.outer.empty() ||
       !a_face.holes.empty() || !b_face.holes.empty() ||
       (straight_rims &&
-       (first.lines.size() != second.lines.size() || first.lines.size() < 3 ||
-        first.controls.size() != 2 * first.lines.size() ||
-        second.controls.size() != 2 * second.lines.size())))
+       (first.rims.size() != second.rims.size() || first.rims.size() < 3 ||
+        first.controls.size() != 2 * first.rims.size() ||
+        second.controls.size() != 2 * second.rims.size())))
   {
     return {};
   }
@@ -253,22 +254,41 @@ std::optional<int> coplanar_line_side(const std::array<int, 2> &projection,
       {{p[x], q[y]}, {q[x], r[y]}, {r[x], p[y]}, {-p[y], q[x]}, {-q[y], r[x]}, {-r[y], p[x]}});
 }
 
+/** A stored axial endpoint can round in its world coordinate when t is 1.
+ * Reconstruct that exact rounding from the original line, with no distance
+ * search. The other two coordinates still identify the same carrier. */
+bool represented_axial_line_end(const Curve &line, double t, Vec3 position)
+{
+  const int dimensions = int(line.u.x != 0) + int(line.u.y != 0) + int(line.u.z != 0);
+  return dimensions == 1 && (t == 0 || t == 1) && evaluate(line, t) == position;
+}
+
 std::optional<EdgeIntersectionParameter> exact_coplanar_line_attachment(
-    const Model &source, const CoplanarLineSegment &segment, Vec3 point, double tolerance)
+    const Model &source, const CoplanarRim &segment, Vec3 point, double tolerance)
 {
   const Edge &border = *edge(source, segment.edge);
   const auto hit = detail::exact_line_point_parameter(
       *curve(source, border.curve), border, point, tolerance);
-  if (!hit) {
-    return {};
+  if (hit) {
+    return EdgeIntersectionParameter{border.id, hit->parameter, hit->rounded};
   }
-  return EdgeIntersectionParameter{border.id, hit->parameter, hit->rounded};
+  const Curve &line = *curve(source, border.curve);
+  for (int i : {0, 1}) {
+    const double parameter = i ? border.end : border.start;
+    if (segment.ends[i] == point &&
+        (detail::matches_rounded_line_endpoint(line, point, parameter, tolerance) ||
+         represented_axial_line_end(line, parameter, point)))
+    {
+      return EdgeIntersectionParameter{border.id, parameter};
+    }
+  }
+  return {};
 }
 
-std::optional<Model> prepare_overlapping_coplanar_rims(
+std::optional<Model> prepare_overlapping_rims(
     const Model &source,
     const std::array<std::vector<SupportPlaneFaceOutline>, 2> &caps,
-    const std::array<int, 2> &projection,
+    std::optional<std::array<int, 2>> projection,
     std::span<const Id> receiving_faces,
     double tolerance,
     size_t &work)
@@ -277,19 +297,41 @@ std::optional<Model> prepare_overlapping_coplanar_rims(
   std::vector<std::array<Id, 2>> overlapping;
   for (const auto &first : caps[0]) {
     for (const auto &second : caps[1]) {
-      for (const CoplanarLineSegment &a : first.lines) {
-        for (const CoplanarLineSegment &b : second.lines) {
+      for (const CoplanarRim &a : first.rims) {
+        for (const CoplanarRim &b : second.rims) {
           if (!work) {
             return {};
           }
           --work;
-          if (a.edge == b.edge || coplanar_line_side(projection, a.ends[0], a.ends[1], b.ends[0]) != 0 ||
-              coplanar_line_side(projection, a.ends[0], a.ends[1], b.ends[1]) != 0)
+          if (a.edge == b.edge) {
+            continue;
+          }
+          const Edge &first_edge = *edge(source, a.edge), &second_edge = *edge(source, b.edge);
+          const Curve &carrier = *curve(source, first_edge.curve);
+          // Two saved trims of the same curve already have one parameterization.
+          // Comparing their independently rounded endpoints can hide that overlap.
+          if (detail::same_curve_coefficients(carrier, *curve(source, second_edge.curve), work)) {
+            const auto [alow, ahigh] = std::minmax(first_edge.start, first_edge.end);
+            const auto [blow, bhigh] = std::minmax(second_edge.start, second_edge.end);
+            const double low = std::max(alow, blow), high = std::min(ahigh, bhigh);
+            if (low < high) {
+              const Vec3 begin = evaluate(carrier, low), end = evaluate(carrier, high);
+              if (length(end - begin) > tolerance) {
+                events.push_back({Id(events.size() + 1), begin, {{a.edge, low}, {b.edge, low}}});
+                events.push_back({Id(events.size() + 1), end, {{a.edge, high}, {b.edge, high}}});
+                overlapping.push_back({a.edge, b.edge});
+                continue;
+              }
+            }
+          }
+          if (!projection || !a.exact_line_endpoints || !b.exact_line_endpoints ||
+              coplanar_line_side(*projection, a.ends[0], a.ends[1], b.ends[0]) != 0 ||
+              coplanar_line_side(*projection, a.ends[0], a.ends[1], b.ends[1]) != 0)
           {
             continue;
           }
-          const int axis = a.ends[0][projection[0]] != a.ends[1][projection[0]] ? projection[0] :
-                                                                                  projection[1];
+          const auto [x, y] = *projection;
+          const int axis = a.ends[0][x] != a.ends[1][x] ? x : y;
           const auto before = [&](Vec3 p, Vec3 q) { return p[axis] < q[axis]; };
           const auto [a_low, a_high] = std::minmax(a.ends[0], a.ends[1], before);
           const auto [b_low, b_high] = std::minmax(b.ends[0], b.ends[1], before);
@@ -542,27 +584,24 @@ bool rebind_linear_sweep_rim_maps(Model &model, double tolerance, size_t &work)
   const IdIndex<Vertex> vertices(model.vertices);
   for (Face &face : model.faces) {
     const Surface &surface = *supports.at(face.surface);
-    const auto sweep = detail::axis_aligned_spline_sweep(surface);
+    const auto sweep = detail::axis_aligned_spline_ruling(surface);
     if (!sweep) {
       continue;
     }
     const auto &patch = *surface.spline;
-    const auto height_span = detail::exact::product_sum(
-        {{sweep->interval[1]}, {-sweep->interval[0]}});
-    if (!height_span) {
-      return false;
-    }
     const auto coordinate = [&](Vec3 point) -> std::optional<Vec3> {
-      const int axis = sweep->world_axis;
+      const int axis = *sweep;
       const int j = (axis + 1) % 3, k = (axis + 2) % 3;
       for (int side = 0; side < 2; ++side) {
-        const Vec3 pole = patch.poles[side ? patch.u_count - 1 : 0];
+        const size_t index = side ? patch.u_count - 1 : 0;
+        const Vec3 pole = patch.poles[index];
         if (point[j] != pole[j] || point[k] != pole[k]) {
           continue;
         }
-        const auto offset = detail::exact::product_sum({{point[axis]}, {-sweep->interval[0]}});
-        const auto v = offset ? detail::exact::rounded_ratio(*offset, *height_span) :
-                                std::nullopt;
+        const double end = patch.poles[patch.u_count + index][axis];
+        const auto span = detail::exact::product_sum({{end}, {-pole[axis]}});
+        const auto offset = detail::exact::product_sum({{point[axis]}, {-pole[axis]}});
+        const auto v = offset && span ? detail::exact::rounded_ratio(*offset, *span) : std::nullopt;
         if (v && 0 <= *v && *v <= 1) {
           return Vec3{side ? patch.u_knots.back() : patch.u_knots.front(), *v, 0};
         }
@@ -709,7 +748,7 @@ std::optional<Model> rebind_identical_rims(
   return std::move(joined->model);
 }
 
-std::optional<Model> align_planar_source_rims(
+std::optional<Model> align_source_rims(
     const Model &source,
     const std::array<std::span<const AnalyticFaceRegion>, 2> &operands,
     double tolerance,
@@ -733,13 +772,18 @@ std::optional<Model> align_planar_source_rims(
       const std::array faces{face(working, left.face), face(working, right.face)};
       const std::array supports{surface(working, faces[0]->surface),
                                 surface(working, faces[1]->surface)};
-      if (supports[0]->kind != SurfaceKind::Plane || supports[1]->kind != SurfaceKind::Plane) {
+      const bool same_chart = detail::same_spline_chart_coefficients(*supports[0], *supports[1], work);
+      if (!same_chart &&
+          (supports[0]->kind != SurfaceKind::Plane || supports[1]->kind != SurfaceKind::Plane))
+      {
         continue;
       }
-      const auto projection = planar_projection(*supports[0]);
-      if (!projection) {
+      const auto projection = same_chart ? std::nullopt : planar_projection(*supports[0]);
+      if (!same_chart && !projection) {
         continue;
       }
+      const bool same_plane = !same_chart &&
+                              common_planar_projection(*supports[0], *supports[1]).has_value();
       std::array<std::vector<SupportPlaneFaceOutline>, 2> outlines;
       for (int side = 0; side < 2; ++side) {
         SupportPlaneFaceOutline outline{faces[side]->id, {}, {}};
@@ -751,25 +795,50 @@ std::optional<Model> align_planar_source_rims(
             --work;
             const Edge &edge = *solid::edge(working, use.edge);
             const Curve &line = *curve(working, edge.curve);
-            if (line.kind != CurveKind::Line) {
+            if (!same_chart && line.kind != CurveKind::Line &&
+                !(same_plane && line.kind == CurveKind::BSpline))
+            {
               continue;
             }
             const std::array ends{vertex(working, edge.vertices[0])->position,
                                   vertex(working, edge.vertices[1])->position};
-            bool exact = true;
-            for (int end = 0; end < 2; ++end) {
+            if (same_chart) {
+              if (length(evaluate(line, edge.start) - ends[0]) <= tolerance / 16 &&
+                  length(evaluate(line, edge.end) - ends[1]) <= tolerance / 16)
+              {
+                outline.rims.push_back({edge.id, ends, false});
+              }
+              continue;
+            }
+            bool exact = line.kind == CurveKind::Line;
+            for (int end = 0; exact && end < 2; ++end) {
               const double t = end == 0 ? edge.start : edge.end;
               exact &= detail::exact::line_plane_sign(*supports[side], line, t) == 0;
               if (side == 1) {
                 exact &= detail::exact::line_plane_sign(*supports[0], line, t) == 0;
               }
-              for (int axis = 0; axis < 3; ++axis) {
-                exact &= detail::exact::product_sum_sign(
-                             {{ends[end][axis]}, {-line.origin[axis]}, {-line.u[axis], t}}) == 0;
-              }
+              exact &= detail::exact_curve_point(line, t, ends[end], [] {}) ||
+                       detail::matches_rounded_line_endpoint(line, ends[end], t, tolerance) ||
+                       represented_axial_line_end(line, t, ends[end]);
             }
             if (exact) {
-              outline.lines.push_back({edge.id, ends});
+              outline.rims.push_back({edge.id, ends});
+              continue;
+            }
+            if (same_plane) {
+              if (line.spline) {
+                const size_t cost = line.spline->knots.size() + line.spline->poles.size();
+                if (cost > work) {
+                  return false;
+                }
+                work -= cost;
+              }
+              if (length(evaluate(line, edge.start) - ends[0]) <= tolerance / 16 &&
+                  length(evaluate(line, edge.end) - ends[1]) <= tolerance / 16 &&
+                  planar_parameter_curve(line, edge, *supports[0], tolerance))
+              {
+                outline.rims.push_back({edge.id, ends, false});
+              }
             }
           }
           return true;
@@ -779,10 +848,10 @@ std::optional<Model> align_planar_source_rims(
         }
         outlines[side].push_back(std::move(outline));
       }
-      if (auto candidate = prepare_overlapping_coplanar_rims(
-              working, outlines, *projection, receiving, tolerance, work))
+      if (auto candidate = prepare_overlapping_rims(
+              working, outlines, projection, receiving, tolerance, work))
       {
-        shared_rims = true;
+        shared_rims |= !same_chart;
         aligned = std::move(candidate);
       }
     }
@@ -1606,7 +1675,7 @@ std::optional<NativeFaceAssembly> prove_support_plane_contact(
             }
           }
           if (!face_side) {
-            border.lines.push_back({edge.id, ends});
+            border.rims.push_back({edge.id, ends});
           }
         }
         return true;
@@ -1640,7 +1709,7 @@ std::optional<NativeFaceAssembly> prove_support_plane_contact(
         // direction with an exact sign test. A supporting line of either
         // finite outline can separate the two regions, including a shared
         // edge at an arbitrary angle in their common plane.
-        for (const auto &line : first.lines) {
+        for (const auto &line : first.rims) {
           const auto &[p, q] = line.ends;
           if (!has_work()) {
             return false;
@@ -1702,7 +1771,7 @@ std::optional<NativeFaceAssembly> prove_support_plane_contact(
         };
         std::optional<Model> aligned;
         if (std::ranges::all_of(caps[0], straight) && std::ranges::all_of(caps[1], straight)) {
-          aligned = prepare_overlapping_coplanar_rims(
+          aligned = prepare_overlapping_rims(
               source, caps, projection, body_faces[1], tolerance, work);
         }
         if (work) {
@@ -2662,7 +2731,7 @@ try {
     if (auto result = solve_projected(projected->model)) {
       return result;
     }
-    if (auto aligned = align_planar_source_rims(projected->model, operands,
+    if (auto aligned = align_source_rims(projected->model, operands,
                                                 policy.discovery.tolerance.distance,
                                                 options.boolean.max_shared_region_visits / 4, true))
     {
@@ -2722,7 +2791,7 @@ try {
   if (operation == BooleanOperation::Union && has_fitted_cap(first) && has_fitted_cap(second)) {
     // Opposite saved caps with fitted rings can require expensive curved
     // pair searches. Try the independent resection proof before that search.
-    if (const auto aligned = align_planar_source_rims(
+    if (const auto aligned = align_source_rims(
             source, {first, second}, options.boolean.classification.tolerance.distance,
             options.boolean.max_shared_region_visits / 4, true))
     {
@@ -2800,7 +2869,7 @@ try {
     // needed when a saved edit encoded a straight rim on a spline or left
     // a rounded coordinate at a newly shared sweep vertex.
     for (const bool normalize_affine : {false, true}) {
-      if (const auto aligned = align_planar_source_rims(
+      if (const auto aligned = align_source_rims(
               source,
               {first, second},
               options.boolean.classification.tolerance.distance,
@@ -2877,7 +2946,7 @@ try {
       if (auto result = solve(*recovered, failure)) {
         return result;
       }
-      if (auto aligned = align_planar_source_rims(*recovered, operands,
+      if (auto aligned = align_source_rims(*recovered, operands,
                                                   options.collection.discovery.tolerance.distance,
                                                   options.boolean.max_shared_region_visits / 4,
                                                   true))

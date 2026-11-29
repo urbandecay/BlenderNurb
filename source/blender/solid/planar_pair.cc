@@ -375,8 +375,9 @@ void reconcile_spline_crossings_on_planar_rims(const Model &source,
       ordinary.attachments.front() = anchor.attachments.front();
     }
   }
-  // Two independently fitted sections can round both the trim parameter
-  // and UV differently. Coincident positions select candidates only.
+  // Neighboring sections can round the trim parameter or UV differently,
+  // including when one of them has a witness for its rounded line split.
+  // Coincident positions select candidates only.
   for (const auto &[key, group] : coincident_positions) {
     visit();
     if (!map_visits || group.size() != 2 || group[0].first.plane == group[1].first.plane) {
@@ -387,16 +388,34 @@ void reconcile_spline_crossings_on_planar_rims(const Model &source,
       return !hit.tangent_quadric && !hit.rounded_line_point && !hit.crossing_line &&
              !hit.rounded_line_spline && !hit.rounded_line_conic && !hit.rounded_spline_root;
     };
+    const auto witnessed_line_hit = [](const EdgeIntersectionParameter &hit) {
+      return hit.rounded_line_point && hit.rounded_line_spline && !hit.crossing_line &&
+             !hit.tangent_quadric && !hit.rounded_line_conic && !hit.rounded_spline_root;
+    };
     const auto &ah = a.attachments.front(), &bh = b.attachments.front();
-    if (!plain_line_hit(ah) || !plain_line_hit(bh) || a.position != b.position) {
+    const bool has_witness = (witnessed_line_hit(ah) && plain_line_hit(bh)) ||
+                             (witnessed_line_hit(bh) && plain_line_hit(ah));
+    if ((!has_witness && !(plain_line_hit(ah) && plain_line_hit(bh))) ||
+        a.position != b.position)
+    {
       continue;
     }
     const auto [low, high] = std::minmax(ah.parameter, bh.parameter);
-    if (low == high || std::nextafter(std::nextafter(low, INFINITY), INFINITY) < high) {
+    if ((low == high) != has_witness ||
+        std::nextafter(std::nextafter(low, INFINITY), INFINITY) < high)
+    {
       continue;
     }
     const Edge &rim = *edges.at(std::get<0>(key));
     const Curve &line = *curves.at(rim.curve);
+    if (has_witness && !std::ranges::all_of(group, [&](const auto &entry) {
+          const Surface &plane = *surfaces.at(entry.first.plane);
+          return detail::exact::line_plane_sign(plane, line, rim.start) == 0 &&
+                 detail::exact::line_plane_sign(plane, line, rim.end) == 0;
+        }))
+    {
+      continue;
+    }
     const Surface &spline = *surfaces.at(group[0].first.spline);
     const auto chart = spline_domain(*spline.spline);
     const double epsilon = 128 * std::numeric_limits<double>::epsilon();
@@ -427,7 +446,9 @@ void reconcile_spline_crossings_on_planar_rims(const Model &source,
     };
     auto anchor = cut_end(a), fitted = cut_end(b);
     IntersectionEvent *anchor_event = &a, *fitted_event = &b;
-    if (std::get<1>(anchor)->parameter_curve->kind != CurveKind::Line) {
+    if (has_witness ? witnessed_line_hit(bh) :
+                      std::get<1>(anchor)->parameter_curve->kind != CurveKind::Line)
+    {
       std::swap(anchor, fitted);
       std::swap(anchor_event, fitted_event);
     }
@@ -437,11 +458,15 @@ void reconcile_spline_crossings_on_planar_rims(const Model &source,
       continue;
     }
     const Curve &anchor_map = *anchor_use->parameter_curve, &old_map = *new_use->parameter_curve;
+    const Vec3 point = evaluate(anchor_map, anchor_t), old_point = evaluate(old_map, new_t);
+    if (has_witness && point == old_point) {
+      fitted_event->attachments.front() = anchor_event->attachments.front();
+      continue;
+    }
     if (anchor_map.kind != CurveKind::Line || !old_map.spline || new_cut->source_edge) {
       continue;
     }
     const auto domain = spline_domain(*old_map.spline);
-    const Vec3 point = evaluate(anchor_map, anchor_t), old_point = evaluate(old_map, new_t);
     if (!domain ||
         length(point - old_point) > epsilon * std::max({1., length(point), length(old_point)}) ||
         ((new_t != domain->min || new_t != old_map.spline->knots.front()) &&
@@ -2626,7 +2651,7 @@ struct IndependentSplinePair {
   size_t chart_visits = 0;
 };
 
-std::vector<IndependentSplinePair> collect_independent_spline_pairs(
+std::vector<std::optional<IndependentSplinePair>> collect_independent_spline_pairs(
     const Model &source,
     std::span<const PlanarQuadricFacePair> pairs,
     const PlanarQuadricBatchOptions &options,
@@ -2638,7 +2663,8 @@ std::vector<IndependentSplinePair> collect_independent_spline_pairs(
     return {};
   }
   // Give each pair a fixed share so the aggregate remains bounded and
-  // thread scheduling does not affect discovery or event order.
+  // thread scheduling does not affect discovery or event order. Keep
+  // completed proofs even when another pair needs more than its share.
   BoundaryPlaneOptions discovery = options.discovery;
   discovery.max_conic_visits /= count;
   discovery.max_junction_visits /= count;
@@ -2662,7 +2688,7 @@ std::vector<IndependentSplinePair> collect_independent_spline_pairs(
   if (!lock.owns_lock()) {
     return {};
   }
-  std::vector<IndependentSplinePair> results(count);
+  std::vector<std::optional<IndependentSplinePair>> results(count);
   std::atomic_size_t next = 0;
   std::atomic_bool failed = false;
   const auto collect = [&]() {
@@ -2675,20 +2701,23 @@ std::vector<IndependentSplinePair> collect_independent_spline_pairs(
         }
         const PlanarQuadricFacePair &pair = pairs[index];
         size_t work = chart_limit;
-        auto section = detail::collect_spline_spline_face_cuts(
-            source, {pair.plane_face, pair.quadric_face}, pair.charts, discovery,
-            map_limit, cut_limit, work, segment_limit, &plane_cache);
-        if (work > chart_limit || section.events.size() > discovery.max_events ||
-            section.cuts.size() > cut_limit || section.verification_visits > map_limit ||
-            section.fitted_segments > segment_limit ||
-            section.junction_visits > discovery.max_junction_visits ||
-            section.spline_visits > discovery.max_spline_visits ||
-            section.spline_coefficient_updates > discovery.max_spline_coefficient_updates)
-        {
-          failed.store(true, std::memory_order_relaxed);
-          return;
+        try {
+          auto section = detail::collect_spline_spline_face_cuts(
+              source, {pair.plane_face, pair.quadric_face}, pair.charts, discovery,
+              map_limit, cut_limit, work, segment_limit, &plane_cache);
+          if (work <= chart_limit && section.events.size() <= discovery.max_events &&
+              section.cuts.size() <= cut_limit && section.verification_visits <= map_limit &&
+              section.fitted_segments <= segment_limit &&
+              section.junction_visits <= discovery.max_junction_visits &&
+              section.spline_visits <= discovery.max_spline_visits &&
+              section.spline_coefficient_updates <= discovery.max_spline_coefficient_updates)
+          {
+            results[index].emplace(IndependentSplinePair{std::move(section), chart_limit - work});
+          }
         }
-        results[index] = {std::move(section), chart_limit - work};
+        catch (const std::runtime_error &) {
+          // Retry this pair with the remaining shared work during ordered collection.
+        }
       }
     }
     catch (...) {
@@ -2816,7 +2845,7 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
     }
     return false;
   };
-  std::vector<IndependentSplinePair> parallel_sections;
+  std::vector<std::optional<IndependentSplinePair>> parallel_sections;
   size_t parallel_start = 0, parallel_until = 0;
   const auto spline_face = [&](Id id) {
     const Face *boundary = face(source, id);
@@ -2926,14 +2955,27 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
                 budget.max_surface_box_visits = regular_chart_work;
                 parallel_sections = collect_independent_spline_pairs(
                     source, pending.first(count), budget, plane_cache);
-                *used_parallel_collection |= !parallel_sections.empty();
               }
               if (used_parallel_collection && index >= parallel_start &&
                   index - parallel_start < parallel_sections.size())
               {
                 auto &prepared = parallel_sections[index - parallel_start];
-                regular_chart_work -= prepared.chart_visits;
-                return std::move(prepared.section);
+                if (prepared && prepared->chart_visits <= regular_chart_work) {
+                  auto &section = prepared->section;
+                  if (section.events.size() <= options.discovery.max_events - events.size() &&
+                      section.cuts.size() <= cut_limit &&
+                      section.verification_visits <= remaining.max_map_visits &&
+                      section.fitted_segments <= remaining.max_map_segments &&
+                      section.junction_visits <= remaining.discovery.max_junction_visits &&
+                      section.spline_visits <= remaining.discovery.max_spline_visits &&
+                      section.spline_coefficient_updates <=
+                          remaining.discovery.max_spline_coefficient_updates)
+                  {
+                    *used_parallel_collection = true;
+                    regular_chart_work -= prepared->chart_visits;
+                    return std::move(section);
+                  }
+                }
               }
             }
             return detail::collect_spline_spline_face_cuts(

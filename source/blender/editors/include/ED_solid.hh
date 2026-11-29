@@ -71,7 +71,9 @@ class Session {
              bool reuse_topology = false,
              const solid::Affine *affine = nullptr,
              std::shared_ptr<const solid::DisplayMesh> samples = nullptr,
-             const FaceOrigins *face_origins = nullptr);
+             const FaceOrigins *face_origins = nullptr,
+             bool try_append = false);
+  const solid::ValidatedModel *validate_source(std::string *error);
   /** Publish a preview that already owns the exact immutable model certificate and samples. */
   bool apply(bContext *C,
              bke::solid_host::Snapshot candidate,

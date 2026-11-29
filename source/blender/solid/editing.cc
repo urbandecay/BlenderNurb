@@ -7,6 +7,7 @@
 #include "extrusion.hh"
 #include "fillet_intern.hh"
 #include "id_index.hh"
+#include "SOL_spline.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -306,9 +307,11 @@ bool reset_lines(Model &m, std::string *error)
 
 std::optional<EditResult> duplicate_elements(const Model &model,
                                              Selection selection,
-                                             std::string *error)
+                                             std::string *error,
+                                             const ValidatedModel *validation)
 {
-  if (!validate_source(model, error))
+  const bool checked = validation && &validation->model() == &model;
+  if (!checked && !validate_source(model, error))
     return {};
   selection = normalize_selection(model, std::move(selection));
   if (selection.vertices.empty()) {
@@ -409,7 +412,7 @@ std::optional<EditResult> duplicate_elements(const Model &model,
   result.selection.active = ids.contains(selection.active) ? ids.at(selection.active) :
                                                              result.selection.vertices.back();
   result.selection = normalize_selection(out, std::move(result.selection));
-  if (!validate_source(out, error))
+  if (!(checked ? validation->validate_append(out, error) : validate_source(out, error)))
     return {};
   return result;
 }
@@ -1730,9 +1733,24 @@ std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion:
 std::optional<EditResult> extrude_elements(const Model &model,
                                            Selection selection,
                                            Vec3 offset,
-                                           std::string *error)
+                                           std::string *error,
+                                           const ValidatedModel *validation)
 {
-  if (!validate(model, error))
+  const bool checked = validation && &validation->model() == &model && selection.mode == 2;
+  const bool has_spline =
+      std::any_of(model.curves.begin(), model.curves.end(), [](const Curve &curve) {
+        return curve.kind == CurveKind::BSpline;
+      }) ||
+      std::any_of(model.surfaces.begin(), model.surfaces.end(), [](const Surface &surface) {
+        return surface.kind == SurfaceKind::BSpline;
+      });
+  const bool spline_edge_extrusion = has_spline && selection.mode == 2 &&
+                                     !selection.edges.empty() && selection.faces.empty();
+  if (has_spline && !spline_edge_extrusion) {
+    fail(error, "Spline geometry currently supports selected-edge extrusion only");
+    return {};
+  }
+  if (!checked && !(spline_edge_extrusion ? validate_source(model, error) : validate(model, error)))
     return {};
   selection = normalize_selection(model, std::move(selection));
   if (!finite(offset) || !(length(offset) > 0) || selection.vertices.empty()) {
@@ -1787,6 +1805,12 @@ std::optional<EditResult> extrude_elements(const Model &model,
       Curve shifted = c;
       shifted.id = out.next_id++;
       shifted.origin = shifted.origin + offset;
+      if (shifted.kind == CurveKind::BSpline) {
+        auto spline = std::make_shared<RationalBSplineCurve>(*shifted.spline);
+        for (Vec3 &pole : spline->poles)
+          pole = pole + offset;
+        shifted.spline = std::move(spline);
+      }
       if (shifted.kind == CurveKind::RationalQuadratic) {
         shifted.u = shifted.u + offset;
         shifted.v = shifted.v + offset;
@@ -1817,17 +1841,34 @@ std::optional<EditResult> extrude_elements(const Model &model,
       for (const Coedge &use : f.outer)
         if (use.edge == id)
           sign = -f.orientation * (use.reversed ? -1 : 1);
-    out.faces.push_back(
-        {out.next_id++,
-         support,
-         {{id, false}, {rails[e.vertices[1]], false}, {next, true}, {rails[e.vertices[0]], true}},
-         {},
-         sign});
+    Face wall{out.next_id++,
+              support,
+              {{id, false},
+               {rails[e.vertices[1]], false},
+               {next, true},
+               {rails[e.vertices[0]], true}},
+              {},
+              sign};
+    if (c.kind == CurveKind::BSpline) {
+      const double interval = e.end - e.start;
+      const double inverse_interval = 1 / interval;
+      const double profile_offset = -e.start / interval;
+      if (!std::isfinite(inverse_interval) || !std::isfinite(profile_offset)) {
+        fail(error, "Spline edge parameter range is too small for an extrusion chart");
+        return {};
+      }
+      wall.outer[0].parameter_curve = std::make_shared<const Curve>(
+          Curve{0, CurveKind::Line, {profile_offset, 0, 0}, {inverse_interval, 0, 0}});
+      wall.outer[2].parameter_curve = std::make_shared<const Curve>(
+          Curve{0, CurveKind::Line, {profile_offset, 1, 0}, {inverse_interval, 0, 0}});
+    }
+    out.faces.push_back(std::move(wall));
     result.selection.edges.push_back(next);
     result.selection.active = result.selection.mode == 2 ? next : result.selection.active;
   }
   result.selection = normalize_selection(out, std::move(result.selection));
-  if (!validate(out, error))
+  if (!(checked ? validation->validate_append(out, error) :
+        spline_edge_extrusion ? validate_source(out, error) : validate(out, error)))
     return {};
   return result;
 }

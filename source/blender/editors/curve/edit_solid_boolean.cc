@@ -983,7 +983,8 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
   auto apply = [&](const Operand &a,
                    const Operand &b,
                    Operation operation,
-                   std::optional<solid::BooleanReplay> *first_failure = nullptr)
+                   std::optional<solid::BooleanReplay> *first_failure = nullptr,
+                   Operand *split_inside = nullptr)
       -> std::optional<Operand> {
     solid::Model combined;
     FaceOrigins combined_origins;
@@ -995,45 +996,65 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
     append_source_components(combined, b.model, face_ids(b.model), {}, &combined_origins, &b.origins);
     for (size_t i = first; i < combined.faces.size(); ++i)
       b_faces.push_back(combined.faces[i].id);
-    solid::BooleanResult boolean_result = solid::boolean_bodies_result(
-        combined, a_faces, b_faces, operation, preserve_source_faces);
-    if (!boolean_result.succeeded() &&
-        boolean_result.diagnostics.path == solid::BooleanPath::AnalyticRegions)
-    {
-      solid::Model repaired;
-      if (bke::nurbs::rechart_legacy_solid_round_corners(combined, repaired)) {
-        auto retry = solid::boolean_bodies_result(
-            repaired, a_faces, b_faces, operation, preserve_source_faces);
-        if (retry.succeeded() && retry.model) {
-          boolean_result = std::move(retry);
+    const auto solve = [&](Operation kind) {
+      return solid::boolean_bodies_result(combined, a_faces, b_faces, kind, preserve_source_faces);
+    };
+    const auto finish = [&](Operation kind,
+                            solid::BooleanResult solved) -> std::optional<Operand> {
+      if (!solved.succeeded() && solved.diagnostics.path == solid::BooleanPath::AnalyticRegions) {
+        solid::Model repaired;
+        if (bke::nurbs::rechart_legacy_solid_round_corners(combined, repaired)) {
+          auto retry = solid::boolean_bodies_result(
+              repaired, a_faces, b_faces, kind, preserve_source_faces);
+          if (retry.succeeded()) {
+            solved = std::move(retry);
+          }
         }
       }
+      trace_kernel_result(solved, kind, a_faces, b_faces);
+      if (!solved.succeeded()) {
+        if (!first_failure) {
+          capture_boolean_failure(combined, a_faces, b_faces, kind);
+        }
+        else if (!*first_failure) {
+          const char *directory = std::getenv("BLENDER_SOLID_BOOLEAN_CAPTURE_DIR");
+          if (directory && directory[0] != '\0') {
+            first_failure->emplace(solid::BooleanReplay{
+                std::move(combined), std::move(a_faces), std::move(b_faces), kind});
+          }
+        }
+        if (error) {
+          *error = solved.message.empty() ? "Native Solid Boolean failed" : solved.message;
+        }
+        return {};
+      }
+      Operand result{std::move(*solved.model), {}};
+      for (const solid::BooleanFaceSource &entry : solved.face_sources) {
+        if (const auto origin = combined_origins.find(entry.source); origin != combined_origins.end())
+        {
+          result.origins.emplace(entry.face, origin->second);
+        }
+      }
+      return result;
+    };
+    if (!split_inside) {
+      return finish(operation, solve(operation));
     }
-    trace_kernel_result(boolean_result, operation, a_faces, b_faces);
-    if (!boolean_result.succeeded() || !boolean_result.model) {
-      if (!first_failure) {
-        capture_boolean_failure(combined, a_faces, b_faces, operation);
-      }
-      else if (!*first_failure) {
-        const char *directory = std::getenv("BLENDER_SOLID_BOOLEAN_CAPTURE_DIR");
-        if (directory && directory[0] != '\0') {
-          first_failure->emplace(solid::BooleanReplay{
-              std::move(combined), std::move(a_faces), std::move(b_faces), operation});
-        }
-      }
-      if (error) {
-        *error = boolean_result.message.empty() ? "Native Solid Boolean failed" :
-                                                  boolean_result.message;
-      }
+    // The two Split pieces use the same cut graph and material classification.
+    auto [outside, inside] = solid::split_closed_bodies_results(
+        combined, a_faces, b_faces, preserve_source_faces);
+    // Retain each piece's ordinary recovery path if the shared solve fails.
+    auto result = finish(Operation::Subtract,
+                         outside.succeeded() ? std::move(outside) : solve(Operation::Subtract));
+    if (!result) {
       return {};
     }
-    Operand result{std::move(*boolean_result.model), {}};
-    for (const solid::BooleanFaceSource &entry : boolean_result.face_sources) {
-      if (const auto origin = combined_origins.find(entry.source); origin != combined_origins.end())
-      {
-        result.origins.emplace(entry.face, origin->second);
-      }
+    auto inner = finish(Operation::Intersect,
+                        inside.succeeded() ? std::move(inside) : solve(Operation::Intersect));
+    if (!inner) {
+      return {};
     }
+    *split_inside = std::move(*inner);
     return result;
   };
   const int mode = RNA_enum_get(op->ptr, "operation_mode");
@@ -1177,15 +1198,13 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
                                                 RNA_boolean_get(op->ptr, "invert_cutter")) ?
                                       Operation::Intersect :
                                       Operation::Subtract;
-      auto result = apply(target, cutter, operation);
+      Operand inside;
+      auto result = apply(target, cutter, operation, nullptr, mode == 3 ? &inside : nullptr);
       if (!result)
         return {};
       outputs.push_back(std::move(*result));
       if (mode == 3) {
-        auto inside = apply(target, cutter, Operation::Intersect);
-        if (!inside)
-          return {};
-        outputs.push_back(std::move(*inside));
+        outputs.push_back(std::move(inside));
       }
     }
     if (mode != 3 && RNA_boolean_get(op->ptr, "merge_results") && outputs.size() > 1) {

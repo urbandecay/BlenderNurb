@@ -1306,7 +1306,8 @@ bool Session::apply(bContext *C,
                     bool reuse_topology,
                     const solid::Affine *affine,
                     std::shared_ptr<const solid::DisplayMesh> samples,
-                    const FaceOrigins *face_origins)
+                    const FaceOrigins *face_origins,
+                    bool try_append)
 {
   if (affine && !face_origins && candidate.face_sources.empty() &&
       has_appearance(*id_cast<Mesh *>(object_->data)))
@@ -1317,6 +1318,16 @@ bool Session::apply(bContext *C,
                                  std::move(candidate.selection),
                                  revision_};
   next.display_samples = std::move(samples);
+  if (try_append && source_.validation) {
+    next.validation = solid::ValidatedModel::create_appended(next.model, *source_.validation);
+    if (next.validation && source_.display_samples) {
+      if (auto appended = solid::tessellate_appended(
+              *source_.model, *next.model, *source_.display_samples))
+      {
+        next.display_samples = std::make_shared<const solid::DisplayMesh>(std::move(*appended));
+      }
+    }
+  }
   if (reuse_topology && affine) {
     const auto &m = *affine;
     const auto &a = m.columns[0], &b = m.columns[1], &c = m.columns[2];
@@ -1368,6 +1379,14 @@ bool Session::apply(bContext *C,
                          &source_,
                          candidate.face_sources,
                          &appearance_backup_);
+}
+
+const solid::ValidatedModel *Session::validate_source(std::string *error)
+{
+  if (!source_.validation || !source_.validation->matches(source_.model)) {
+    source_.validation = solid::ValidatedModel::create(source_.model, error);
+  }
+  return source_.validation ? &*source_.validation : nullptr;
 }
 
 bool Session::apply(bContext *C,
@@ -1889,6 +1908,13 @@ static std::optional<solid::Profile> prepare(const ed::solid_editor::Session &se
                                              std::string &error,
                                              const bool allow_boundary_cap = false)
 {
+  const auto &source = session.source();
+  if (!allow_boundary_cap && source.selection.mode == 2 && source.selection.edges.size() == 1) {
+    const auto *edge = solid::edge(*source.model, source.selection.edges.front());
+    if (edge && edge->vertices[0] != edge->vertices[1]) {
+      return {};
+    }
+  }
   return solid::prepare_profile(
       *session.source().model, session.source().selection, &error, allow_boundary_cap);
 }
@@ -2181,11 +2207,12 @@ static wmOperatorStatus extrude_exec(bContext *C, wmOperator *op)
   }
   else if (preview && (vector_offset || !profile)) {
     error.clear();
+    const auto *validation = selection_mode == 2 ? preview->validate_source(&error) : nullptr;
     result = solid::extrude_elements(*preview->source().model,
                                      preview->source().selection,
                                      vector_offset ? solid::Vec3{offset[0], offset[1], offset[2]} :
                                                      solid::Vec3{0, 0, distance_get(op)},
-                                     &error);
+                                     &error, validation);
   }
   else if (preview && profile && profile->attached && selection_mode == 4)
     result = solid::extrude_elements(*preview->source().model,
@@ -2197,7 +2224,9 @@ static wmOperatorStatus extrude_exec(bContext *C, wmOperator *op)
   if (result && profile && !vector_offset && method != 3 && method != 2)
     result->selection = selection_for_face(
         result->model, result->selection.active, selection_mode);
-  if (!result || !preview->apply(C, std::move(*result), &error)) {
+  if (!result || !preview->apply(
+                     C, std::move(*result), &error, false, nullptr, nullptr, nullptr,
+                     selection_mode == 2)) {
     BKE_report(op->reports, RPT_ERROR, error.c_str());
     return OPERATOR_CANCELLED;
   }
@@ -2408,7 +2437,11 @@ static void update(bContext *C, wmOperator *op)
       }
     }
     else {
-      result = solid::extrude_elements(*source.model, source.selection, data.offset, &data.error);
+      const auto *validation = source.selection.mode == 2 ?
+                                   data.preview->validate_source(&data.error) :
+                                   nullptr;
+      result = solid::extrude_elements(
+          *source.model, source.selection, data.offset, &data.error, validation);
     }
   }
   if (data.bevel && data.distance > 0) {
@@ -2453,8 +2486,9 @@ static void update(bContext *C, wmOperator *op)
     data.bevel_limit_reached = false;
   }
   else {
-    const bool candidate_valid = result &&
-                                 data.preview->apply(C, std::move(*result), &data.error, true);
+    const bool candidate_valid = result && data.preview->apply(
+        C, std::move(*result), &data.error, true, nullptr, nullptr, nullptr,
+        !data.bevel && source.selection.mode == 2);
     if (data.bevel && candidate_valid) {
       data.valid = true;
       data.bevel_has_valid_preview = true;
@@ -2831,10 +2865,11 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
 {
   std::string error;
   auto session = ed::solid_editor::Session::begin(C, &error);
-  auto result = session ? solid::duplicate_elements(
-                              *session->source().model, session->source().selection, &error) :
+  const auto *validation = session ? session->validate_source(&error) : nullptr;
+  auto result = validation ? solid::duplicate_elements(
+                              *session->source().model, session->source().selection, &error, validation) :
                           std::nullopt;
-  if (!result || !session->apply(C, std::move(*result), &error)) {
+  if (!result || !session->apply(C, std::move(*result), &error, false, nullptr, nullptr, nullptr, true)) {
     BKE_report(op->reports, RPT_ERROR, error.c_str());
     return OPERATOR_CANCELLED;
   }

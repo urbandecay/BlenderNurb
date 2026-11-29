@@ -2661,7 +2661,8 @@ BooleanResult boolean_bodies_result(const Model &source,
 
 std::array<BooleanResult, 2> split_closed_bodies_results(const Model &source,
                                                          std::span<const Id> first,
-                                                         std::span<const Id> second)
+                                                         std::span<const Id> second,
+                                                         bool preserve_source_faces)
 {
   const detail::ScopedParameterCurveProofs parameter_proofs;
   const auto started = std::chrono::steady_clock::now();
@@ -2671,7 +2672,8 @@ std::array<BooleanResult, 2> split_closed_bodies_results(const Model &source,
                                    .count();
     std::shared_ptr<const detail::PreparedAnalyticRegions> regions;
     const auto run = [&](BooleanOperation operation) {
-      auto result = solve_boolean_bodies(working, first, second, operation, &regions);
+      auto result = solve_boolean_bodies(
+          working, first, second, operation, &regions, preserve_source_faces);
       return frame ? project_boolean_result(std::move(result), *frame, source, preparation) :
                      std::move(result);
     };

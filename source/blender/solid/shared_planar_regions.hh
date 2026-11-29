@@ -46,7 +46,7 @@ inline SharedPlanarRegionMatches match_shared_planar_regions(const Model &model,
     const Face *face = nullptr;
     int outer_sense = 0;
     std::map<Loop,int> holes;
-    std::optional<AxisAlignedSplineSweep> sweep;
+    std::optional<int> sweep;
   };
   std::map<Key,std::array<Entry,2>> index;
   const IdIndex<Face> faces(model.faces); const IdIndex<Surface> surfaces(model.surfaces);
@@ -56,7 +56,7 @@ inline SharedPlanarRegionMatches match_shared_planar_regions(const Model &model,
     visit(); if (!unique.insert(id).second) throw std::runtime_error("Shared region candidates have repeated ownership");
     const Face &f = *faces.at(id);
     const Surface &support = *surfaces.at(f.surface);
-    const auto sweep = allow_spline_sweeps ? axis_aligned_spline_sweep(support) : std::nullopt;
+    const auto sweep = allow_spline_sweeps ? axis_aligned_spline_ruling(support) : std::nullopt;
     if (support.kind != SurfaceKind::Plane && !sweep) continue;
     std::set<Id> used;
     auto canonical = [&](const std::vector<Coedge> &loop) -> std::pair<Loop,int> {
@@ -204,7 +204,8 @@ inline SharedPlanarRegionMatches match_shared_planar_regions(const Model &model,
     const Surface &sa = *surfaces.at(a.surface),&sb = *surfaces.at(b.surface);
     if (pair[0].sweep || pair[1].sweep) {
       if (!pair[0].sweep || !pair[1].sweep ||
-          !have_same_spline_sweep_profile(sa, *pair[0].sweep, sb, *pair[1].sweep))
+          pair[0].sweep != pair[1].sweep ||
+          !have_same_spline_ruling_profile(sa, sb, *pair[0].sweep))
       {
         continue;
       }

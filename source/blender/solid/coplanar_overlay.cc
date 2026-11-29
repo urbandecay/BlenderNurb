@@ -8,6 +8,7 @@
 #include "boundary_interface.hh"
 #include "exact_predicates.hh"
 #include "id_index.hh"
+#include "planar_projection.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -141,6 +142,57 @@ double coplanar_uv_tolerance(const CoplanarBorders &b, const PlanarCutCrossingOp
     throw std::runtime_error("Coplanar chart precision exceeded range");
   }
   return tolerance;
+}
+
+/** The source topology already joins these rims. Prove that their projected
+ * lines have no second crossing, even if their endpoints rounded off the plane. */
+bool projected_line_endpoint(const Surface &plane,
+                             const Edge &a,
+                             const Curve &p,
+                             const Edge &b,
+                             const Curve &q,
+                             const IdIndex<Vertex> &vertices,
+                             double tolerance)
+{
+  const auto end = std::find_first_of(a.vertices.begin(), a.vertices.end(),
+                                      b.vertices.begin(), b.vertices.end());
+  const auto projection = detail::planar_projection(plane);
+  if (end == a.vertices.end() || !projection) {
+    return false;
+  }
+  const auto [x, y] = *projection;
+  const auto determinant = detail::exact::product_sum({{p.u[x], q.u[y]}, {-p.u[y], q.u[x]}});
+  if (!determinant || determinant->back() == 0) {
+    return false;
+  }
+  const Vec3 position = vertices.at(*end)->position;
+  const auto at_vertex = [&](const Curve &line, double endpoint, Vec3 direction) {
+    const auto numerator = detail::exact::product_sum({{q.origin[x], direction[y]},
+                                                        {-p.origin[x], direction[y]},
+                                                        {-q.origin[y], direction[x]},
+                                                        {p.origin[y], direction[x]}});
+    const auto root = numerator ? detail::exact::rounded_ratio(*numerator, *determinant) :
+                                  std::nullopt;
+    if (!root) {
+      return false;
+    }
+    const auto bounds = bound_curve(line,
+                                    std::min(endpoint, std::nextafter(*root, -INFINITY)),
+                                    std::max(endpoint, std::nextafter(*root, INFINITY)));
+    if (!bounds) {
+      return false;
+    }
+    Vec3 extent;
+    for (int axis = 0; axis < 3; ++axis) {
+      extent[axis] = std::max(position[axis] - bounds->min[axis],
+                              bounds->max[axis] - position[axis]);
+    }
+    const double roundoff = 256 * std::numeric_limits<double>::epsilon() *
+                            std::max({1., length(position), length(line.origin)});
+    return length(extent) <= std::min(roundoff, tolerance / 32);
+  };
+  return at_vertex(p, end == a.vertices.begin() ? a.start : a.end, q.u) &&
+         at_vertex(q, *end == b.vertices[0] ? b.start : b.end, p.u);
 }
 
 CoplanarBorders discover_coplanar_borders(const Model &source,Id first,Id second,
@@ -280,6 +332,16 @@ CoplanarBorders discover_coplanar_borders(const Model &source,Id first,Id second
       return contacts;
     };
     if (!exact_analytic_borders.contains(aid) || !exact_analytic_borders.contains(bid)) {
+      if (kind(aid) == CurveKind::Line && kind(bid) == CurveKind::Line) {
+        const Edge &a = *edges.at(aid), &b = *edges.at(bid);
+        visit(4);
+        if (projected_line_endpoint(*planes[0], a, *curves.at(a.curve),
+                                     b, *curves.at(b.curve), vertices,
+                                     policy.distance_tolerance))
+        {
+          continue;
+        }
+      }
       if (rim) {
         auto contacts = rim_contacts();
         if (contacts) {

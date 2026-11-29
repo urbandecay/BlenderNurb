@@ -5091,6 +5091,37 @@ ParameterCurveCheck check_parameter_curve(const Curve &c, const Curve &uv,
   check.vertices = {{2,evaluate(uv,e.start)},{3,evaluate(uv,e.end)}};
   check.edges = {{4,1,{2,3},e.start,e.end}};
   if (!validate_source(check)) return result;
+  if (s.kind == SurfaceKind::Extrusion && profile && profile->kind == CurveKind::BSpline &&
+      profile->spline && c.kind == CurveKind::BSpline && c.spline &&
+      uv.kind == CurveKind::Line)
+  {
+    /* An extrusion wall's two spline rims use the profile's own parameter. Their
+     * parameter-space curves are straight lines across the wall chart, so matching
+     * the spline's rational control net proves the whole rim at once. This avoids
+     * asking the interval solver to rediscover the identity C(t) = C(t) + 0. */
+    const double span = s.end - s.start;
+    const bool unit_profile_parameter = uv.origin.x == -s.start / span &&
+                                        uv.u.x == 1 / span && uv.u.y == 0 &&
+                                        uv.origin.y == 0;
+    const bool upper_profile_parameter = uv.origin.x == -s.start / span &&
+                                         uv.u.x == 1 / span && uv.u.y == 0 &&
+                                         uv.origin.y == 1;
+    const double level = unit_profile_parameter ? 0.0 : upper_profile_parameter ? 1.0 : -1.0;
+    const RationalBSplineCurve &source = *profile->spline, &rim = *c.spline;
+    if (level >= 0 && source.degree == rim.degree && source.knots == rim.knots &&
+        source.weights == rim.weights && source.poles.size() == rim.poles.size())
+    {
+      const Vec3 translation = s.u * level;
+      const bool matches = std::equal(source.poles.begin(), source.poles.end(), rim.poles.begin(),
+                                      [&](Vec3 a, Vec3 b) {
+                                        return length((b - a) - translation) <= tolerance;
+                                      });
+      if (matches) {
+        result.status = ParameterCurveStatus::Verified;
+        return result;
+      }
+    }
+  }
   if (s.kind == SurfaceKind::Plane) {
     if (validate_planar_parameter_curve(c, uv, s, e, tolerance)) {
       result.status = ParameterCurveStatus::Verified;

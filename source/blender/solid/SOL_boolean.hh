@@ -109,7 +109,8 @@ BooleanResult boolean_bodies_result(const Model &source,
  * pieces receive the same validation as separate Boolean operations. */
 std::array<BooleanResult, 2> split_closed_bodies_results(const Model &source,
                                                          std::span<const Id> first,
-                                                         std::span<const Id> second);
+                                                         std::span<const Id> second,
+                                                         bool preserve_source_faces = false);
 struct NativeFaceAssembly {
   Model model;
   /** Connected boundary components by shared edge identity; cavity ownership and

@@ -1063,6 +1063,57 @@ int main()
   check(bool(next), error);
   check(next->model.faces.size() == 2, "Repeated edge extrusion");
   check(!extrude_elements(wire, s, {1, 0, 0}, &error), "Reject collapsed sheet");
+  {
+    Model spline_wire;
+    const RationalBSplineCurve spline{
+        2, {0, 0, 0, 1, 1, 1}, {{0, 0, 0}, {.5, 1, 0}, {1, 0, 0}}, {1, 1, 1}};
+    const auto profile = bspline_curve(spline, &error);
+    check(bool(profile), "Build curved extrusion profile: " + error);
+    Selection spline_selection;
+    check(append_curve(spline_wire, *profile, 0, 1, 0, 0, false, &spline_selection, &error),
+          "Append curved extrusion profile: " + error);
+    spline_selection.mode = 2;
+    check(validate_source(spline_wire, &error), "Validate curved extrusion input: " + error);
+    auto duplicate = duplicate_elements(spline_wire, spline_selection, &error);
+    check(bool(duplicate), "Duplicate a B-spline edge: " + error);
+    const auto duplicate_model = std::make_shared<const Model>(duplicate->model);
+    const auto duplicate_validation = ValidatedModel::create(duplicate_model, &error);
+    const auto duplicate_samples = tessellate(*duplicate_model, 64, &error);
+    check(bool(duplicate_validation) && bool(duplicate_samples), error);
+
+    const Vec3 first_offset{0, 0, 1};
+    auto first = extrude_elements(
+        *duplicate_model, duplicate->selection, first_offset, &error, &*duplicate_validation);
+    check(bool(first), "Extrude a B-spline edge: " + error);
+    check(validate_source(first->model, &error), "Validate first B-spline wall: " + error);
+    check(bool(tessellate(first->model, 32, &error)), "Display first B-spline wall: " + error);
+    const auto appended = std::make_shared<const Model>(first->model);
+    check(bool(ValidatedModel::create_appended(appended, *duplicate_validation, &error)), error);
+    const auto reused = tessellate_appended(*duplicate_model, *appended, *duplicate_samples);
+    check(reused && reused->polygons.size() > duplicate_samples->polygons.size(),
+          "Appending a spline wall must reuse the original loose edge samples");
+    const auto full_samples = tessellate(*appended, 64, &error);
+    check(full_samples && reused->positions == full_samples->positions &&
+              reused->vertex_source == full_samples->vertex_source &&
+              reused->edges == full_samples->edges && reused->edge_source == full_samples->edge_source &&
+              reused->polygons == full_samples->polygons,
+          "Cached spline extrusion must match a full rebuild's saved display order");
+    Model changed = *appended;
+    changed.vertices.front().position.x += 1;
+    check(!duplicate_validation->validate_append(changed),
+          "Append validation accepted a change to previously checked geometry");
+    const Edge &first_cap = *edge(first->model, first->selection.edges.front());
+    const Curve &first_cap_curve = *curve(first->model, first_cap.curve);
+    for (double t : {0.0, .25, .5, .75, 1.0})
+      check(length(evaluate(first_cap_curve, t) - (evaluate(*profile, t) + first_offset)) < 1e-12,
+            "Extruded spline cap control points must move with the cap");
+
+    const Vec3 second_offset{0, 1, 0};
+    auto second = extrude_elements(first->model, first->selection, second_offset, &error);
+    check(bool(second), "Extrude the new B-spline edge again: " + error);
+    check(validate_source(second->model, &error), "Validate chained B-spline walls: " + error);
+    check(bool(tessellate(second->model, 32, &error)), "Display chained B-spline walls: " + error);
+  }
   Selection tip_selection;
   tip_selection.vertices = {tip->model.vertices[1].id};
   auto wire_bevel = chamfer(tip->model, tip_selection, .1, true, &error);

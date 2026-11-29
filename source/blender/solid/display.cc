@@ -22,6 +22,7 @@
 #include <numeric>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace blender::solid {
 
@@ -1764,6 +1765,186 @@ std::optional<DisplayMesh> tessellate(const ValidatedModel &model, int segments,
                                       std::string *error, bool calculate_normals)
 {
   return tessellate_checked(model.model(), segments, error, calculate_normals);
+}
+
+std::optional<DisplayMesh> tessellate_appended(const Model &source,
+                                               const Model &appended,
+                                               const DisplayMesh &samples)
+{
+  Model patch;
+  patch.next_id = appended.next_id;
+  patch.faces.assign(appended.faces.begin() + source.faces.size(), appended.faces.end());
+  std::unordered_set<Id> rims, supports, curves, vertices;
+  for (const Face &face : patch.faces) {
+    if (face.group && face.group < source.next_id) {
+      return {};  // An existing logical face could change its display IDs.
+    }
+    supports.insert(face.surface);
+    for (const Coedge &use : face.outer) {
+      rims.insert(use.edge);
+    }
+    for (const auto &hole : face.holes) {
+      for (const Coedge &use : hole) {
+        rims.insert(use.edge);
+      }
+    }
+  }
+  for (const Surface &surface : appended.surfaces) {
+    if (supports.contains(surface.id)) {
+      patch.surfaces.push_back(surface);
+      curves.insert(surface.curve);
+      curves.insert(surface.other_curve);
+    }
+  }
+  for (const Edge &edge : appended.edges) {
+    if (edge.id >= source.next_id || rims.contains(edge.id)) {
+      patch.edges.push_back(edge);
+      curves.insert(edge.curve);
+      vertices.insert(edge.vertices.begin(), edge.vertices.end());
+    }
+  }
+  for (const Curve &curve : appended.curves) {
+    if (curves.contains(curve.id)) {
+      patch.curves.push_back(curve);
+    }
+  }
+  for (const Vertex &vertex : appended.vertices) {
+    if (vertex.id >= source.next_id || vertices.contains(vertex.id)) {
+      patch.vertices.push_back(vertex);
+    }
+  }
+  const int segments = std::ranges::any_of(source.surfaces, [](const Surface &s) {
+    return s.kind == SurfaceKind::Sphere;
+  }) ? 128 : 64;
+  auto added = tessellate_checked(patch, segments, nullptr, samples.has_analytic_normals);
+  if (!added) {
+    return {};
+  }
+
+  // Join existing edge samples and source vertices by identity. A shared rim with
+  // different sample positions or visibility needs a full display rebuild.
+  std::unordered_map<Id, int> old_vertices;
+  for (size_t i = 0; i < samples.vertex_source.size(); ++i) {
+    if (vertices.contains(samples.vertex_source[i])) {
+      old_vertices.emplace(samples.vertex_source[i], int(i));
+    }
+  }
+  std::unordered_map<Id, std::vector<std::array<int, 2>>> old_paths;
+  for (size_t i = 0; i < samples.edges.size(); ++i) {
+    if (rims.contains(samples.edge_source[i])) {
+      old_paths[samples.edge_source[i]].push_back(samples.edges[i]);
+    }
+  }
+  std::vector<int> remap(added->positions.size(), -1);
+  const auto match_point = [&](int from, int to) {
+    if (added->positions[from] != samples.positions[to] ||
+        added->vertex_source[from] != samples.vertex_source[to] ||
+        (remap[from] != -1 && remap[from] != to))
+    {
+      return false;
+    }
+    remap[from] = to;
+    return true;
+  };
+  for (size_t i = 0; i < added->vertex_source.size(); ++i) {
+    const Id id = added->vertex_source[i];
+    if (id && id < source.next_id) {
+      const auto found = old_vertices.find(id);
+      if (found == old_vertices.end() || !match_point(int(i), found->second)) {
+        return {};
+      }
+    }
+  }
+  std::unordered_map<Id, size_t> path_offsets;
+  for (size_t i = 0; i < added->edges.size(); ++i) {
+    const Id id = added->edge_source[i];
+    if (id && id < source.next_id) {
+      const auto path = old_paths.find(id);
+      const size_t offset = path_offsets[id]++;
+      if (path == old_paths.end() || offset >= path->second.size() ||
+          !match_point(added->edges[i][0], path->second[offset][0]) ||
+          !match_point(added->edges[i][1], path->second[offset][1]))
+      {
+        return {};
+      }
+    }
+  }
+  for (const auto &[id, path] : old_paths) {
+    if (path_offsets[id] != path.size()) {
+      return {};
+    }
+  }
+  DisplayMesh result = samples;
+  for (size_t i = 0; i < remap.size(); ++i) {
+    if (remap[i] == -1) {
+      remap[i] = int(result.positions.size());
+      result.positions.push_back(added->positions[i]);
+      result.vertex_source.push_back(added->vertex_source[i]);
+    }
+  }
+  for (size_t i = 0; i < added->edges.size(); ++i) {
+    const Id id = added->edge_source[i];
+    if (!id || id >= source.next_id) {
+      result.edges.push_back({remap[added->edges[i][0]], remap[added->edges[i][1]]});
+      result.edge_source.push_back(id);
+    }
+  }
+  if (!added->corner_parameters.empty()) {
+    result.corner_parameters.resize(result.polygons.size());
+  }
+  for (size_t i = 0; i < added->polygons.size(); ++i) {
+    for (int &vertex : added->polygons[i]) {
+      vertex = remap[vertex];
+    }
+    result.polygons.push_back(std::move(added->polygons[i]));
+    result.corner_normals.push_back(std::move(added->corner_normals[i]));
+    result.face_source.push_back(added->face_source[i]);
+    result.face_patch.push_back(added->face_patch[i]);
+    if (!result.corner_parameters.empty() || !added->corner_parameters.empty()) {
+      result.corner_parameters.push_back(added->corner_parameters.empty() ?
+                                            std::vector<SurfaceUV>{} :
+                                            std::move(added->corner_parameters[i]));
+    }
+  }
+
+  // Match a full tessellation's vertex order so saved UVs and materials can
+  // be reapplied when Blender rebuilds the display on file load.
+  std::fill(remap.begin(), remap.end(), -1);
+  remap.resize(result.positions.size(), -1);
+  std::vector<Vec3> positions;
+  std::vector<Id> vertex_sources;
+  positions.reserve(result.positions.size());
+  vertex_sources.reserve(result.vertex_source.size());
+  const auto order_point = [&](int index) {
+    if (remap[index] == -1) {
+      remap[index] = int(positions.size());
+      positions.push_back(result.positions[index]);
+      vertex_sources.push_back(result.vertex_source[index]);
+    }
+  };
+  for (size_t i = 0; i < result.vertex_source.size(); ++i) {
+    if (result.vertex_source[i]) {
+      order_point(int(i));
+    }
+  }
+  for (const auto &edge : result.edges) {
+    order_point(edge[0]);
+    order_point(edge[1]);
+  }
+  for (size_t i = 0; i < result.positions.size(); ++i) {
+    order_point(int(i));
+  }
+  result.positions = std::move(positions);
+  result.vertex_source = std::move(vertex_sources);
+  for (auto &edge : result.edges) {
+    edge = {remap[edge[0]], remap[edge[1]]};
+  }
+  for (auto &polygon : result.polygons) {
+    for (int &vertex : polygon) {
+      vertex = remap[vertex];
+    }
+  }
+  return result;
 }
 
 }  // namespace blender::solid

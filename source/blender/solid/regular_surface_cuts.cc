@@ -1016,10 +1016,11 @@ std::optional<OpenContact> reuse_cone_neighbor_contact(
   return result;
 }
 
-/** A neighboring planar cut can store a line parameter just outside the
- * mapped trim's isolated root. Prove both carriers cross the same target in
- * one roundoff-sized box before reusing the stored split. */
-std::optional<CurveSurfaceRootBounds> certify_rounded_line_contact(
+/** A neighboring planar cut can store parameters outside the mapped trim's
+ * isolated root. A fitted spline rim can differ from its lift by more than
+ * parameter roundoff. Require a small world-space enclosure and prove one
+ * crossing for the whole family between the spatial edge and its lift. */
+std::optional<CurveSurfaceRootBounds> certify_rounded_neighbor_contact(
     const Model &source,
     const Coedge &use,
     const SurfacePatch &owner,
@@ -1032,62 +1033,96 @@ std::optional<CurveSurfaceRootBounds> certify_rounded_line_contact(
 {
   const auto &hit = event.attachments.front();
   const Edge &rim = *edge(source, use.edge);
-  const Curve &line = *curve(source, rim.curve);
-  if (!chart_work || !hit.rounded_line_point || hit.rounded_line_spline ||
-      hit.rounded_line_conic || line.kind != CurveKind::Line ||
-      rounded_line_point_parameter(line, rim, event.position, tolerance) != hit.parameter)
+  const Curve &carrier = *curve(source, rim.curve);
+  if (!chart_work || !use.parameter_curve || hit.rounded_line_spline || hit.rounded_line_conic)
   {
     return {};
   }
-  const auto padding = [](double a, double b) {
+  const bool spline_rim = carrier.kind == CurveKind::BSpline;
+  if (carrier.kind == CurveKind::Line) {
+    if (!hit.rounded_line_point ||
+        rounded_line_point_parameter(carrier, rim, event.position, tolerance) != hit.parameter)
+    {
+      return {};
+    }
+  }
+  else if (!spline_rim || hit.rounded_line_point || !opposite.support.spline) {
+    return {};
+  }
+  const auto roundoff = [](double low, double high) {
     return 256 * std::numeric_limits<double>::epsilon() *
-           std::max({1., std::abs(a), std::abs(b)});
+           std::max({1., std::abs(low), std::abs(high)});
+  };
+  const auto enclose = [&](double low, double high, double representative, double growth) {
+    const double a = std::min(low, representative), b = std::max(high, representative);
+    const double margin = std::max(roundoff(low, high), growth * (b - a));
+    return std::array{std::nextafter(a - margin, -INFINITY),
+                      std::nextafter(b + margin, INFINITY)};
+  };
+  const auto close = [&](const SurfaceBounds &bounds, long double limit) {
+    for (int axis = 0; axis < 3; ++axis) {
+      const long double position = event.position[axis];
+      if (!std::isfinite(position) ||
+          std::max(position - bounds.min[axis], bounds.max[axis] - position) > limit)
+      {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto nearby = [&](double low, double high, double representative) {
+    const double margin = roundoff(low, high);
+    return low - margin <= representative && representative <= high + margin;
   };
   const double t = hit.parameter;
-  const double margin = padding(root.parameter[0], root.parameter[1]);
-  if (t < root.parameter[0] - margin || root.parameter[1] + margin < t) {
+  if (!spline_rim && (!nearby(root.parameter[0], root.parameter[1], t) ||
+                     !nearby(root.chart.min[0], root.chart.max[0], uv.x) ||
+                     !nearby(root.chart.min[1], root.chart.max[1], uv.y)))
+  {
     return {};
   }
-  const std::array band{std::nextafter(std::min(t, root.parameter[0]) - margin, -INFINITY),
-                        std::nextafter(std::max(t, root.parameter[1]) + margin, INFINITY)};
+
+  // The proof bounds the parameters independently, so the minimal box
+  // enclosing the two representatives may be too tight for contraction.
+  // Try a little more room while both enclosures stay small in world space.
   const auto limits = std::minmax(rim.start, rim.end);
-  if (!(limits.first < band[0] && band[1] < limits.second)) {
-    return {};
-  }
-  const auto world = bound_curve(line, band[0], band[1]);
-  if (!world) {
-    return {};
-  }
-  for (int axis = 0; axis < 3; ++axis) {
-    const long double position = event.position[axis];
-    if (std::max(position - world->min[axis], world->max[axis] - position) > tolerance / 64.L)
+  for (const double growth : {0., 1., 4., 8.}) {
+    if (!chart_work || (!spline_rim && growth > 0)) {
+      break;
+    }
+    --chart_work;
+    const auto band = enclose(root.parameter[0], root.parameter[1], t, growth);
+    if (!(limits.first < band[0] && band[1] < limits.second)) {
+      break;
+    }
+    const auto world = bound_curve(carrier, band[0], band[1]);
+    if (!world || !close(*world, tolerance / (spline_rim ? 4.L : 64.L))) {
+      break;
+    }
+    SurfacePatch target = opposite;
+    for (int axis = 0; axis < 2; ++axis) {
+      const auto box = enclose(root.chart.min[axis], root.chart.max[axis], uv[axis], growth);
+      target.domain.min[axis] = box[0];
+      target.domain.max[axis] = box[1];
+    }
+    if (target.domain.min[0] < opposite.domain.min[0] ||
+        target.domain.min[1] < opposite.domain.min[1] ||
+        opposite.domain.max[0] < target.domain.max[0] ||
+        opposite.domain.max[1] < target.domain.max[1])
     {
-      return {};
+      break;
+    }
+    if (spline_rim) {
+      const auto target_bounds = bound_surface(*opposite.support.spline, target.domain);
+      if (!target_bounds || !close(*target_bounds, tolerance / 4.L)) {
+        break;
+      }
+    }
+    if (prove_common_trim_surface_root(carrier, *use.parameter_curve, owner.support, band, target)) {
+      return CurveSurfaceRootBounds{band, target.domain};
     }
   }
-  SurfacePatch target = opposite;
-  for (int axis = 0; axis < 2; ++axis) {
-    const double margin = padding(root.chart.min[axis], root.chart.max[axis]);
-    if (uv[axis] < root.chart.min[axis] - margin ||
-        root.chart.max[axis] + margin < uv[axis])
-    {
-      return {};
-    }
-    target.domain.min[axis] = std::nextafter(std::min(root.chart.min[axis], uv[axis]) - margin,
-                                             -INFINITY);
-    target.domain.max[axis] = std::nextafter(std::max(root.chart.max[axis], uv[axis]) + margin,
-                                             INFINITY);
-    if (target.domain.min[axis] < opposite.domain.min[axis] ||
-        opposite.domain.max[axis] < target.domain.max[axis])
-    {
-      return {};
-    }
-  }
-  --chart_work;
-  if (!prove_common_trim_surface_root(line, *use.parameter_curve, owner.support, band, target)) {
-    return {};
-  }
-  return CurveSurfaceRootBounds{band, target.domain};
+  return {};
 }
 
 std::array<double, 2> expanded_root_interval(const std::array<double, 2> &a,
@@ -1326,7 +1361,7 @@ std::optional<OpenContact> reuse_neighbor_contact(
           if (!r_enclosure) {
             return {};
           }
-          enclosure = certify_rounded_line_contact(
+          enclosure = certify_rounded_neighbor_contact(
               source, use, charts[side], charts[opposite], root, event, uv,
               discovery.tolerance.distance, chart_work);
           if (!enclosure) {

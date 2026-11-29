@@ -636,8 +636,8 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
        m.curves.size() < trusted_source->curves.size() ||
        m.edges.size() < trusted_source->edges.size() ||
        m.surfaces.size() < trusted_source->surfaces.size() ||
-       trusted_source->faces.empty() ||
-       m.faces.size() < trusted_source->faces.size() - 1))
+       (m.faces.size() < trusted_source->faces.size() &&
+        trusted_source->faces.size() - m.faces.size() > 1)))
   {
     fail(error, "Extrusion result lost trusted source geometry");
     return false;
@@ -749,15 +749,12 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
     }
     if (s.spline)
       goto invalid;
-    if (general && (s.kind == SurfaceKind::Extrusion || s.kind == SurfaceKind::Ruled ||
-                    s.kind == SurfaceKind::Cone)) {
-      if ((index.curves.contains(s.curve) &&
-           index.curves.at(s.curve)->kind == CurveKind::BSpline) ||
-          (s.kind == SurfaceKind::Ruled && index.curves.contains(s.other_curve) &&
-           index.curves.at(s.other_curve)->kind == CurveKind::BSpline)) {
-        fail(error, "Spline-supported surfaces require general face validation and display");
-        return false;
-      }
+    if (general && (s.kind == SurfaceKind::Ruled || s.kind == SurfaceKind::Cone) &&
+        index.curves.contains(s.curve) &&
+        index.curves.at(s.curve)->kind == CurveKind::BSpline)
+    {
+      fail(error, "Spline profiles on ruled and conical surfaces are not yet supported");
+      return false;
     }
     if (!identity(s.id) || !finite(s.origin) || !finite(s.u) || !finite(s.v) || !finite(s.w) ||
         (s.kind != SurfaceKind::Plane && s.kind != SurfaceKind::Extrusion &&
@@ -871,8 +868,9 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
     if (support.kind != SurfaceKind::Plane && support.kind != SurfaceKind::Sphere &&
         support.kind != SurfaceKind::Cylinder) {
       for (const auto *loop : loops(f))
-        for (Coedge use : *loop)
-          if (index.curves.at(index.edges.at(use.edge)->curve)->kind == CurveKind::BSpline) {
+        for (const Coedge &use : *loop)
+          if (index.curves.at(index.edges.at(use.edge)->curve)->kind == CurveKind::BSpline &&
+              !use.parameter_curve) {
             fail(error, "Stored spline trims on curved faces require parameter-space boundaries");
             return false;
           }
@@ -1111,6 +1109,15 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
           !parameter_agrees(bottom.end, support.end) ||
           !parameter_agrees(bottom.start, top.start) || !parameter_agrees(bottom.end, top.end))
         goto invalid;
+      if (a.kind == CurveKind::BSpline) {
+        if (!a.spline || !b.spline || a.spline->degree != b.spline->degree ||
+            a.spline->knots != b.spline->knots || a.spline->weights != b.spline->weights ||
+            a.spline->poles.size() != b.spline->poles.size())
+          goto invalid;
+        for (size_t i = 0; i < a.spline->poles.size(); ++i)
+          if (!near(a.spline->poles[i] + support.u, b.spline->poles[i]))
+            goto invalid;
+      }
       for (size_t rail : {size_t(1), size_t(3)}) {
         const Edge &e = *index.edges.at(f.outer[rail].edge);
         if (index.curves.at(e.curve)->kind != CurveKind::Line)
@@ -1232,6 +1239,53 @@ std::optional<ValidatedModel> ValidatedModel::create(std::shared_ptr<const Model
 {
   if (!model || !validate_source(*model, error))
     return {};
+  return ValidatedModel(std::move(model));
+}
+
+bool ValidatedModel::validate_append(const Model &result, std::string *error) const
+{
+  const Model &source = *model_;
+  const auto prefix = [&](const auto &before, const auto &after, auto same) {
+    return before.size() <= after.size() &&
+           std::equal(before.begin(), before.end(), after.begin(), same) &&
+           std::all_of(after.begin() + before.size(), after.end(),
+                       [&](const auto &item) { return item.id >= source.next_id; });
+  };
+  const auto same_loop = [](const std::vector<Coedge> &a, const std::vector<Coedge> &b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto &x,
+                                                                                 const auto &y) {
+      return x.edge == y.edge && x.reversed == y.reversed &&
+             x.parameter_curve == y.parameter_curve && x.parameter_tolerance == y.parameter_tolerance;
+    });
+  };
+  if (!prefix(source.vertices, result.vertices, [](const Vertex &a, const Vertex &b) {
+        return a.id == b.id && a.position == b.position;
+      }) ||
+      !prefix(source.curves, result.curves, std::equal_to<Curve>()) ||
+      !prefix(source.edges, result.edges, [](const Edge &a, const Edge &b) {
+        return a.id == b.id && a.curve == b.curve && a.vertices == b.vertices &&
+               a.start == b.start && a.end == b.end;
+      }) ||
+      !prefix(source.surfaces, result.surfaces, std::equal_to<Surface>()) ||
+      !prefix(source.faces, result.faces, [&](const Face &a, const Face &b) {
+        return a.id == b.id && a.surface == b.surface && a.orientation == b.orientation &&
+               a.group == b.group && same_loop(a.outer, b.outer) && a.holes.size() == b.holes.size() &&
+               std::equal(a.holes.begin(), a.holes.end(), b.holes.begin(), same_loop);
+      }))
+  {
+    fail(error, "Append edit changed existing solid geometry");
+    return false;
+  }
+  return validate_impl(result, error, &source, true);
+}
+
+std::optional<ValidatedModel> ValidatedModel::create_appended(std::shared_ptr<const Model> model,
+                                                            const ValidatedModel &source,
+                                                            std::string *error)
+{
+  if (!model || !source.validate_append(*model, error)) {
+    return {};
+  }
   return ValidatedModel(std::move(model));
 }
 

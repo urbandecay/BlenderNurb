@@ -12,6 +12,7 @@
 #include "native_endpoint_jet.hh"
 #include "spline_identity.hh"
 #include "spline_plane_internal.hh"
+#include "straight_trim_crossing.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -90,7 +91,7 @@ struct PlanarRimProof {
 };
 
 struct RimOwners {
-  std::array<std::pair<const Face *, const Coedge *>, 2> uses{};
+  std::array<std::pair<const Face *, const Coedge *>, 4> uses{};
   size_t count = 0;
 };
 
@@ -103,24 +104,29 @@ bool mapped_planar_rim(const Model &source,
                        const RimOwners &owners,
                        double tolerance)
 {
-  if (owners.count != 2 || owners.uses[0].first == owners.uses[1].first) {
+  if (owners.count < 2 || owners.count > owners.uses.size()) {
     return false;
   }
-  const auto &[first, first_use] = owners.uses[0];
-  const auto &[second, second_use] = owners.uses[1];
-  const Surface &a = *surface(source, first->surface);
-  const Surface &b = *surface(source, second->surface);
-  if (a.kind != SurfaceKind::Plane || b.kind != SurfaceKind::Plane ||
-      boolean_same_planar_support(a, plane) == boolean_same_planar_support(b, plane))
-  {
-    return false;
-  }
+  // After coincident borders are shared, both operands can reference this
+  // edge. Every use must still belong to the same pair of planar supports.
+  const Surface *cutter = nullptr, *neighbor = nullptr;
   const auto proves_map = [&](const Coedge &use, const Surface &support) {
     return use.parameter_curve ?
                validate_planar_parameter_curve(curve, *use.parameter_curve, support, edge, tolerance) :
                planar_parameter_curve(curve, edge, support, tolerance).has_value();
   };
-  return proves_map(*first_use, a) && proves_map(*second_use, b) &&
+  for (const auto &[face, use] : std::span(owners.uses).first(owners.count)) {
+    const Surface &support = *surface(source, face->surface);
+    if (support.kind != SurfaceKind::Plane || !proves_map(*use, support)) {
+      return false;
+    }
+    const Surface *&side = boolean_same_planar_support(support, plane) ? cutter : neighbor;
+    if (side && !boolean_same_planar_support(*side, support)) {
+      return false;
+    }
+    side = &support;
+  }
+  return cutter && neighbor &&
          length(vertex(source, edge.vertices[0])->position - evaluate(curve, edge.start)) <=
              tolerance &&
          length(vertex(source, edge.vertices[1])->position - evaluate(curve, edge.end)) <=
@@ -146,7 +152,7 @@ std::optional<std::vector<IntersectionEvent>> detail::saved_planar_rim_conic_con
         if (!work) return false;
         --work;
         if (use.edge == rim) {
-          if (owners.count == owners.uses.size()) return false;
+          if (owners.count == 2) return false;
           owners.uses[owners.count++] = {&face, &use};
         }
       }
@@ -588,6 +594,43 @@ static BoundaryPlaneIntersections intersect_face_boundaries_support(
         throw Failure{BoundaryPlaneStatus::Unresolved,"Native face boundary has an unresolved support contact"};
       }
       if (hits.state == EdgePlaneState::Coincident) result.coincident_edges.push_back(id);
+      std::optional<Vec3> affine_corner;
+      if (!quadric && c.spline && hits.state != EdgePlaneState::Coincident &&
+          hits.parameters.size() <= 1 && !hits.tangent)
+      {
+        if (rims) {
+          visit_rim();
+        }
+        if (const auto carrier = detail::affine_spline_carrier(c)) {
+          const auto point = detail::original_line_plane_position(*carrier, plane);
+          const Edge unit_trim{0, 0, {}, 0, 1};
+          if (point && detail::exact::line_plane_sign(plane, {0, CurveKind::Line, *point}, 0) == 0 &&
+              detail::exact_line_point_parameter(*carrier, unit_trim, *point, t.distance))
+          {
+            // An earlier split can store the exact affine crossing as a vertex
+            // even though converting the spline root back to a double shifts t.
+            for (int end : {0, 1}) {
+              const double parameter = end ? e.end : e.start;
+              if (vertex(source, e.vertices[end])->position != *point) {
+                continue;
+              }
+              const auto bounds = bound_curve(
+                  c, parameter, hits.parameters.empty() ? parameter : hits.parameters.front());
+              const double roundoff = 256 * std::numeric_limits<double>::epsilon() *
+                                      std::max(1., length(*point));
+              if (bounds && length(bounds->min - *point) + length(bounds->max - *point) <=
+                                std::min(roundoff, t.distance / 16))
+              {
+                hits.state = EdgePlaneState::Points;
+                hits.parameters = {parameter};
+                affine_corner = point;
+                certified_spline_roots.clear();
+              }
+              break;
+            }
+          }
+        }
+      }
       std::optional<std::pair<double, Vec3>> represented;
       if (rims && c.kind == CurveKind::Line && hits.parameters.size() == 1) {
         const double estimate = hits.parameters.front();
@@ -603,7 +646,7 @@ static BoundaryPlaneIntersections intersect_face_boundaries_support(
         if (result.events.size() == options.max_events) {
           throw Failure{BoundaryPlaneStatus::Limit,"Native boundary query exhausted its event budget"};
         }
-        const Vec3 position = represented ? represented->second :
+        const Vec3 position = affine_corner ? *affine_corner : represented ? represented->second :
                               certified_spline_roots.empty() ? evaluate(c, parameter) :
                                                                certified_spline_points[i];
         if (!finite(position)) {

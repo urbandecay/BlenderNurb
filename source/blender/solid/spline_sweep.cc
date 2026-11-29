@@ -489,49 +489,61 @@ bool prove_conic_projection(const Model &source,
 
 }  // namespace
 
-std::optional<AxisAlignedSplineSweep> axis_aligned_spline_sweep(const Surface &surface)
+std::optional<int> axis_aligned_spline_ruling(const Surface &surface)
 {
   if (surface.kind != SurfaceKind::BSpline || !surface.spline) {
     return {};
   }
   const auto &patch = *surface.spline;
-  if (!clamped_bezier_axis(patch.u_degree, patch.u_count, patch.u_knots) ||
-      patch.u_count > 128 || patch.v_degree != 1 || patch.v_count != 2 ||
+  const size_t count = patch.u_count;
+  if (!clamped_bezier_axis(patch.u_degree, count, patch.u_knots) || count > 128 ||
+      patch.v_degree != 1 || patch.v_count != 2 ||
       patch.v_knots != std::vector<double>{0, 0, 1, 1})
   {
     return {};
   }
-  const Vec3 first = patch.poles.front(), second = patch.poles[patch.u_count];
-  const int axis = first.x != second.x ? 0 : first.y != second.y ? 1 : 2;
-  if (first[axis] == second[axis]) {
-    return {};
-  }
-  const std::array interval{first[axis], second[axis]};
+  const Vec3 first = patch.poles[0], last = patch.poles[count];
+  const int axis = first.x != last.x ? 0 : first.y != last.y ? 1 : 2;
+  const bool increasing = first[axis] < last[axis];
   std::array<bool, 2> monotone{true, true};
-  for (int side = 0; side < 2; ++side) {
-    const int coordinate = (axis + side + 1) % 3;
-    const double begin = first[coordinate];
-    const double end = patch.poles[patch.u_count - 1][coordinate];
-    monotone[side] = begin != end;
-    for (size_t i = 0; i < patch.u_count; ++i) {
-      const size_t opposite = i + patch.u_count;
-      if (patch.poles[i][axis] != interval[0] || patch.poles[opposite][axis] != interval[1] ||
-          patch.poles[i][coordinate] != patch.poles[opposite][coordinate] ||
-          patch.weights[i] != patch.weights[opposite])
-      {
-        return {};
-      }
-      if (i > 0) {
-        const double prior = patch.poles[i - 1][coordinate];
-        const double current = patch.poles[i][coordinate];
-        monotone[side] &= begin < end ? prior <= current : current <= prior;
+  for (size_t i = 0; i < count; ++i) {
+    const Vec3 a = patch.poles[i], b = patch.poles[count + i];
+    if (a[axis] == b[axis] || (a[axis] < b[axis]) != increasing ||
+        a[(axis + 1) % 3] != b[(axis + 1) % 3] ||
+        a[(axis + 2) % 3] != b[(axis + 2) % 3] ||
+        patch.weights[i] != patch.weights[count + i])
+    {
+      return {};
+    }
+    for (int side = 0; side < 2; ++side) {
+      const int coordinate = (axis + side + 1) % 3;
+      const double begin = first[coordinate], end = patch.poles[count - 1][coordinate];
+      monotone[side] &= begin != end;
+      if (i) {
+        const double previous = patch.poles[i - 1][coordinate];
+        monotone[side] &= begin < end ? previous <= a[coordinate] : a[coordinate] <= previous;
       }
     }
   }
-  // A monotone ordinate with unequal endpoints and positive rational
-  // Bézier weights is strictly monotone on the open span.
-  return monotone[0] || monotone[1] ? std::optional(AxisAlignedSplineSweep{axis, interval}) :
-                                      std::nullopt;
+  return monotone[0] || monotone[1] ? std::optional(axis) : std::nullopt;
+}
+
+std::optional<AxisAlignedSplineSweep> axis_aligned_spline_sweep(const Surface &surface)
+{
+  const auto axis = axis_aligned_spline_ruling(surface);
+  if (!axis) {
+    return {};
+  }
+  const auto &patch = *surface.spline;
+  const std::array interval{patch.poles[0][*axis], patch.poles[patch.u_count][*axis]};
+  for (size_t i = 1; i < patch.u_count; ++i) {
+    if (patch.poles[i][*axis] != interval[0] ||
+        patch.poles[patch.u_count + i][*axis] != interval[1])
+    {
+      return {};
+    }
+  }
+  return AxisAlignedSplineSweep{*axis, interval};
 }
 
 bool have_same_spline_sweep_profile(const Surface &first,
@@ -539,15 +551,21 @@ bool have_same_spline_sweep_profile(const Surface &first,
                                     const Surface &second,
                                     const AxisAlignedSplineSweep &b)
 {
+  return a.world_axis == b.world_axis &&
+         have_same_spline_ruling_profile(first, second, a.world_axis);
+}
+
+bool have_same_spline_ruling_profile(const Surface &first, const Surface &second, int axis)
+{
   const auto &x = *first.spline, &y = *second.spline;
-  if (a.world_axis != b.world_axis || x.u_degree != y.u_degree || x.u_knots != y.u_knots ||
+  if (x.u_degree != y.u_degree || x.u_knots != y.u_knots ||
       x.u_count != y.u_count || x.weights != y.weights)
   {
     return false;
   }
   for (size_t i = 0; i < x.u_count; ++i) {
     for (int coordinate = 0; coordinate < 3; ++coordinate) {
-      if (coordinate != a.world_axis && x.poles[i][coordinate] != y.poles[i][coordinate]) {
+      if (coordinate != axis && x.poles[i][coordinate] != y.poles[i][coordinate]) {
         return false;
       }
     }
