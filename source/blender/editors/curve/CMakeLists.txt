@@ -32,6 +32,10 @@ set(SRC
   editnurbs_ops.cc
   editnurbs_cut.cc
   editnurbs_draw.cc
+  mesh_sketch_annotations.cc
+  mesh_sketch_annotations.hh
+  mesh_sketch_preferences.cc
+  mesh_sketch_preferences.hh
   editnurbs_bevel.cc
 
   curve_intern.hh

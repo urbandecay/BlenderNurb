@@ -86,13 +86,22 @@ def circle_workflow():
     yield e.esc()
     t.assertEqual(counts(), before)
 
-    # Radius numeric input completes at the second placement.
+    # Right-click accepts the pending radius, confirms the circle, then exits the tool.
     activate('CENTER')
     yield e.cursor_position_set(*screen((0, 0, 0)), move=True)
     yield e.leftmouse()
     yield e.cursor_position_set(*screen((2, 0, 0)), move=True)
-    yield e.text('3').ret()
+    yield e.r().text('3').rightmouse()
+    t.assertEqual(counts(), before)
+    yield e.rightmouse()
     t.assertEqual(counts(), (before[0] + 32, before[1] + 32, 0))
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        tool = window.workspace.tools.from_space_view3d_mode(bpy.context.mode)
+        t.assertEqual(tool.idname, 'builtin.nurbs_draw_circle')
+    yield e.rightmouse()
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        tool = window.workspace.tools.from_space_view3d_mode(bpy.context.mode)
+        t.assertEqual(tool.idname, 'builtin.select_box')
 
     # A line can share a non-quarter circle division, proving it is a source endpoint.
     before = counts()

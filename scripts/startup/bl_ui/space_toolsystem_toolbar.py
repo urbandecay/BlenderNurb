@@ -1081,9 +1081,18 @@ def curve_draw_settings(context, layout, tool, *, extra=False):
 
 
 class _defs_nurbs_draw:
+    @staticmethod
+    def draw_mesh_settings(context, layout):
+        if context.mode == 'EDIT_MESH' and not context.edit_object.data.is_solid_model:
+            layout.operator_context = 'INVOKE_DEFAULT'
+            layout.operator("view3d.mesh_sketch_preferences", text="", icon='PREFERENCES')
+            return True
+        return False
+
     @ToolDef.from_fn
     def line():
-        def draw_settings(_context, layout, tool):
+        def draw_settings(context, layout, tool):
+            _defs_nurbs_draw.draw_mesh_settings(context, layout)
             props = tool.operator_properties("curve.draw_line")
             layout.prop(props, "use_axis_snap")
 
@@ -1091,7 +1100,7 @@ class _defs_nurbs_draw:
             idname="builtin.nurbs_draw_line",
             operator="curve.draw_line",
             label="Line",
-            description="Draw exact connected line segments. Click to place points; Enter to finish",
+            description="Draw connected line segments. Click to place points; Enter to finish",
             icon="rna:NURBS_DRAW_LINE",
             cursor='CROSSHAIR',
             widget="VIEW3D_GGT_nurbs_draw_snap",
@@ -1121,24 +1130,25 @@ class _defs_nurbs_draw:
 
     @ToolDef.from_fn
     def arc():
-        def draw_settings(_context, layout, tool):
+        def draw_settings(context, layout, tool):
+            mesh = _defs_nurbs_draw.draw_mesh_settings(context, layout)
             props = tool.operator_properties("curve.draw_arc")
             row = layout.row(align=True)
             for value in ('CENTER', 'ENDPOINTS', 'THREE_POINTS'):
                 row.prop_enum(props, "mode", value,
                               icon="NURBS_ARC_" + value, icon_after_text=True)
-            layout.prop(props, "preview_points")
             layout.prop(props, "use_axis_snap")
             layout.prop(props, "use_angle_snap")
-            if props.use_angle_snap:
+            if props.use_angle_snap and not (mesh and props.mode == 'CENTER'):
                 layout.prop(props, "angle_increment")
-            layout.popover(panel="VIEW3D_PT_nurbs_arc_overlay", text="", icon='OVERLAY')
+            if not mesh:
+                layout.popover(panel="VIEW3D_PT_nurbs_arc_overlay", text="", icon='OVERLAY')
 
         return dict(
             idname="builtin.nurbs_draw_arc",
             operator="curve.draw_arc",
             label="Arc",
-            description="Draw an exact arc by center and sweep, endpoints and bulge, or three points",
+            description="Draw an arc by center and sweep, endpoints and bulge, or three points",
             icon="rna:CURVE_NCURVE",
             cursor='CROSSHAIR',
             widget="VIEW3D_GGT_nurbs_draw_snap",
@@ -1148,7 +1158,8 @@ class _defs_nurbs_draw:
 
     @ToolDef.from_fn
     def circle():
-        def draw_settings(_context, layout, tool):
+        def draw_settings(context, layout, tool):
+            mesh = _defs_nurbs_draw.draw_mesh_settings(context, layout)
             props = tool.operator_properties("curve.draw_circle")
             row = layout.row(align=True)
             for value in ('CENTER', 'DIAMETER', 'THREE_POINTS', 'TAN_TAN', 'TAN_TAN_TAN'):
@@ -1156,13 +1167,16 @@ class _defs_nurbs_draw:
                               icon="NURBS_CIRCLE_" + value, icon_after_text=True)
             if props.mode in {'CENTER', 'DIAMETER', 'THREE_POINTS'}:
                 layout.prop(props, "use_axis_snap")
-            layout.popover(panel="VIEW3D_PT_nurbs_circle_overlay", text="", icon='OVERLAY')
+            if mesh and props.mode in {'TAN_TAN', 'TAN_TAN_TAN'}:
+                layout.prop(props, "anchor_tangent_markers", text="Make Points Tangent")
+            elif not mesh:
+                layout.popover(panel="VIEW3D_PT_nurbs_circle_overlay", text="", icon='OVERLAY')
 
         return dict(
             idname="builtin.nurbs_draw_circle",
             operator="curve.draw_circle",
             label="Circle",
-            description="Draw exact circles by radius, diameter, three points or tangent curves",
+            description="Draw circles by radius, diameter, three points or tangent curves",
             icon="rna:CURVE_NCIRCLE",
             cursor='CROSSHAIR',
             widget="VIEW3D_GGT_nurbs_draw_snap",
@@ -1172,14 +1186,15 @@ class _defs_nurbs_draw:
 
     @ToolDef.from_fn
     def ellipse():
-        def draw_settings(_context, layout, tool):
+        def draw_settings(context, layout, tool):
+            mesh = _defs_nurbs_draw.draw_mesh_settings(context, layout)
             props = tool.operator_properties("curve.draw_ellipse")
-            layout.popover(panel="VIEW3D_PT_nurbs_shape_overlay", text="", icon='OVERLAY')
+            if not mesh:
+                layout.popover(panel="VIEW3D_PT_nurbs_shape_overlay", text="", icon='OVERLAY')
             row = layout.row(align=True)
             for value in ('RADIUS', 'FOCI', 'ENDPOINTS', 'CORNERS'):
                 row.prop_enum(props, "mode", value,
                               icon="NURBS_ELLIPSE_" + value, icon_after_text=True)
-            layout.prop(props, "preview_points")
             if props.mode == 'FOCI':
                 layout.prop(props, "keep_foci")
 
@@ -1187,7 +1202,7 @@ class _defs_nurbs_draw:
             idname="builtin.nurbs_draw_ellipse",
             operator="curve.draw_ellipse",
             label="Ellipse",
-            description="Draw an exact ellipse using radCAD construction modes",
+            description="Draw an ellipse using radCAD construction modes",
             icon="rna:CURVE_NCIRCLE",
             cursor='CROSSHAIR',
             widget="VIEW3D_GGT_nurbs_draw_snap",
@@ -1197,20 +1212,21 @@ class _defs_nurbs_draw:
 
     @ToolDef.from_fn
     def polygon():
-        def draw_settings(_context, layout, tool):
+        def draw_settings(context, layout, tool):
+            mesh = _defs_nurbs_draw.draw_mesh_settings(context, layout)
             props = tool.operator_properties("curve.draw_polygon")
-            layout.popover(panel="VIEW3D_PT_nurbs_shape_overlay", text="", icon='OVERLAY')
+            if not mesh:
+                layout.popover(panel="VIEW3D_PT_nurbs_shape_overlay", text="", icon='OVERLAY')
             row = layout.row(align=True)
             for value in ('CENTER_CORNER', 'CENTER_TANGENT', 'CORNER_CORNER', 'EDGE'):
                 row.prop_enum(props, "mode", value,
                               icon="NURBS_POLYGON_" + value, icon_after_text=True)
-            layout.prop(props, "preview_points")
 
         return dict(
             idname="builtin.nurbs_draw_polygon",
             operator="curve.draw_polygon",
             label="Polygon",
-            description="Draw an exact polygon using radCAD construction modes",
+            description="Draw a polygon using radCAD construction modes",
             icon="rna:MESH_CIRCLE",
             cursor='CROSSHAIR',
             widget="VIEW3D_GGT_nurbs_draw_snap",
@@ -1220,9 +1236,11 @@ class _defs_nurbs_draw:
 
     @ToolDef.from_fn
     def rectangle():
-        def draw_settings(_context, layout, tool):
+        def draw_settings(context, layout, tool):
+            mesh = _defs_nurbs_draw.draw_mesh_settings(context, layout)
             props = tool.operator_properties("curve.draw_rectangle")
-            layout.popover(panel="VIEW3D_PT_nurbs_shape_overlay", text="", icon='OVERLAY')
+            if not mesh:
+                layout.popover(panel="VIEW3D_PT_nurbs_shape_overlay", text="", icon='OVERLAY')
             row = layout.row(align=True)
             for value in ('CENTER_CORNER', 'CORNER_CORNER', 'THREE_POINTS'):
                 row.prop_enum(props, "mode", value,
@@ -1232,13 +1250,49 @@ class _defs_nurbs_draw:
             idname="builtin.nurbs_draw_rectangle",
             operator="curve.draw_rectangle",
             label="Rectangle",
-            description="Draw an exact rectangle using radCAD construction modes",
+            description="Draw a rectangle using radCAD construction modes",
             icon="rna:MESH_PLANE",
             cursor='CROSSHAIR',
             widget="VIEW3D_GGT_nurbs_draw_snap",
             keymap="3D View Tool: NURBS Rectangle",
             draw_settings=draw_settings,
         )
+
+
+def _mesh_sketch_tool(kind, label, description, icon):
+    operator = "view3d.mesh_sketch_" + kind
+
+    def draw_settings(context, layout, tool):
+        mesh = context.mode == 'EDIT_MESH' and not context.edit_object.data.is_solid_model
+        layout.operator_context = 'INVOKE_DEFAULT'
+        layout.operator("view3d.mesh_sketch_preferences", text="", icon='PREFERENCES')
+        props = tool.operator_properties(operator)
+        if kind == "dimension" and mesh:
+            layout.row(align=True).prop(props, "mode", expand=True)
+        elif kind == "rotate":
+            layout.prop(props, "use_axis_snap")
+            layout.prop(props, "use_angle_snap")
+        if kind in {"dimension", "guide"}:
+            layout.operator_context = 'EXEC_DEFAULT'
+            remove = layout.operator("view3d.mesh_sketch_annotation_delete", text="Delete Selected", icon='X')
+            remove.guides = kind == "guide"
+        if kind == "guide":
+            hidden = context.scene.get("mesh_sketch_guides_hidden", False)
+            layout.operator("view3d.mesh_sketch_guides_visibility",
+                            text="Show Guides" if hidden else "Hide Guides",
+                            icon='HIDE_ON' if hidden else 'HIDE_OFF')
+
+    return ToolDef.from_dict(dict(
+        idname="builtin.mesh_sketch_" + kind,
+        operator=operator,
+        label=label,
+        description=description,
+        icon=icon,
+        cursor='ERASER' if kind == "erase" else 'CROSSHAIR',
+        widget="VIEW3D_GGT_nurbs_draw_snap",
+        keymap="3D View Tool: Mesh Sketch " + kind.title(),
+        draw_settings=draw_settings,
+    ))
 
 
 class _defs_edit_curve:
@@ -3039,11 +3093,16 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
                    _defs_edit_mesh.extrude_normals, _defs_edit_mesh.extrude_individual,
                    _defs_edit_mesh.extrude_cursor)
             yield None
-            yield from (_defs_nurbs_draw.line, _defs_nurbs_draw.arc, _defs_nurbs_draw.circle,
-                        _defs_nurbs_draw.ellipse, _defs_nurbs_draw.polygon, _defs_nurbs_draw.rectangle)
+            yield from cls._tools_mesh_sketch
+            yield from cls._tools_mesh_sketch_extra
             return
+        curve_mode = mode in {'EDIT_CURVE', 'EDIT_SURFACE'}
+        curve_data = context.edit_object.data if curve_mode and context.edit_object else None
+        nurbs_mode = curve_data and (curve_data.is_native_nurbs or curve_data.has_tagged_nurbs)
         for tools in (cls._tools[None], cls._tools.get(mode, ())):
             for item in tools:
+                if curve_mode and not nurbs_mode and item in cls._tools_mesh_sketch_extra:
+                    continue
                 if not (type(item) is ToolDef) and callable(item):
                     yield from item(context)
                 else:
@@ -3056,6 +3115,26 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
             yield mode, tools
 
     # Private tool lists for convenient reuse in `_tools`.
+
+    _tools_mesh_sketch = (
+        _defs_nurbs_draw.line,
+        _defs_nurbs_draw.arc,
+        _defs_nurbs_draw.circle,
+        _defs_nurbs_draw.ellipse,
+        _defs_nurbs_draw.polygon,
+        _defs_nurbs_draw.rectangle,
+    )
+
+    _tools_mesh_sketch_extra = (
+        _mesh_sketch_tool("erase", "Erase", "Click or drag across edges to erase them",
+                          "svg:ops.view3d.mesh_sketch_erase"),
+        _mesh_sketch_tool("dimension", "Dimension", "Place linear or angular dimensions",
+                          "ops.view3d.ruler"),
+        _mesh_sketch_tool("rotate", "Rotate", "Pick a pivot and direction to rotate selected geometry",
+                          "ops.transform.rotate"),
+        _mesh_sketch_tool("guide", "Construction Line", "Offset a parallel guide from an edge",
+                          "rna:SNAP_EDGE"),
+    )
 
     _brush_tool = ToolDef.from_dict(
         dict(
@@ -3148,6 +3227,10 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
                 _defs_edit_mesh.extrude_individual,
                 _defs_edit_mesh.extrude_cursor,
             ),
+            None,
+            *_tools_mesh_sketch,
+            *_tools_mesh_sketch_extra,
+            None,
             _defs_edit_mesh.inset,
             _defs_edit_mesh.bevel,
             (
@@ -3191,6 +3274,7 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
             _defs_nurbs_draw.ellipse,
             _defs_nurbs_draw.polygon,
             _defs_nurbs_draw.rectangle,
+            *_tools_mesh_sketch_extra,
             None,
             _defs_edit_curve.draw,
             _defs_edit_curve.pen,
@@ -3224,6 +3308,7 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
             _defs_nurbs_draw.ellipse,
             _defs_nurbs_draw.polygon,
             _defs_nurbs_draw.rectangle,
+            *_tools_mesh_sketch_extra,
             None,
             _defs_transform.shear,
         ],

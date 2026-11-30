@@ -29,6 +29,7 @@
 #include "BLI_utildefines.h"
 
 #include "BKE_context.hh"
+#include "BKE_icons.hh"
 
 #include "RNA_access.hh"
 
@@ -1402,11 +1403,15 @@ static void widget_draw_icon(
     const float ofs = 1.0f / aspect;
     float xs, ys;
 
-    /* Built-in icons stay at their standard size in the larger toolbar buttons. Center them
-     * when the toolbar shows icons only, matching the placement of the larger tool icons. */
-    if (but_is_tool(but) && but->str.empty() && icon > ICON_NONE &&
-        icon < BIFICONID_LAST_STATIC)
-    {
+    /* Center standard-size icons in icon-only tool buttons. Geometry icons use the larger
+     * toolbar size and keep their existing placement. */
+    const bool icon_only_tool = but_is_tool(but) && but->str.empty();
+    const Icon *dynamic_icon = icon_only_tool && icon >= BIFICONID_LAST_STATIC ?
+                                   BKE_icon_get(icon) :
+                                   nullptr;
+    const bool standard_size = icon < BIFICONID_LAST_STATIC ||
+                               (dynamic_icon && dynamic_icon->obj_type == ICON_DATA_PREVIEW);
+    if (icon_only_tool && standard_size) {
       xs = (rect->xmin + rect->xmax - height) / 2.0f;
     }
     else if (but->drawflag & BUT_ICON_RIGHT) {

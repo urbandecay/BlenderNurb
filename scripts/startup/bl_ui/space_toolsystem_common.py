@@ -33,6 +33,9 @@ if "_icon_cache" in locals():
 
 # (icon_name -> icon_value) map
 _icon_cache = {}
+if globals().get("_svg_tool_icons") is not None:
+    _svg_tool_icons.close()
+_svg_tool_icons = None
 
 
 def _keymap_fn_from_seq(keymap_data):
@@ -242,6 +245,20 @@ class ToolSelectPanelHelper:
         if icon_name is not None and icon_name.startswith("rna:"):
             icons = bpy.types.UILayout.bl_rna.functions["prop"].parameters["icon"].enum_items
             return icons[icon_name[4:]].value
+        if icon_name is not None and icon_name.startswith("svg:"):
+            global _svg_tool_icons
+            from bpy.utils import previews
+            if _svg_tool_icons is None:
+                _svg_tool_icons = previews.new()
+            name = icon_name[4:]
+            preview = _svg_tool_icons.get(name)
+            if preview is None:
+                dirname = bpy.utils.system_resource('DATAFILES', path="icons")
+                filepath = os.path.join(dirname, name + ".svg")
+                if not os.path.isfile(filepath):
+                    return ToolSelectPanelHelper._icon_value_from_icon_handle("none")
+                preview = _svg_tool_icons.load(name, filepath, 'IMAGE')
+            return preview.icon_id
         if icon_name is not None:
             assert type(icon_name) is str
             icon_value = _icon_cache.get(icon_name)

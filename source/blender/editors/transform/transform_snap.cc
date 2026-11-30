@@ -13,6 +13,8 @@
 #include "BLI_math_vector.h"
 #include "BLI_time.h"
 
+#include "DNA_curve_types.h"
+#include "DNA_mesh_types.h"
 #include "DNA_userdef_types.h"
 
 #include "GPU_immediate.hh"
@@ -30,6 +32,7 @@
 #include "WM_api.hh"
 
 #include "ED_image.hh"
+#include "ED_mesh_sketch.hh"
 #include "ED_node.hh"
 #include "ED_transform_snap_object_context.hh"
 #include "ED_uvedit.hh"
@@ -1336,6 +1339,24 @@ static void snap_target_view3d_fn(TransInfo *t, float * /*vec*/)
     zero_v3(no); /* objects won't set this */
     snap_elem = snapObjectsTransform(t, t->mval, &dist_px, loc, no);
     found = (snap_elem != SCE_SNAP_TO_NONE);
+  }
+  const Object *edit_object = t->data_container_len > 0 ? t->data_container[0].obedit : nullptr;
+  const bool native_curve = edit_object && ELEM(edit_object->type, OB_CURVES_LEGACY, OB_SURF) &&
+                            id_cast<const Curve *>(edit_object->data)->editnurb &&
+                            id_cast<const Curve *>(edit_object->data)->editnurb->nurbs_edit;
+  if (t->mode == TFM_TRANSLATION && (t->flag & T_EDIT) && edit_object &&
+      (edit_object->type == OB_MESH || native_curve) && (t->tsnap.mode & SCE_SNAP_TO_EDGE) &&
+      !(static_cast<const View3D *>(t->view)->flag2 & V3D_HIDE_OVERLAYS))
+  {
+    float3 guide;
+    if (mesh_sketch::snap_construction_line(
+            *t->scene, *t->region, float2(t->mval), dist_px, guide))
+    {
+      copy_v3_v3(loc, guide);
+      zero_v3(no);
+      snap_elem = SCE_SNAP_TO_EDGE;
+      found = true;
+    }
   }
   if ((found == false) && (t->tsnap.mode & SCE_SNAP_TO_VOLUME)) {
     bool use_peel = (t->settings->snap_flag & SCE_SNAP_PEEL_OBJECT) != 0;

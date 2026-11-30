@@ -75,30 +75,42 @@ def arc_workflow(*, analytic=False):
         for i, point in enumerate(points):
             yield e.cursor_position_set(*screen(point), move=True)
             if i == 2:
-                yield e.wheelupmouse()
-            yield e.leftmouse()
+                yield e.wheelupmouse().rightmouse()
+            else:
+                yield e.leftmouse()
         t.assertEqual(counts(), (before[0] + 34, before[1] + 33, 0))
         t.assertTrue(getattr(window.view_layer.objects.active.data,"is_solid_model" if analytic else "is_native_nurbs"))
         with bpy.context.temp_override(window=window, area=area, region=region):
             tool = window.workspace.tools.from_space_view3d_mode(bpy.context.mode)
-            t.assertEqual(tool.idname, 'builtin.select_box')
+            t.assertEqual(tool.idname, 'builtin.nurbs_draw_arc')
         finished = counts()
+        yield e.rightmouse()
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(window.workspace.tools.from_space_view3d_mode(bpy.context.mode).idname, 'builtin.select_box')
+        t.assertEqual(counts(), finished)
         yield e.ctrl.z()
         t.assertEqual(counts(), before)
         yield e.ctrl.shift.z()
         t.assertEqual(counts(), finished)
 
     # Cancellation discards both stages without changing native source or selection.
-    for cancel, stage in (('esc', 1), ('rightmouse', 2)):
+    for stage in (1, 2):
         before = counts()
         activate('ENDPOINTS')
         yield e.cursor_position_set(*screen((-3, 0, 0)), move=True)
         yield e.leftmouse()
         if stage == 2:
             yield e.cursor_position_set(*screen((3, 0, 0)), move=True)
-            yield e.leftmouse()
-        yield getattr(e, cancel)()
+            yield e.rightmouse()
+            t.assertEqual(counts(), before)
+        yield e.esc()
         t.assertEqual(counts(), before)
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(window.workspace.tools.from_space_view3d_mode(bpy.context.mode).idname,
+                          'builtin.nurbs_draw_arc')
+        yield e.esc()
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(window.workspace.tools.from_space_view3d_mode(bpy.context.mode).idname, 'builtin.select_box')
 
     # A numeric radius and a numeric signed sweep use distinct length/angle units.
     before_points = mesh_points()

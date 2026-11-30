@@ -12,6 +12,8 @@ def construction_modes(*, analytic=False):
     import math
     import hashlib
     import re
+    import tempfile
+    from pathlib import Path
     from bpy_extras.view3d_utils import location_3d_to_region_2d
     from mathutils import Quaternion, Vector
 
@@ -40,14 +42,15 @@ def construction_modes(*, analytic=False):
             obj.to_mesh_clear()
 
     def preview_hash():
+        path = str(Path(tempfile.gettempdir()) / 'nurbs-shapes-pending.png')
         with bpy.context.temp_override(window=window, area=area, region=region):
-            bpy.ops.screen.screenshot(filepath='/tmp/nurbs-shapes-pending.png')
-        image = bpy.data.images.load('/tmp/nurbs-shapes-pending.png', check_existing=False)
+            bpy.ops.screen.screenshot(filepath=path)
+        image = bpy.data.images.load(path, check_existing=False)
         try:
             pixels = image.pixels[:]
             width = image.size[0]
             digest = hashlib.sha256()
-            for y in range(region.y + 12, region.y + region.height - 80):
+            for y in range(region.y + 70, region.y + region.height - 80):
                 row = pixels[(y * width + region.x + 12) * 4:
                              (y * width + region.x + region.width - 12) * 4]
                 digest.update(bytes(round(v * 255) for v in row))
@@ -113,7 +116,7 @@ def construction_modes(*, analytic=False):
         final = clicks[-1]
         yield e.cursor_position_set(*screen((final[0] + offset, final[1], 0)), move=True)
         t.assertEqual(totals(), before, (kind, mode, 'preview modified source'))
-        yield e.leftmouse()
+        yield e.rightmouse()
         delta = tuple(a - b for a, b in zip(totals(), before))
         t.assertEqual(delta, (count + (2 if mode == 'FOCI' else 0), count), (kind, mode))
         added = {Vector((p[0] - offset, p[1], p[2]))[:] for p in mesh_points() - old_points}
@@ -126,6 +129,13 @@ def construction_modes(*, analytic=False):
                 rx, ry = (math.sqrt(5), 2) if mode == 'FOCI' else (2, 1)
                 t.assertAlmostEqual((x / rx) ** 2 + (y / ry) ** 2, 1, delta=0.04)
         committed = totals()
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(window.workspace.tools.from_space_view3d_mode(bpy.context.mode).idname,
+                          'builtin.nurbs_draw_' + kind)
+        yield e.rightmouse()
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(window.workspace.tools.from_space_view3d_mode(bpy.context.mode).idname, 'builtin.select_box')
+        t.assertEqual(totals(), committed)
         yield e.ctrl.z()
         t.assertEqual(totals(), before, (kind, mode, 'undo'))
         yield e.ctrl.shift.z()
@@ -177,6 +187,13 @@ def construction_modes(*, analytic=False):
     yield e.leftmouse()
     yield e.cursor_position_set(*screen((282, 0, 0)), move=True)
     before = totals()
-    yield e.wheeldownmouse().leftmouse()
-    t.assertEqual(tuple(a - b for a, b in zip(totals(), before)), (5, 5))
+    yield e.s().text('9').rightmouse()
+    t.assertEqual(totals(), before)
+    yield e.r().text('2').rightmouse()
+    t.assertEqual(totals(), before)
+    yield e.wheeldownmouse().rightmouse()
+    t.assertEqual(tuple(a - b for a, b in zip(totals(), before)), (7, 7))
+    yield e.rightmouse()
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        t.assertEqual(window.workspace.tools.from_space_view3d_mode(bpy.context.mode).idname, 'builtin.select_box')
     print('NURBS_SHAPE_ODD_SIDES_PASS', flush=True)

@@ -1661,7 +1661,7 @@ class VIEW3D_MT_mesh_add(Menu):
     bl_label = "Mesh"
     bl_options = {'SEARCH_ON_KEY_PRESS'}
 
-    def draw(self, _context):
+    def draw(self, context):
         layout = self.layout
 
         layout.operator_context = 'INVOKE_REGION_WIN'
@@ -1679,6 +1679,10 @@ class VIEW3D_MT_mesh_add(Menu):
 
         layout.operator("mesh.primitive_grid_add", text="Grid", icon='MESH_GRID')
         layout.operator("mesh.primitive_monkey_add", text="Monkey", icon='MESH_MONKEY')
+
+        if context.mode == 'EDIT_MESH':
+            layout.separator()
+            layout.menu("VIEW3D_MT_solid_draw", text="Sketch")
 
         layout.template_node_operator_asset_menu_items(catalog_path="Add")
 
@@ -1842,10 +1846,21 @@ class VIEW3D_MT_solid_add(Menu):
 class VIEW3D_MT_solid_draw(Menu):
     bl_label = "Draw"
 
-    def draw(self, _context):
-        self.layout.operator_context = 'INVOKE_REGION_WIN'
+    def draw(self, context):
+        layout = self.layout
+        layout.operator_context = 'INVOKE_REGION_WIN'
+        use_mesh_tool = context.mode == 'EDIT_MESH' and not context.edit_object.data.is_solid_model
         for kind in ("line", "arc", "circle", "ellipse", "rectangle", "polygon"):
-            self.layout.operator("curve.draw_" + kind, text="Draw " + kind.title())
+            label = "Draw " + kind.title()
+            if use_mesh_tool:
+                layout.operator("wm.tool_set_by_id", text=label).name = "builtin.nurbs_draw_" + kind
+            else:
+                layout.operator("curve.draw_" + kind, text=label)
+        if use_mesh_tool:
+            layout.separator()
+            for kind, label in (("erase", "Erase"), ("dimension", "Dimension"), ("rotate", "Rotate"),
+                                ("guide", "Construction Line")):
+                layout.operator("wm.tool_set_by_id", text=label).name = "builtin.mesh_sketch_" + kind
 
 
 class VIEW3D_MT_edit_solid(Menu):
@@ -6896,7 +6911,6 @@ class VIEW3D_PT_nurbs_arc_overlay(Panel):
         else:
             layout.prop(props, "overlay_color")
         layout.separator()
-        layout.prop(props, "preview_points")
         layout.prop(props, "preview_point_size")
         layout.prop(props, "show_measurements")
 
@@ -6925,7 +6939,6 @@ class VIEW3D_PT_nurbs_circle_overlay(Panel):
             layout.prop(props, "use_axis_colors")
             layout.prop(props, "axis_color_dim")
             layout.prop(props, "overlay_color")
-        layout.prop(props, "preview_points")
         layout.prop(props, "preview_point_size")
         layout.prop(props, "show_measurements")
 

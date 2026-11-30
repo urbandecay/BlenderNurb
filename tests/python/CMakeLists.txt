@@ -1692,6 +1692,18 @@ if(WITH_UI_TESTS)
   # `"${TEST_PYTHON_EXE}" "${CMAKE_CURRENT_LIST_DIR}/ui_simulate/run.py" --list-tests`
   # list explicitly so changes bisecting/updated are sure to re-run CMake.
   set(_ui_tests
+    test_mesh_sketch.construction_modes
+    test_mesh_sketch.ellipse_radius_preview_endpoints
+    test_mesh_sketch.mesh_preferences
+    test_mesh_sketch.mesh_tangent_contacts
+    test_mesh_sketch.mesh_weld_and_cancel
+    test_mesh_sketch_utilities.dimension_first_snap_and_exit
+    test_mesh_sketch_utilities.dimension_respects_snap_settings
+    test_mesh_sketch_utilities.dimensions_and_guides
+    test_mesh_sketch_utilities.erase_and_rotate
+    test_mesh_sketch_utilities.mesh_sketch_tool_exit
+    test_native_sketch_utilities.nurbs_tools
+    test_native_sketch_utilities.solid_tools
     test_nurbs_line.line_to_sheet
     test_nurbs_line.face_region_selection_gestures
     test_nurbs_line.duplicate_and_repeat_face_extrusion

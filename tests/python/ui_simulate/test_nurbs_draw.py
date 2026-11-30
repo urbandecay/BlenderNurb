@@ -70,8 +70,12 @@ def drawing_workflow():
     t.assertTrue(window.view_layer.objects.active.data.is_native_nurbs)
     with bpy.context.temp_override(window=window, area=area, region=region):
         tool = window.workspace.tools.from_space_view3d_mode(bpy.context.mode)
-        t.assertEqual(tool.idname, 'builtin.select_box')
+        t.assertEqual(tool.idname, 'builtin.nurbs_draw_line')
     finished = counts()
+    yield e.rightmouse()
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        t.assertEqual(window.workspace.tools.from_space_view3d_mode(bpy.context.mode).idname, 'builtin.select_box')
+    t.assertEqual(counts(), finished)
     yield e.ctrl.z()
     t.assertEqual(counts(), before)
     yield e.ctrl.shift.z()

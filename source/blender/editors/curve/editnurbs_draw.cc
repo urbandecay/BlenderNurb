@@ -16,6 +16,7 @@
 #include <sstream>
 
 #include "BKE_context.hh"
+#include "BKE_editmesh.hh"
 #include "BKE_layer.hh"
 #include "BKE_nurbs_construct.hh"
 #include "BKE_nurbs_edit.hh"
@@ -29,7 +30,11 @@
 #include "BKE_unit.hh"
 #include "BLI_listbase.h"
 #include "BLI_math_matrix.hh"
+#include "BLI_math_rotation.hh"
+#include "BLI_math_vector.h"
 #include "BLI_math_vector.hh"
+#include "BLT_translation.hh"
+#include "bmesh.hh"
 #include "DEG_depsgraph_query.hh"
 #include "DNA_curve_types.h"
 #include "DNA_layer_types.h"
@@ -40,6 +45,8 @@
 #include "DNA_userdef_types.h"
 #include "DNA_workspace_types.h"
 #include "ED_gizmo_utils.hh"
+#include "ED_mesh.hh"
+#include "ED_mesh_sketch.hh"
 #include "ED_numinput.hh"
 #include "ED_nurbs.hh"
 #include "ED_screen.hh"
@@ -52,11 +59,14 @@
 #include "RNA_access.hh"
 #include "RNA_define.hh"
 #include "UI_interface.hh"
+#include "UI_resources.hh"
 #include "WM_api.hh"
 #include "WM_toolsystem.hh"
 #include "WM_types.hh"
 #include "curve_intern.hh"
 #include "exact_drawing.hh"
+#include "mesh_sketch_annotations.hh"
+#include "mesh_sketch_preferences.hh"
 
 namespace blender {
 namespace {
@@ -90,12 +100,26 @@ enum class DrawNumericMode : uint8_t {
   Height,
 };
 
+struct RotationTarget {
+  Object *object;
+  BMesh *bmesh;
+  double4x4 to_world;
+  double4x4 to_local;
+  Vector<std::pair<BMVert *, float3>> vertices;
+};
+
+struct DrawMeasurement {
+  const char *label;
+  double value;
+  bool angle = false;
+};
+
 struct DrawData {
   std::unique_ptr<ed::exact_drawing::Source> source;
   ARegion *region = nullptr;
+  std::string tool_id;
   ViewOpsData *navigation = nullptr;
   void *draw_handle = nullptr;
-  void *draw_handle_pixel = nullptr;
   ed::transform::SnapObjectContext *snap = nullptr;
   Vector<NativeCenter> centers;
   Vector<Object *> center_objects;
@@ -109,9 +133,16 @@ struct DrawData {
   float3 plane_origin, plane_normal;
   int axis = -1;
   std::optional<float3> shift_direction;
+  std::optional<float3> line_preview_axis;
   float3 face_normal = float3(0, 0, 1);
   bool locked = true;
   bool spline = false;
+  bool rotate = false;
+  bool rotation_committed = false;
+  double rotation_applied = 0;
+  float3 rotation_axis_applied = float3(0);
+  std::string rotation_error;
+  Vector<RotationTarget> rotation_targets;
   int shape = 0; /* 1 ellipse, 2 polygon, 3 rectangle. */
   int shape_mode = 0;
   bool square = false;
@@ -121,17 +152,16 @@ struct DrawData {
   int arc_mode = -1;
   bool circle = false;
   bool circle_input_radius = false;
-  bool numeric_initial_circle_input_radius = false;
   DrawNumericMode numeric_mode = DrawNumericMode::Automatic;
   bool numeric_applying = false;
   bool numeric_hold = false;
   std::string numeric_label;
-  int numeric_initial_segments = 0;
   int circle_solution = 0;
   bool circle_tangent_valid = false;
   double3 circle_solution_seed = double3(0);
   Vector<Vector<const ed::exact_drawing::Edge *>> circle_chains;
   Vector<double3> circle_contacts;
+  Vector<ed::exact_drawing::MeshContact, 3> mesh_circle_contacts;
   double3 circle_center = double3(0);
   Vector<Vector<float3>> circle_curve_overlays;
   float3 arc_reference_normal = float3(0, 0, 1);
@@ -145,10 +175,50 @@ struct DrawData {
   double arc_radius = 0;
   bool arc_valid = false;
   Vector<float3> arc_markers;
-  Vector<std::string> arc_hud;
+  Vector<DrawMeasurement, 2> measurements;
+  const char *status_prompt = nullptr;
+  const char *preview_error = nullptr;
   NumInput num{};
   double4x4 inverse;
 };
+
+namespace sketch = ed::mesh_sketch;
+
+static const sketch::ToolPreferences *mesh_style(const DrawData &data)
+{
+  if (!data.source->mesh() && !data.rotate) {
+    return nullptr;
+  }
+  const auto tool = data.rotate ? sketch::Tool::Rotate :
+                    data.shape  ? sketch::Tool(int(sketch::Tool::Ellipse) + data.shape - 1) :
+                    data.circle ? sketch::Tool::Circle :
+                    data.arc_mode >= 0 ? sketch::Tool::Arc :
+                                         sketch::Tool::Line;
+  return &sketch::tool_preferences(tool, data.shape ? data.shape_mode : data.arc_mode);
+}
+
+static int measurement_precision(const DrawData &data)
+{
+  return data.source->mesh() || data.rotate ? sketch::global_preferences().decimal_precision : 3;
+}
+
+static double angle_increment(wmOperator *op, const DrawData &data)
+{
+  if (data.arc_mode == 0 && !data.circle) {
+    if (const auto *style = mesh_style(data)) {
+      return style->angle_increment;
+    }
+  }
+  return RNA_float_get(op->ptr, "angle_increment");
+}
+
+static bool show_measurements(const wmOperator *op, const DrawData &data)
+{
+  if (const auto *style = mesh_style(data)) {
+    return style->show_measurements;
+  }
+  return (!data.shape && data.arc_mode < 0) || RNA_boolean_get(op->ptr, "show_measurements");
+}
 
 static bool draw_handle_numeric_event(bContext *C, DrawData &data, const wmEvent *event)
 {
@@ -170,10 +240,17 @@ static bool is_arc(const wmOperator *op)
   return STREQ(op->type->idname, "CURVE_OT_draw_arc");
 }
 
+static bool is_rotate(const wmOperator *op)
+{
+  return STREQ(op->type->idname, "VIEW3D_OT_mesh_sketch_rotate");
+}
+
 static bool is_circle(const wmOperator *op)
 {
   return STREQ(op->type->idname, "CURVE_OT_draw_circle");
 }
+
+static bool exact_draw_poll(bContext *C);
 
 static int shape_type(const wmOperator *op)
 {
@@ -183,13 +260,11 @@ static int shape_type(const wmOperator *op)
                                                               0;
 }
 
-static int draw_segment_minimum(const bool analytic,
-                                const bool circle,
-                                const int shape,
-                                const int arc_mode)
+static int draw_segment_minimum(
+    const bool analytic, const bool mesh, const bool circle, const int shape, const int arc_mode)
 {
   if (shape == 1 || circle) {
-    return analytic ? 1 : 4;
+    return mesh ? 3 : analytic ? 1 : 4;
   }
   if (shape == 2) {
     return 3;
@@ -198,12 +273,12 @@ static int draw_segment_minimum(const bool analytic,
     return 4;
   }
   if (arc_mode >= 0) {
-    return analytic ? 1 : 0;
+    return analytic || mesh ? 1 : 0;
   }
   return 1;
 }
 
-static void draw_clamp_segment_count(wmOperator *op, const bool analytic)
+static void draw_clamp_segment_count(wmOperator *op, const bool analytic, const bool mesh = false)
 {
   if (!is_spline(op) && !is_arc(op) && !is_circle(op) && !shape_type(op)) {
     return;
@@ -211,7 +286,7 @@ static void draw_clamp_segment_count(wmOperator *op, const bool analytic)
   const bool circle = is_circle(op);
   const int shape = shape_type(op);
   const int arc_mode = is_arc(op) || circle ? RNA_enum_get(op->ptr, "mode") : -1;
-  const int minimum = draw_segment_minimum(analytic, circle, shape, arc_mode);
+  const int minimum = draw_segment_minimum(analytic, mesh, circle, shape, arc_mode);
   RNA_int_set(op->ptr,
               "preview_points",
               std::clamp(RNA_int_get(op->ptr, "preview_points"), minimum, 256));
@@ -319,15 +394,60 @@ static double circle_parameter_at_angle(const double angle)
   return (quarter + t) / 4;
 }
 
+static double drawing_angle(double parameter, double sweep);
+
+static Vector<double> mesh_circle_contact_divisions(const Span<double> contacts, const int count)
+{
+  const double turn = 2 * M_PI;
+  Vector<double, 3> angles;
+  for (const double t : contacts) {
+    angles.append(drawing_angle(t, turn));
+  }
+  Vector<double, 3> widths;
+  Vector<int, 3> divisions;
+  Vector<double, 3> remainder;
+  Vector<int, 3> order;
+  const int extra = std::max(0, count - int(angles.size()));
+  int unassigned = extra;
+  for (const int i : angles.index_range()) {
+    const double next = i + 1 < angles.size() ? angles[i + 1] : angles.first() + turn;
+    const double width = next - angles[i];
+    const double estimate = extra * width / turn;
+    const int assigned = int(estimate);
+    widths.append(width);
+    divisions.append(1 + assigned);
+    remainder.append(estimate - assigned);
+    order.append(i);
+    unassigned -= assigned;
+  }
+  std::sort(order.begin(), order.end(), [&](int a, int b) {
+    if (remainder[a] != remainder[b]) {
+      return remainder[a] > remainder[b];
+    }
+    if (widths[a] != widths[b]) {
+      return widths[a] > widths[b];
+    }
+    return a < b;
+  });
+  for (int i = 0; i < unassigned; i++) {
+    divisions[order[i]]++;
+  }
+  Vector<double> parameters;
+  for (const int i : angles.index_range()) {
+    for (int j = 0; j < divisions[i]; j++) {
+      const double angle = angles[i] + widths[i] * j / divisions[i];
+      parameters.append(circle_parameter_at_angle(std::fmod(angle, turn)));
+    }
+  }
+  return parameters;
+}
+
 /* Preview and commit use exactly the same source parameter divisions. Optional
  * tangency contacts are replay data; the regular divisions follow Segments. */
-static std::optional<Vector<double>> circle_divisions(wmOperator *op)
+static std::optional<Vector<double>> circle_divisions(wmOperator *op, const bool mesh = false)
 {
   Vector<double> parameters;
   const int count = RNA_int_get(op->ptr, "preview_points");
-  for (int i = 0; i < count; i++) {
-    parameters.append(circle_parameter_at_angle(2 * M_PI * i / count));
-  }
   if (RNA_enum_get(op->ptr, "mode") >= 3 && RNA_boolean_get(op->ptr, "anchor_tangent_markers")) {
     DrawingInput input(RNA_string_get(op->ptr, "tangent_parameters"));
     double t;
@@ -342,12 +462,28 @@ static std::optional<Vector<double>> circle_divisions(wmOperator *op)
       return std::nullopt;
     }
   }
+  const bool redistribute = mesh && !parameters.is_empty();
+  if (!redistribute) {
+    for (int i = 0; i < count; i++) {
+      parameters.append(circle_parameter_at_angle(2 * M_PI * i / count));
+    }
+  }
+  if (redistribute) {
+    for (double &t : parameters) {
+      if (1 - t <= 1e-10) {
+        t = 0;
+      }
+    }
+  }
   std::sort(parameters.begin(), parameters.end());
   Vector<double> unique;
   for (const double t : parameters) {
     if ((unique.is_empty() || t - unique.last() > 1e-10) && 1 - t > 1e-10) {
       unique.append(t);
     }
+  }
+  if (redistribute) {
+    return mesh_circle_contact_divisions(unique, count);
   }
   return unique;
 }
@@ -407,8 +543,7 @@ static wmOperatorStatus arc_exec(bContext *C, wmOperator *op);
 static wmOperatorStatus shape_exec(bContext *C, wmOperator *op);
 static void shape_preview(wmOperator *op);
 static void arc_update(bContext *C, wmOperator *op, const wmEvent *event);
-static void circle_update(bContext *C, wmOperator *op, const wmEvent *event);
-static void update_arc_area_status_text(bContext *C, wmOperator *op);
+static void circle_update(wmOperator *op);
 static void draw_apply_segment_input(wmOperator *op);
 static std::array<double3, 2> arc_plane_axes(const double3 &normal);
 
@@ -665,37 +800,6 @@ static Vector<double3> read_points(wmOperator *op)
   return points;
 }
 
-static eSnapTargetOP snap_target_select_from_tool_settings(const ToolSettings &tool_settings)
-{
-  eSnapTargetOP target_select = SCE_SNAP_TARGET_ALL;
-  if (tool_settings.snap_flag & SCE_SNAP_NOT_TO_ACTIVE) {
-    target_select |= SCE_SNAP_TARGET_NOT_ACTIVE;
-  }
-  if (!(tool_settings.snap_flag & SCE_SNAP_TO_INCLUDE_EDITED)) {
-    target_select |= SCE_SNAP_TARGET_NOT_EDITED;
-  }
-  if (!(tool_settings.snap_flag & SCE_SNAP_TO_INCLUDE_NONEDITED)) {
-    target_select |= SCE_SNAP_TARGET_NOT_NONEDITED;
-  }
-  if (tool_settings.snap_flag & SCE_SNAP_TO_ONLY_SELECTABLE) {
-    target_select |= SCE_SNAP_TARGET_ONLY_SELECTABLE;
-  }
-  return target_select;
-}
-
-static ed::transform::SnapObjectParams snap_params_from_tool_settings(
-    const ToolSettings &tool_settings)
-{
-  ed::transform::SnapObjectParams params{};
-  params.snap_target_select = snap_target_select_from_tool_settings(tool_settings);
-  params.edit_mode_type = ed::transform::SNAP_GEOM_EDIT;
-  params.occlusion_test = ed::transform::SNAP_OCCLUSION_AS_SEEM;
-  params.face_nearest_steps = tool_settings.snap_face_nearest_steps;
-  params.use_backface_culling = (tool_settings.snap_flag & SCE_SNAP_BACKFACE_CULLING) != 0;
-  params.keep_on_same_target = (tool_settings.snap_flag & SCE_SNAP_KEEP_ON_SAME_OBJECT) != 0;
-  return params;
-}
-
 static void ensure_native_centers(bContext *C, DrawData &data, const eSnapMode modes)
 {
   const eSnapMode missing = eSnapMode(
@@ -903,26 +1007,6 @@ static bool center_target_allowed(const bContext *C,
   return true;
 }
 
-static void snap_incremental(const Scene &scene,
-                             const View3D &v3d,
-                             const ARegion &region,
-                             const ToolSettings &tool_settings,
-                             const Span<double3> points,
-                             float3 &position)
-{
-  const float grid_size = ED_view3d_grid_view_scale(&scene, &v3d, &region, nullptr);
-  if (grid_size <= 0.0f) {
-    return;
-  }
-
-  const bool absolute = (tool_settings.snap_flag & SCE_SNAP_ABS_GRID) || points.is_empty();
-  const float3 origin = absolute ? float3(0.0f) : float3(points.last());
-  for (int axis = 0; axis < 3; axis++) {
-    position[axis] = origin[axis] +
-                     std::round((position[axis] - origin[axis]) / grid_size) * grid_size;
-  }
-}
-
 static std::optional<float3> draw_constraint_axis(const DrawData &data)
 {
   if (data.arc_free) {
@@ -972,7 +1056,8 @@ static bool position_on_draw_constraint(const DrawData &data,
 
 static std::optional<float3> infer_axis_from_cursor(const ARegion &region,
                                                     const float2 &mouse,
-                                                    const double3 &start)
+                                                    const double3 &start,
+                                                    const float tolerance)
 {
   float2 start_screen;
   if (ED_view3d_project_float_global(&region, float3(start), start_screen, V3D_PROJ_TEST_NOP) !=
@@ -1008,58 +1093,14 @@ static std::optional<float3> infer_axis_from_cursor(const ARegion &region,
       best_axis = axis;
     }
   }
-  /* Match radCAD's default six-degree screen-space alignment tolerance. */
-  if (best_alignment < std::cos(6.0f * float(M_PI) / 180.0f)) {
+  if (best_alignment < std::cos(tolerance * float(M_PI) / 180.0f)) {
     return std::nullopt;
   }
   return best_axis;
 }
 
-static bool snap_to_volume(ed::transform::SnapObjectContext *snap_context,
-                           Depsgraph *depsgraph,
-                           const ARegion *region,
-                           const View3D *v3d,
-                           const ToolSettings &tool_settings,
-                           const ed::transform::SnapObjectParams &params,
-                           const float2 &mouse,
-                           float3 &position)
-{
-  ListBaseT<ed::transform::SnapObjectHitDepth> hits = {nullptr};
-  const bool has_hits = ed::transform::object_project_all_view3d_ex(
-      snap_context, depsgraph, region, v3d, &params, mouse, -1.0f, false, &hits);
-
-  ed::transform::SnapObjectHitDepth *near = nullptr;
-  for (ed::transform::SnapObjectHitDepth &hit : hits) {
-    if (near == nullptr || hit.depth < near->depth) {
-      near = &hit;
-    }
-  }
-  ed::transform::SnapObjectHitDepth *far = nullptr;
-  if (near) {
-    for (ed::transform::SnapObjectHitDepth &hit : hits) {
-      if (&hit == near || hit.ob_uuid != near->ob_uuid) {
-        continue;
-      }
-      if (far == nullptr ||
-          ((tool_settings.snap_flag & SCE_SNAP_PEEL_OBJECT) ? hit.depth > far->depth :
-                                                              hit.depth < far->depth))
-      {
-        far = &hit;
-      }
-    }
-    if (far == nullptr) {
-      far = near;
-    }
-    position = (float3(near->co) + float3(far->co)) * 0.5f;
-  }
-  const bool found = near != nullptr;
-  for (ed::transform::SnapObjectHitDepth &hit : hits.items_mutable()) {
-    MEM_delete(&hit);
-  }
-  return has_hits && found;
-}
-
 static bool solid_drawing_commit(bContext *C, wmOperator *op, int kind, std::string &error);
+static bool mesh_drawing_commit(bContext *C, wmOperator *op, std::string &error);
 
 static wmOperatorStatus draw_exec(bContext *C, wmOperator *op)
 {
@@ -1070,7 +1111,13 @@ static wmOperatorStatus draw_exec(bContext *C, wmOperator *op)
     return arc_exec(C, op);
   }
   std::string error;
-  if (ed::solid_editor::edit_poll(C)) {
+  if (ed::exact_drawing::mesh_edit_poll(C)) {
+    if (!mesh_drawing_commit(C, op, error)) {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+      return OPERATOR_CANCELLED;
+    }
+  }
+  else if (ed::solid_editor::edit_poll(C)) {
     if (!solid_drawing_commit(C, op, 0, error)) {
       BKE_report(op->reports, RPT_ERROR, error.c_str());
       return OPERATOR_CANCELLED;
@@ -1198,6 +1245,9 @@ static wmOperatorStatus draw_exec(bContext *C, wmOperator *op)
       WM_toolsystem_ref_properties_ensure_ex(tool, op->type->idname, op->type->srna, &settings);
       RNA_enum_set(&settings, "method", RNA_enum_get(op->ptr, "method"));
       RNA_int_set(&settings, "degree", RNA_int_get(op->ptr, "degree"));
+      if (is_spline(op)) {
+        RNA_int_set(&settings, "preview_points", RNA_int_get(op->ptr, "preview_points"));
+      }
       RNA_boolean_set(&settings, "use_axis_snap", RNA_boolean_get(op->ptr, "use_axis_snap"));
     }
   }
@@ -1206,9 +1256,16 @@ static wmOperatorStatus draw_exec(bContext *C, wmOperator *op)
 
 static wmOperatorStatus arc_exec(bContext *C, wmOperator *op)
 {
-  draw_clamp_segment_count(op, ed::solid_editor::edit_poll(C));
+  const bool mesh = ed::exact_drawing::mesh_edit_poll(C);
+  draw_clamp_segment_count(op, ed::solid_editor::edit_poll(C), mesh);
   std::string error;
-  if (ed::solid_editor::edit_poll(C)) {
+  if (mesh) {
+    if (!mesh_drawing_commit(C, op, error)) {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+      return OPERATOR_CANCELLED;
+    }
+  }
+  else if (ed::solid_editor::edit_poll(C)) {
     if (!solid_drawing_commit(C, op, is_circle(op) ? 2 : 1, error)) {
       BKE_report(op->reports, RPT_ERROR, error.c_str());
       return OPERATOR_CANCELLED;
@@ -1401,6 +1458,149 @@ static std::unique_ptr<DrawingSupport> drawing_ellipse(bool analytic,
                                     kernel_point(points[2] - points[0]),
                                     &error);
   return curve ? analytic_support(*curve, 2 * M_PI) : nullptr;
+}
+
+static bool mesh_arc_closed(const DrawingSupport &support)
+{
+  return std::abs(std::abs(support.sweep) - 2 * M_PI) < 0.001;
+}
+
+static bool mesh_drawing_commit(bContext *C, wmOperator *op, std::string &error)
+{
+  Object &object = *CTX_data_edit_object(C);
+  const double4x4 transform(object.object_to_world());
+  bool invertible;
+  const double4x4 inverse = math::invert(transform, invertible);
+  if (!invertible) {
+    error = "Drawing requires an invertible object transform";
+    return false;
+  }
+  Vector<double3> points = read_points(op);
+  Vector<double3> loose_points;
+  Vector<ed::exact_drawing::MeshContact, 3> contacts;
+  const bool circle = is_circle(op), arc = is_arc(op);
+  const int shape = shape_type(op);
+  bool closed = circle || shape != 0;
+  if (circle || arc || shape == 1) {
+    std::unique_ptr<DrawingSupport> support;
+    if (shape == 1) {
+      support = drawing_ellipse(true, points, error);
+    }
+    else {
+      for (double3 &point : points) {
+        point = math::transform_point(transform, point);
+      }
+      float normal[3];
+      RNA_float_get_array(op->ptr, "plane_normal", normal);
+      const int mode = RNA_enum_get(op->ptr, "mode");
+      support = circle ?
+                    drawing_circle(true, points, mode, double3(normal), inverse, error) :
+                    drawing_arc(
+                        true, points, mode, double3(normal), arc_sweep_get(op), inverse, error);
+    }
+    if (!support) {
+      return false;
+    }
+
+    int count = RNA_int_get(op->ptr, "preview_points");
+    Vector<double> divisions;
+    if (circle) {
+      auto parameters = circle_divisions(op, true);
+      if (!parameters) {
+        error = "Invalid circle tangency divisions";
+        return false;
+      }
+      divisions = std::move(*parameters);
+      if (RNA_enum_get(op->ptr, "mode") >= 3 && RNA_boolean_get(op->ptr, "anchor_tangent_markers"))
+      {
+        DrawingInput input(RNA_string_get(op->ptr, "mesh_tangent_contacts"));
+        ed::exact_drawing::MeshContact contact;
+        while (input >> contact.edge_index) {
+          if (!(input >> contact.parameter >> contact.position.x >> contact.position.y >>
+                contact.position.z) ||
+              contacts.size() >= 3)
+          {
+            error = "Invalid mesh tangency contacts";
+            return false;
+          }
+          contacts.append(contact);
+        }
+        if (!input.eof()) {
+          error = "Invalid mesh tangency contacts";
+          return false;
+        }
+      }
+    }
+    else if (arc) {
+      closed = mesh_arc_closed(*support);
+      if (closed) {
+        count = std::max(3, count);
+      }
+      divisions = arc_divisions(*support, count, RNA_enum_get(op->ptr, "mode") == 0);
+      if (closed) {
+        divisions.remove_last();
+      }
+    }
+    else {
+      for (int i = 0; i < count; i++) {
+        divisions.append(circle_parameter_at_angle(2 * M_PI * i / count));
+      }
+      if (RNA_boolean_get(op->ptr, "keep_foci")) {
+        DrawingInput input(RNA_string_get(op->ptr, "foci"));
+        double3 focus;
+        while (input >> focus.x >> focus.y >> focus.z) {
+          loose_points.append(focus);
+        }
+        if (!input.eof()) {
+          error = "Invalid ellipse focus coordinates";
+          return false;
+        }
+      }
+    }
+    points.clear();
+    for (const double t : divisions) {
+      points.append(evaluate_curve(*support, t)->position);
+    }
+  }
+  else if (shape != 0) {
+    if (points.size() < 4 || points.first() != points.last()) {
+      error = "A polygon or rectangle needs a closed boundary";
+      return false;
+    }
+    points.remove_last();
+  }
+  else {
+    if (points.size() < 2 || points.size() > 256) {
+      error = "Place between 2 and 256 points";
+      return false;
+    }
+    const double3 delta = points.last() - points[points.size() - 2];
+    const double length = math::length(math::transform_direction(transform, delta));
+    const double requested = RNA_float_get(op->ptr, "segment_length");
+    if (length > 0 && requested > 0 && float(length) != float(requested)) {
+      points.last() = points[points.size() - 2] + delta * (requested / length);
+    }
+  }
+  const auto &prefs = sketch::global_preferences();
+  const bool use_global = RNA_boolean_get(op->ptr, "use_global_weld");
+  const auto use_flag = [&](const char *name, bool setting) {
+    return !use_global && RNA_struct_property_is_set(op->ptr, name) ?
+               RNA_boolean_get(op->ptr, name) :
+               setting;
+  };
+  const float weld_distance = !use_global &&
+                                      RNA_struct_property_is_set(op->ptr, "mesh_weld_distance") ?
+                                  RNA_float_get(op->ptr, "mesh_weld_distance") :
+                                  prefs.weld_distance;
+  return ed::exact_drawing::mesh_commit(object,
+                                        points,
+                                        closed,
+                                        loose_points,
+                                        contacts,
+                                        use_flag("mesh_weld", prefs.auto_weld),
+                                        use_flag("mesh_split_faces", prefs.weld_to_faces),
+                                        weld_distance,
+                                        error);
 }
 
 static bool solid_drawing_commit(bContext *C, wmOperator *op, const int kind, std::string &error)
@@ -1597,9 +1797,16 @@ static bool solid_drawing_commit(bContext *C, wmOperator *op, const int kind, st
 
 static wmOperatorStatus shape_exec(bContext *C, wmOperator *op)
 {
-  draw_clamp_segment_count(op, ed::solid_editor::edit_poll(C));
+  const bool mesh = ed::exact_drawing::mesh_edit_poll(C);
+  draw_clamp_segment_count(op, ed::solid_editor::edit_poll(C), mesh);
   std::string error;
-  if (ed::solid_editor::edit_poll(C)) {
+  if (mesh) {
+    if (!mesh_drawing_commit(C, op, error)) {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+      return OPERATOR_CANCELLED;
+    }
+  }
+  else if (ed::solid_editor::edit_poll(C)) {
     if (!solid_drawing_commit(C, op, shape_type(op) == 1 ? 3 : 4, error)) {
       BKE_report(op->reports, RPT_ERROR, error.c_str());
       return OPERATOR_CANCELLED;
@@ -1706,7 +1913,8 @@ static void shape_preview(wmOperator *op)
   data.arc_markers.clear();
   data.shape_points.clear();
   data.arc_valid = false;
-  data.arc_hud.clear();
+  data.measurements.clear();
+  data.status_prompt = nullptr;
   if (data.points.is_empty()) {
     return;
   }
@@ -1725,9 +1933,21 @@ static void shape_preview(wmOperator *op)
     y = math::normalize(math::cross(normal, x));
   }
   const bool initial = shape_three_points(data) && data.points.size() == 1;
+  const bool mesh_ellipse = data.source->mesh() && data.shape == 1;
+  auto add_measurement = [&](const char *label, const double length) {
+    data.measurements.append({label, length});
+  };
   if (initial) {
     data.wire = {float3(anchor), float3(second)};
-    data.arc_hud.append(data.shape == 1 ? "Place major axis / second focus" : "Place first edge");
+    if (data.shape == 1) {
+      data.status_prompt = mode == 1 ? "Place second focus" : "Place major axis";
+      add_measurement(mode == 1 ? "Focus Distance" : "Diameter",
+                      math::length(bridge) * (mode == 0 ? 2 : 1));
+    }
+    else {
+      data.status_prompt = "Place first edge";
+      add_measurement("Width", math::length(bridge));
+    }
     return;
   }
   double3 center = anchor;
@@ -1754,17 +1974,23 @@ static void shape_preview(wmOperator *op)
     }
     data.shape_points = {center, center + x * rx, center + y * ry};
     std::string error;
-    auto support = drawing_ellipse(data.source->analytic(), data.shape_points, error);
+    auto support = drawing_ellipse(data.source->uses_analytic_support(), data.shape_points, error);
     if (support) {
-      for (int i = 0; i <= 192; i++) {
-        if (const auto p = evaluate_curve(*support, double(i) / 192)) {
-          data.wire.append(float3(p->position));
-        }
-      }
       const int count = RNA_int_get(op->ptr, "preview_points");
       for (int i = 0; i < count; i++) {
         const double a = 2 * M_PI * i / count;
         data.arc_markers.append(float3(center + x * (rx * std::cos(a)) + y * (ry * std::sin(a))));
+      }
+      if (data.source->mesh()) {
+        data.wire = data.arc_markers;
+        data.wire.append(data.arc_markers.first());
+      }
+      else {
+        for (int i = 0; i <= 192; i++) {
+          if (const auto p = evaluate_curve(*support, double(i) / 192)) {
+            data.wire.append(float3(p->position));
+          }
+        }
       }
       data.arc_valid = true;
     }
@@ -1834,35 +2060,108 @@ static void shape_preview(wmOperator *op)
     }
     data.arc_valid = true;
   }
-  std::ostringstream status;
-  status << std::fixed << std::setprecision(3);
-  status << (data.shape == 1 ? "Ellipse | Rx: " :
-             data.shape == 2 ? "Polygon | Radius: " :
-                               "Rectangle | Width: ")
-         << rx;
-  if (data.shape != 2) {
-    status << (data.shape == 1 ? " | Ry: " : " | Height: ") << ry;
+  if (mesh_ellipse && mode != 3) {
+    if (mode == 1) {
+      add_measurement("Focus Distance", math::length(bridge));
+    }
+    else {
+      add_measurement("Diameter", 2 * rx);
+      add_measurement("Minor Radius", ry);
+    }
+    return;
   }
-  if (data.shape != 3) {
-    status << " | " << (data.shape == 2 ? "Sides: " : "Segments: ")
-           << RNA_int_get(op->ptr, "preview_points");
+  if (data.shape == 1) {
+    add_measurement("Major Radius", rx);
+    add_measurement("Minor Radius", ry);
   }
-  if (data.square) {
-    status << " | Square";
-  }
-  if (RNA_boolean_get(op->ptr, "show_measurements")) {
-    data.arc_hud.append(status.str());
+  else if (data.shape == 2) {
+    if (mode == 1 || mode == 2) {
+      add_measurement(mode == 1 ? "Apothem" : "Side Length", math::length(bridge));
+    }
+    else {
+      add_measurement("Radius", rx);
+    }
   }
   else {
-    data.arc_hud.append(data.shape == 1 ? "Ellipse: place minor radius / confirm" :
-                        data.shape == 2 ? "Polygon: place endpoint / confirm" :
-                                          "Rectangle: place corner / confirm");
+    add_measurement("Width", rx);
+    add_measurement("Height", ry);
   }
+}
+
+static void rotate_mesh_selection(DrawData &data, const double angle)
+{
+  if (angle == 0 && data.rotation_applied == 0) {
+    return;
+  }
+  const double3 pivot = data.points.first();
+  const double3 normal = math::normalize(double3(data.plane_normal));
+  const double3x3 rotation = math::from_rotation<double3x3>(
+      math::AxisAngleBase(normal, math::AngleRadianBase(angle)));
+  for (const RotationTarget &target : data.rotation_targets) {
+    BMEditMesh *edit = BKE_editmesh_from_object(target.object);
+    if (!edit || edit->bm != target.bmesh) {
+      continue;
+    }
+    for (const auto &[vert, original] : target.vertices) {
+      const float3 position = angle == 0 ?
+                                  original :
+                                  float3(math::transform_point(
+                                      target.to_local,
+                                      pivot + rotation * (math::transform_point(
+                                                              target.to_world, double3(original)) -
+                                                          pivot)));
+      copy_v3_v3(vert->co, position);
+    }
+    EDBMUpdate_Params update{};
+    update.calc_looptris = true;
+    update.calc_normals = true;
+    EDBM_update(id_cast<Mesh *>(target.object->data), &update);
+  }
+  data.rotation_applied = angle;
+}
+
+static bool rotate_native_selection(bContext *C, DrawData &data, const double angle, bool preview)
+{
+  if (angle == data.rotation_applied &&
+      (angle == 0 || data.rotation_axis_applied == data.plane_normal))
+  {
+    data.rotation_error.clear();
+    return true;
+  }
+  if (angle == 0) {
+    data.source->restore_transform(C);
+  }
+  else {
+    const double3 pivot = data.points.first();
+    const double3 axis = math::normalize(double3(data.plane_normal));
+    const auto rotation = math::from_rotation<double4x4>(
+        math::AxisAngleBase(axis, math::AngleRadianBase(angle)));
+    double4x4 around_pivot = rotation;
+    around_pivot.location() = pivot - math::transform_direction(rotation, pivot);
+    const double4x4 world(data.source->object().object_to_world());
+    if (!data.source->transform_selection(
+            C, data.inverse * around_pivot * world, preview, data.rotation_error))
+    {
+      return false;
+    }
+  }
+  data.rotation_applied = angle;
+  data.rotation_axis_applied = data.plane_normal;
+  data.rotation_error.clear();
+  return true;
 }
 
 static void rebuild_preview(wmOperator *op)
 {
   auto &data = *static_cast<DrawData *>(op->customdata);
+  data.preview_error = nullptr;
+  if (data.rotate) {
+    data.arc_valid = data.points.size() == 2 && std::abs(data.arc_sweep) > 1e-9;
+    if (data.source->mesh()) {
+      rotate_mesh_selection(data, data.arc_valid ? data.arc_sweep : 0);
+    }
+    return;
+  }
   if (data.shape) {
     shape_preview(op);
     return;
@@ -1883,13 +2182,14 @@ static void rebuild_preview(wmOperator *op)
       point = math::transform_point(data.inverse, point);
     }
   }
-  auto support = data.circle        ? drawing_circle(data.source->analytic(),
+  const bool analytic_support = data.source->uses_analytic_support();
+  auto support = data.circle        ? drawing_circle(analytic_support,
                                               points,
                                               data.arc_mode,
                                               double3(data.plane_normal),
                                               double4x4::identity(),
                                               error) :
-                 data.arc_mode >= 0 ? drawing_arc(data.source->analytic(),
+                 data.arc_mode >= 0 ? drawing_arc(analytic_support,
                                                   data.arc_mode == 0 && points.size() > 2 ?
                                                       points.as_span().take_front(2) :
                                                       points.as_span(),
@@ -1898,7 +2198,7 @@ static void rebuild_preview(wmOperator *op)
                                                   data.arc_sweep,
                                                   double4x4::identity(),
                                                   error) :
-                                      drawing_path(data.source->analytic(),
+                                      drawing_path(analytic_support,
                                                    points,
                                                    data.spline,
                                                    RNA_enum_get(op->ptr, "method") == 1,
@@ -1906,7 +2206,7 @@ static void rebuild_preview(wmOperator *op)
                                                    error);
   if (!support) {
     if (data.arc_mode > 0 && data.points.size() == 2) {
-      data.arc_hud.append("Move the third point off the chord");
+      data.preview_error = "Move the third point off the chord";
     }
     if (data.arc_mode >= 0) {
       for (const double3 &point : points) {
@@ -1917,13 +2217,20 @@ static void rebuild_preview(wmOperator *op)
   }
   if (data.arc_mode >= 0) {
     data.arc_valid = true;
-    const int markers = RNA_int_get(op->ptr, "preview_points");
+    int markers = RNA_int_get(op->ptr, "preview_points");
+    const bool closed_mesh_arc = data.source->mesh() && !data.circle && mesh_arc_closed(*support);
+    if (closed_mesh_arc) {
+      markers = std::max(3, markers);
+    }
     for (const double parameter :
          arc_divisions(*support, markers, !data.circle && data.arc_mode == 0))
     {
       if (const auto point = evaluate_curve(*support, parameter)) {
         data.arc_markers.append(float3(point->position));
       }
+    }
+    if (closed_mesh_arc && !data.arc_markers.is_empty()) {
+      data.arc_markers.last() = data.arc_markers.first();
     }
     if (!data.circle && data.arc_mode == 0) {
       data.arc_radius = math::distance(points[0], points[1]);
@@ -1959,7 +2266,7 @@ static void rebuild_preview(wmOperator *op)
         }
         RNA_string_set(op->ptr, "tangent_parameters", contacts.str().c_str());
         data.arc_markers.clear();
-        if (const auto divisions = circle_divisions(op)) {
+        if (const auto divisions = circle_divisions(op, data.source->mesh())) {
           for (const double t : *divisions) {
             if (const auto point = evaluate_curve(*support, t)) {
               data.arc_markers.append(float3(point->position));
@@ -1971,18 +2278,9 @@ static void rebuild_preview(wmOperator *op)
         }
       }
     }
-    {
-      for (int i = data.arc_hud.size() - 1; i >= 0; i--) {
-        if (data.arc_hud[i].rfind("R: ", 0) == 0 || data.arc_hud[i].rfind("Segments: ", 0) == 0) {
-          data.arc_hud.remove(i);
-        }
-      }
-    }
-    std::ostringstream radius;
-    radius << "R: " << std::fixed << std::setprecision(3) << data.arc_radius;
-    data.arc_hud.append(radius.str());
-    if (!data.arc_markers.is_empty()) {
-      data.arc_hud.append("Segments: " + std::to_string(data.arc_markers.size() - 1));
+    if (data.source->mesh() && (!data.circle || data.arc_mode < 3)) {
+      data.wire = data.arc_markers;
+      return;
     }
   }
   else if (data.spline) {
@@ -2005,34 +2303,120 @@ static void rebuild_preview(wmOperator *op)
   }
 }
 
+static float4 draw_axis_color(const double3 &direction,
+                              const float4 &fallback,
+                              const bool enabled,
+                              const float dim)
+{
+  if (enabled && math::length_squared(direction) > 1e-12) {
+    const double3 n = math::abs(math::normalize(direction));
+    if (n.x > 0.9999) {
+      return float4(dim, 0.1f * dim, 0.1f * dim, 1);
+    }
+    if (n.y > 0.9999) {
+      return float4(0.1f * dim, 0.7f * dim, 0.1f * dim, 1);
+    }
+    if (n.z > 0.9999) {
+      return float4(0.2f * dim, 0.5f * dim, dim, 1);
+    }
+  }
+  return fallback;
+}
+
+static void draw_sketch_points(const Span<float3> points, const float4 &color, const float size)
+{
+  if (points.is_empty()) {
+    return;
+  }
+  const uint pos = GPU_vertformat_attr_add(
+      immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_POINT_UNIFORM_SIZE_UNIFORM_COLOR_AA);
+  immUniform1f("size", size * U.pixelsize);
+  immUniform4fv("color", color);
+  immBegin(GPU_PRIM_POINTS, points.size());
+  for (const float3 &point : points) {
+    immVertex3fv(pos, point);
+  }
+  immEnd();
+  immUnbindProgram();
+}
+
+static void draw_mesh_line_overlay(const DrawData &data, const sketch::ToolPreferences &style)
+{
+  const float4 black(0, 0, 0, 1);
+  const auto depth = GPU_depth_test_get();
+  const bool depth_write = GPU_depth_mask_get();
+  GPU_depth_test(GPU_DEPTH_NONE);
+  GPU_depth_mask(false);
+  Vector<float3> points;
+  for (const double3 &point : data.points) {
+    points.append(float3(point));
+  }
+  if (points.is_empty() || points.last() != float3(data.current)) {
+    points.append(float3(data.current));
+  }
+  if (points.size() > 1) {
+    const uint pos = GPU_vertformat_attr_add(
+        immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+    immBindBuiltinProgram(GPU_SHADER_3D_POLYLINE_UNIFORM_COLOR);
+    float viewport[4];
+    GPU_viewport_size_get_f(viewport);
+    immUniform2fv("viewportSize", &viewport[2]);
+    immUniform1f("lineWidth", U.pixelsize);
+    if (data.points.size() > 1) {
+      immUniformColor4fv(black);
+      immBegin(GPU_PRIM_LINE_STRIP, data.points.size());
+      for (const double3 &point : data.points) {
+        immVertex3fv(pos, float3(point));
+      }
+      immEnd();
+    }
+    if (points.size() > data.points.size()) {
+      const float4 color = data.line_preview_axis ?
+                               draw_axis_color(double3(*data.line_preview_axis),
+                                               black,
+                                               style.axis_colors,
+                                               sketch::global_preferences().axis_brightness) :
+                               black;
+      immUniformColor4fv(color);
+      immBegin(GPU_PRIM_LINES, 2);
+      immVertex3fv(pos, points[points.size() - 2]);
+      immVertex3fv(pos, points.last());
+      immEnd();
+    }
+    immUnbindProgram();
+  }
+  draw_sketch_points(points, black, style.vertex_size);
+  GPU_depth_mask(depth_write);
+  GPU_depth_test(depth);
+}
+
 /* RCAD's compass has a fixed screen diameter, a ticked outer circle, two inner
  * circular segments closed by chords, and a center cross. Only its in-plane
  * orientation rotates: the drawing plane and its axis color remain authoritative. */
 static void draw_arc_overlay(wmOperator *op, ARegion *region)
 {
   const auto &data = *static_cast<const DrawData *>(op->customdata);
-  if (data.points.is_empty()) {
+  const auto *style = mesh_style(data);
+  const bool hovering = data.points.is_empty();
+  const bool center_arc = !data.shape && !data.circle && data.arc_mode == 0;
+  if (hovering && !(style && center_arc && style->show_compass)) {
     return;
   }
   const float4 black(0, 0, 0, 1);
   float4 fallback;
-  RNA_float_get_array(op->ptr, "overlay_color", &fallback.x);
-  const bool axis_colors = RNA_boolean_get(op->ptr, "use_axis_colors");
-  const float dim = RNA_float_get(op->ptr, "axis_color_dim");
+  if (style) {
+    fallback = style->guide_color;
+  }
+  else {
+    RNA_float_get_array(op->ptr, "overlay_color", &fallback.x);
+  }
+  const bool axis_colors = style ? style->axis_colors :
+                                   RNA_boolean_get(op->ptr, "use_axis_colors");
+  const float dim = style ? sketch::global_preferences().axis_brightness :
+                            RNA_float_get(op->ptr, "axis_color_dim");
   auto aligned_color = [&](const double3 &direction, const float4 &other) {
-    if (axis_colors && math::length_squared(direction) > 1e-12) {
-      const double3 n = math::normalize(direction);
-      if (std::abs(n.x) > 0.9999) {
-        return float4(1.0f * dim, 0.1f * dim, 0.1f * dim, 1);
-      }
-      if (std::abs(n.y) > 0.9999) {
-        return float4(0.1f * dim, 0.7f * dim, 0.1f * dim, 1);
-      }
-      if (std::abs(n.z) > 0.9999) {
-        return float4(0.2f * dim, 0.5f * dim, 1.0f * dim, 1);
-      }
-    }
-    return other;
+    return draw_axis_color(direction, other, axis_colors, dim);
   };
   const auto [x, y] = arc_plane_axes(double3(data.plane_normal));
   const double3 n = math::normalize(double3(data.plane_normal));
@@ -2065,15 +2449,19 @@ static void draw_arc_overlay(wmOperator *op, ARegion *region)
     const std::array<float3, 2> vertices = {float3(a), float3(b)};
     draw_lines(vertices, color);
   };
+  auto finish_overlay = [&]() {
+    GPU_depth_mask(depth_write);
+    GPU_depth_test(depth);
+    GPU_blend(blend);
+  };
   /* RCAD draws the compass only in draw_preview_1point. Endpoint arc modes
    * have chord/height/through-point guides, never a compass at either stage. */
-  if (!data.shape && !data.circle && data.arc_mode == 0 &&
-      RNA_boolean_get(op->ptr, "show_compass"))
+  if (center_arc && (style ? style->show_compass : RNA_boolean_get(op->ptr, "show_compass")))
   {
-    const double3 center = data.points[0];
+    const double3 center = hovering ? data.current : data.points[0];
     const float3 position(center);
-    const double radius = ED_view3d_pixel_size(rv3d, &position.x) *
-                          RNA_int_get(op->ptr, "compass_size") * 0.5 * U.pixelsize;
+    const int size = style ? style->compass_size : RNA_int_get(op->ptr, "compass_size");
+    const double radius = ED_view3d_pixel_size(rv3d, &position.x) * size * 0.5 * U.pixelsize;
     Vector<float3> compass;
     auto point = [&](const double angle, const double r) {
       const double a = angle + data.arc_compass_rotation;
@@ -2086,7 +2474,7 @@ static void draw_arc_overlay(wmOperator *op, ARegion *region)
     for (int i = 0; i < 72; i++) {
       segment(point(2 * M_PI * i / 72, radius), point(2 * M_PI * (i + 1) / 72, radius));
     }
-    const double increment = RNA_float_get(op->ptr, "angle_increment");
+    const double increment = angle_increment(op, data);
     const int ticks = std::max(1, int(std::round(2 * M_PI / increment)));
     for (int i = 0; i < ticks; i++) {
       const double angle = 2 * M_PI * i / ticks;
@@ -2104,19 +2492,30 @@ static void draw_arc_overlay(wmOperator *op, ARegion *region)
     segment(float3(center - y * radius / 12), float3(center + y * radius / 12));
     draw_lines(compass, aligned_color(n, black));
   }
+  if (hovering) {
+    immUnbindProgram();
+    finish_overlay();
+    return;
+  }
   const double3 first = data.points[0];
+  Vector<float3> dots;
+  auto marker = [&](const double3 &point) { dots.append(float3(point)); };
   if (data.circle && data.arc_mode >= 3) {
     float4 cyan;
     RNA_float_get_array(op->ptr, "tangent_color", &cyan.x);
-    if (RNA_boolean_get(op->ptr, "show_source_curves")) {
-      immUniform1f("lineWidth", RNA_float_get(op->ptr, "source_width") * U.pixelsize);
+    if (style ? style->show_source_curves : RNA_boolean_get(op->ptr, "show_source_curves")) {
+      const float width = style ? style->source_width : RNA_float_get(op->ptr, "source_width");
+      immUniform1f("lineWidth", width * U.pixelsize);
       for (const auto &curve : data.circle_curve_overlays) {
         for (int i = 1; i < curve.size(); i++) {
-          guide(double3(curve[i - 1]), double3(curve[i]), cyan);
+          guide(double3(curve[i - 1]), double3(curve[i]), style ? style->source_color : cyan);
         }
       }
     }
-    if (RNA_boolean_get(op->ptr, "show_tangents")) {
+    if (style ? (data.arc_mode == 3 && style->show_tangency_guides) :
+                RNA_boolean_get(op->ptr, "show_tangents"))
+    {
+      immUniform1f("lineWidth", U.pixelsize);
       for (const double3 &contact : data.circle_contacts) {
         guide(data.circle_center, contact, float4(1, 0.8f, 0, 1));
       }
@@ -2125,27 +2524,51 @@ static void draw_arc_overlay(wmOperator *op, ARegion *region)
   }
   else if (data.shape) {
     const double3 end = data.points.size() == 1 ? data.current : data.points[1];
-    if (data.shape == 1 && data.shape_mode == 3 && data.shape_points.size() == 3) {
+    if (style && data.shape == 1 && data.shape_mode == 3) {
+      const double3 diagonal = data.current - first;
+      const double3 width = x * math::dot(diagonal, x);
+      const double3 height = y * math::dot(diagonal, y);
+      const std::array<double3, 4> corners = {
+          first, first + width, first + width + height, first + height};
+      for (int i = 0; i < 4; i++) {
+        guide(corners[i], corners[(i + 1) % 4], style->corners_color);
+      }
+    }
+    else if (data.shape == 1 && data.shape_mode == 3 && data.shape_points.size() == 3) {
       const double3 center = data.shape_points[0];
       const double3 u = data.shape_points[1] - center, v = data.shape_points[2] - center;
       const std::array<double3, 4> corners = {
           center - u - v, center + u - v, center + u + v, center - u + v};
       for (int i = 0; i < 4; i++) {
-        guide(corners[i], corners[(i + 1) % 4], float4(0, 1, 0, 1));
+        guide(corners[i], corners[(i + 1) % 4], style ? style->corners_color : float4(0, 1, 0, 1));
       }
     }
     else if (data.shape == 1 && data.shape_mode == 0) {
-      guide(first * 2 - end, end, aligned_color(end - first, fallback));
+      const double3 opposite = first * 2 - end;
+      guide(opposite, end, aligned_color(end - first, fallback));
+      if (style) {
+        marker(first);
+        marker(opposite);
+        marker(end);
+      }
       if (data.points.size() > 1) {
         guide(first, data.current, aligned_color(data.current - first, fallback));
       }
     }
     else if (data.shape == 1 && data.shape_mode == 1 && data.points.size() > 1) {
-      guide(first, data.current, float4(0, 1, 0, 1));
-      guide(end, data.current, float4(0, 1, 0, 1));
+      if (style) {
+        marker(first);
+        marker(end);
+      }
+      const float4 color = style ? style->foci_color : float4(0, 1, 0, 1);
+      guide(first, data.current, color);
+      guide(end, data.current, color);
     }
     else if (data.shape == 1 && data.shape_mode == 2) {
       guide(first, end, aligned_color(end - first, fallback));
+      if (style) {
+        marker(first);
+      }
       if (data.points.size() > 1) {
         const double3 center = (first + end) / 2;
         guide(center, data.current, aligned_color(data.current - center, fallback));
@@ -2153,11 +2576,20 @@ static void draw_arc_overlay(wmOperator *op, ARegion *region)
     }
     else if (data.shape != 3 || (data.shape_mode == 2 && data.points.size() == 1)) {
       guide(first, end, aligned_color(end - first, fallback));
+      if (style) {
+        marker(first);
+        marker(data.current);
+      }
+    }
+    else if (style && data.shape_mode != 2) {
+      marker(first);
+      marker(data.current);
     }
   }
   else if (data.circle) {
     const double3 end = data.points.size() == 1 ? data.current : data.points[1];
-    const float4 neutral = data.arc_mode == 2 ? float4(0.5f, 0.5f, 0.5f, 0.5f) : fallback;
+    const float4 neutral = !style && data.arc_mode == 2 ? float4(0.5f, 0.5f, 0.5f, 0.5f) :
+                                                          fallback;
     guide(first, end, aligned_color(end - first, neutral));
     if (data.points.size() == 2) {
       guide(end, data.current, aligned_color(data.current - end, neutral));
@@ -2165,8 +2597,14 @@ static void draw_arc_overlay(wmOperator *op, ARegion *region)
   }
   else if (data.arc_mode == 0) {
     float4 start_color, end_color;
-    RNA_float_get_array(op->ptr, "start_color", &start_color.x);
-    RNA_float_get_array(op->ptr, "end_color", &end_color.x);
+    if (style) {
+      start_color = style->start_color;
+      end_color = style->end_color;
+    }
+    else {
+      RNA_float_get_array(op->ptr, "start_color", &start_color.x);
+      RNA_float_get_array(op->ptr, "end_color", &end_color.x);
+    }
     guide(first, data.points.size() == 1 ? data.current : data.points[1], start_color);
     if (data.points.size() == 2) {
       guide(first, data.current, end_color);
@@ -2180,11 +2618,26 @@ static void draw_arc_overlay(wmOperator *op, ARegion *region)
       guide(anchor, data.current, aligned_color(data.current - anchor, fallback));
     }
   }
-  if (data.arc_valid && data.wire.size() >= 2) {
+  if (style && data.arc_mode >= 0 && data.arc_mode < 3 && (!data.circle || data.arc_mode > 0) &&
+      data.snap_type != SCE_SNAP_TO_NONE && data.current != data.points.last())
+  {
+    guide(data.points.last(), data.current, style->pointer_color);
+  }
+  const bool tangent = data.circle && data.arc_mode >= 3;
+  if (data.arc_valid && data.wire.size() >= 2 &&
+      !(style && tangent && !style->show_tangency_guides))
+  {
     float4 curve_color = black;
-    if (data.circle && data.arc_mode >= 3) {
+    if (style && tangent) {
+      curve_color = style->tangent_circle_color;
+      immUniform1f("lineWidth", style->tangent_circle_width * U.pixelsize);
+    }
+    else if (tangent) {
       RNA_float_get_array(op->ptr, "tangent_color", &curve_color.x);
       immUniform1f("lineWidth", RNA_float_get(op->ptr, "source_width") * U.pixelsize);
+    }
+    if (style && data.shape == 3) {
+      curve_color = axis_colors ? black : fallback;
     }
     immUniformColor4fv(curve_color);
     immBegin(GPU_PRIM_LINE_STRIP, data.wire.size());
@@ -2193,86 +2646,289 @@ static void draw_arc_overlay(wmOperator *op, ARegion *region)
     }
     immEnd();
   }
-  if (data.circle && data.arc_mode >= 3 && data.arc_markers.size() > 1) {
+  if (tangent && (!style || style->show_tangency_guides) && data.arc_markers.size() > 1) {
     immUniform1f("lineWidth", U.pixelsize);
     for (int i = 1; i < data.arc_markers.size(); i++) {
-      guide(double3(data.arc_markers[i - 1]), double3(data.arc_markers[i]), black);
+      guide(double3(data.arc_markers[i - 1]),
+            double3(data.arc_markers[i]),
+            style ? style->preview_geometry_color : black);
     }
   }
   /* Match circle previews and native endpoint display: point size is measured
    * in screen pixels, independent of the plane orientation and view zoom. */
-  Vector<float3> dots;
-  auto marker = [&](const float3 &point) { dots.append(point); };
   /* Match the addon's stage-specific construction markers. Center arcs use
    * their compass cross and sampled arc markers; 3 Point has no moving dot
    * until the chord has been placed. */
-  if (data.shape || (data.circle && data.arc_mode < 3) || (!data.circle && data.arc_mode > 0)) {
+  if ((!style && data.shape) || (data.circle && data.arc_mode < 3) ||
+      (!data.circle && data.arc_mode > 0))
+  {
     for (const double3 &point : data.points) {
-      marker(float3(point));
+      marker(point);
     }
     if (data.circle || (data.arc_mode == 1 && data.points.size() == 1)) {
-      marker(float3(data.current));
+      marker(data.current);
     }
   }
-  for (const float3 &point : data.arc_markers) {
-    marker(point);
+  if (!style || !tangent || style->show_tangency_guides) {
+    dots.extend(data.arc_markers);
   }
   immUnbindProgram();
-  if (!dots.is_empty()) {
-    const auto blend = GPU_blend_get();
-    GPU_blend(GPU_BLEND_ALPHA);
-    const uint dot_pos = GPU_vertformat_attr_add(
-        immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-    immBindBuiltinProgram(GPU_SHADER_3D_POINT_UNIFORM_SIZE_UNIFORM_COLOR_AA);
-    immUniform1f("size", RNA_int_get(op->ptr, "preview_point_size") * U.pixelsize);
-    immUniform4fv("color", black);
-    immBegin(GPU_PRIM_POINTS, dots.size());
-    for (const float3 &point : dots) {
-      immVertex3fv(dot_pos, point);
+  draw_sketch_points(dots,
+                     style && tangent ? style->preview_geometry_color : black,
+                     style ? style->vertex_size : RNA_int_get(op->ptr, "preview_point_size"));
+  finish_overlay();
+}
+
+static bool draw_has_segment_input(const DrawData &data)
+{
+  return !data.rotate && (data.spline || data.arc_mode >= 0 || ELEM(data.shape, 1, 2));
+}
+
+static const char *draw_radius_input_label(const DrawData &data)
+{
+  if (data.rotate || data.shape == 3) {
+    return nullptr;
+  }
+  if (data.shape == 1) {
+    if (data.shape_mode == 3 || (data.shape_mode == 1 && data.points.size() > 1)) {
+      return nullptr;
     }
-    immEnd();
-    immUnbindProgram();
-    GPU_blend(blend);
+    return data.shape_mode == 1 ? "Focus Distance" : "Minor Radius";
   }
-  GPU_depth_mask(depth_write);
-  GPU_depth_test(depth);
-  GPU_blend(blend);
+  if (data.shape == 2) {
+    return "Radius";
+  }
+  if (data.circle) {
+    return data.arc_mode <= 1 && data.points.size() == 1 ? "Radius" : nullptr;
+  }
+  if (data.arc_mode == 0) {
+    return "Radius";
+  }
+  if (data.arc_mode == 1) {
+    return data.points.size() > 1 ? "Sagitta" : "Chord";
+  }
+  return data.arc_mode >= 0 || data.spline ? "Length" : nullptr;
 }
 
-static void draw_arc_hud(const bContext *, ARegion *region, void *arg)
+static const char *draw_status_name(const DrawData &data)
 {
-  const auto *op = static_cast<wmOperator *>(arg);
-  const auto &data = *static_cast<const DrawData *>(op->customdata);
-  if (!RNA_boolean_get(op->ptr, "show_measurements") || data.points.is_empty()) {
-    return;
+  if (data.shape) {
+    return data.shape == 1 ? "Ellipse" : data.shape == 2 ? "Polygon" : "Rectangle";
   }
-  float2 position;
-  if (ED_view3d_project_float_global(
-          region, float3(data.current), position, V3D_PROJ_TEST_CLIP_DEFAULT) != V3D_PROJ_RET_OK)
-  {
-    return;
+  if (data.rotate) {
+    return "Rotate";
   }
-  const auto blend = GPU_blend_get();
-  GPU_blend(GPU_BLEND_ALPHA);
-  position += float2(24, 20) * U.pixelsize;
-  const float4 foreground(1, 1, 1, 1);
-  const float4 background = hasNumInput(&data.num) ? float4(0.2f, 0.25f, 0.35f, 0.95f) :
-                                                     float4(0.06f, 0.06f, 0.06f, 0.88f);
-  for (const std::string &label : data.arc_hud) {
-    ui::fontstyle_draw_simple_backdrop(
-        &ui::style_get()->widget, position.x, position.y, label, foreground, background);
-    position.y -= 23 * U.pixelsize;
+  if (data.circle) {
+    return data.arc_mode == 0 ? "Center Circle" :
+           data.arc_mode == 1 ? "2 Point Circle" :
+           data.arc_mode == 2 ? "3 Point Circle" :
+           data.arc_mode == 3 ? "Circle Tangent to 2 Curves" :
+                                "Circle Tangent to 3 Curves";
   }
-  GPU_blend(blend);
+  if (data.arc_mode >= 0) {
+    return data.arc_mode == 0 ? "Center Arc" : data.arc_mode == 1 ? "2 Point Arc" : "3 Point Arc";
+  }
+  return data.spline ? "Curve Interpolation" : "Line";
 }
 
-static void draw_preview(const bContext *, ARegion *region, void *arg)
+static void draw_shortcuts(WorkspaceStatus &status, const DrawData &data)
 {
-  auto &data = *static_cast<DrawData *>(static_cast<wmOperator *>(arg)->customdata);
+  const bool tangent = data.circle && data.arc_mode >= 3;
+  const bool path = !data.shape && data.arc_mode < 0;
+  status.item(path ? "Add Point" : "Place Point", ICON_MOUSE_LMB);
+  status.item(path ? "Finish" : "Confirm", ICON_MOUSE_RMB, ICON_EVENT_RETURN);
+  status.item("Cancel", ICON_EVENT_ESC);
+  if (const char *label = draw_radius_input_label(data)) {
+    status.item(label, ICON_EVENT_R);
+  }
+  if (draw_has_segment_input(data)) {
+    status.item(data.shape == 2 ? "Sides" : "Segments", ICON_EVENT_S);
+  }
+  if (!tangent && (path || data.points.size() > 1)) {
+    status.item("Undo Point", ICON_EVENT_BACKSPACE);
+  }
+  if (path) {
+    status.item("", ICON_EVENT_X);
+    status.item("Axis", ICON_EVENT_Y, ICON_EVENT_Z);
+    status.item("Normal", ICON_EVENT_N);
+    status.item("Direction", ICON_EVENT_SHIFT);
+    status.item("Lock Plane", ICON_EVENT_L);
+    if (data.spline) {
+      status.item("Fit Points / CVs", ICON_EVENT_TAB);
+    }
+  }
+  else if (tangent) {
+    status.item("Make Points Tangent", ICON_EVENT_T);
+    if (data.arc_mode == 4) {
+      status.item("Next Solution", ICON_EVENT_TAB);
+    }
+  }
+  else if (data.shape) {
+    status.item("Perpendicular", ICON_EVENT_P);
+    if (data.shape == 3) {
+      status.item("Width", ICON_EVENT_X);
+      status.item("Height", ICON_EVENT_Y);
+      if (data.shape_mode != 2) {
+        status.item("Square", ICON_EVENT_SHIFT);
+      }
+    }
+    else {
+      status.item("Plane", ICON_EVENT_X, ICON_EVENT_Y);
+      if (data.shape == 1 && ELEM(data.shape_mode, 0, 2)) {
+        status.item("Major Diameter", ICON_EVENT_D);
+      }
+      if (data.shape == 1 && data.shape_mode == 1) {
+        status.item("Keep Foci", ICON_EVENT_K);
+      }
+      if (data.shape == 2 && data.shape_mode == 1) {
+        status.item("Apothem", ICON_EVENT_A);
+      }
+      if (data.shape == 2 && data.shape_mode >= 2) {
+        status.item("Length", ICON_EVENT_L);
+      }
+    }
+  }
+  else {
+    if (data.points.size() == 1 && data.arc_mode == 1) {
+      status.item(data.circle ? "Diameter" : "Chord", ICON_EVENT_D);
+    }
+    else if (data.points.size() > 1 && !data.circle) {
+      if (data.arc_mode == 0) {
+        status.item(data.rotate ? "Angle" : "Sweep", ICON_EVENT_A);
+      }
+      else if (data.arc_mode == 1) {
+        status.item("Sagitta", ICON_EVENT_D, ICON_EVENT_H);
+      }
+    }
+    status.item("Perpendicular", ICON_EVENT_P);
+    status.item("", ICON_EVENT_X);
+    status.item("Axis / Plane", ICON_EVENT_Y, ICON_EVENT_Z);
+    status.item("Angle Snap", ICON_EVENT_C);
+    if (data.points.size() == 1) {
+      status.item("Lock Plane", ICON_EVENT_L);
+      status.item("Normal", ICON_EVENT_N);
+    }
+    status.item("Free", ICON_EVENT_ALT);
+  }
+  status.item("Toggle Snap", ICON_EVENT_CTRL);
+}
+
+static std::string format_draw_measurement(const DrawData &data,
+                                           const UnitSettings &units,
+                                           const DrawMeasurement &measurement)
+{
+  const int precision = measurement_precision(data);
+  const std::string label = std::string(measurement.label) + ": ";
+  if (!measurement.angle) {
+    return label + sketch::format_length(units, measurement.value, precision);
+  }
+  const auto *style = mesh_style(data);
+  const bool radians = style ? style->radians : units.system_rotation == USER_UNIT_ROT_RADIANS;
+  std::ostringstream text;
+  text << label << std::fixed << std::setprecision(precision);
+  if (radians) {
+    text << measurement.value << " rad";
+  }
+  else {
+    text << measurement.value * 180 / M_PI << "°";
+  }
+  return text.str();
+}
+
+static void update_draw_status(bContext *C, wmOperator *op)
+{
+  auto &data = *static_cast<DrawData *>(op->customdata);
+  WorkspaceStatus status(C);
+  Vector<std::string, 8> fields;
+  const UnitSettings &units = CTX_data_scene(C)->unit;
+  const bool show_keys = sketch::global_preferences().show_hotkeys;
+  const bool staged = !data.shape && data.arc_mode >= 0;
+  fields.append(draw_status_name(data));
+  const bool has_input = hasNumInput(&data.num);
+  const bool numeric = data.numeric_mode != DrawNumericMode::Automatic || has_input;
+  if (numeric) {
+    const char *label = data.numeric_label.c_str();
+    if (data.numeric_mode == DrawNumericMode::Automatic) {
+      label = data.rotate ? (data.points.size() > 1 ? "Angle" : "Reference Length") :
+              data.circle && data.arc_mode == 1 ?
+                  (data.circle_input_radius ? "Radius" : "Diameter") :
+              data.circle && data.arc_mode == 2 ? "Distance" :
+              data.arc_mode == 2 && data.points.size() > 1 ? "Distance" :
+              data.arc_mode == 2 ? "Chord" :
+              draw_radius_input_label(data);
+      if (!label) {
+        label = "Length";
+      }
+    }
+    char value[NUM_STR_REP_LEN] = "";
+    if (has_input) {
+      outputNumInput(&data.num, value, units);
+    }
+    fields.append(std::string(label ? label : "Value") + ": " +
+                  (has_input ? value : "Type a value"));
+  }
+  else {
+    const bool show_dimensions = show_measurements(op, data);
+    if (data.status_prompt) {
+      fields.append(data.status_prompt);
+    }
+    if (data.preview_error) {
+      fields.append(data.preview_error);
+    }
+    if (!data.rotation_error.empty()) {
+      fields.append(data.rotation_error);
+    }
+    if (show_dimensions) {
+      for (const DrawMeasurement &measurement : data.measurements) {
+        fields.append(format_draw_measurement(data, units, measurement));
+      }
+      if (staged && data.arc_valid && !data.rotate &&
+          (data.points.size() > 1 || (data.circle && data.arc_mode >= 3)))
+      {
+        fields.append(format_draw_measurement(data, units, {"Radius", data.arc_radius}));
+      }
+      if (!data.shape && data.arc_mode < 0) {
+        fields.append(format_draw_measurement(
+            data, units, {"Length", math::distance(data.points.last(), data.current)}));
+      }
+    }
+    if (draw_has_segment_input(data)) {
+      const int segments = staged && data.arc_valid && !data.arc_markers.is_empty() ?
+                               int(data.arc_markers.size()) - 1 :
+                               RNA_int_get(op->ptr, "preview_points");
+      fields.append(std::string(data.shape == 2 ? "Sides: " : "Segments: ") +
+                    std::to_string(segments));
+    }
+    if (data.square) {
+      fields.append("Square");
+    }
+  }
+  sketch::add_status_readout(C, status, fields);
+  if (show_keys) {
+    if (numeric) {
+      status.item("Apply", ICON_MOUSE_RMB, ICON_EVENT_RETURN);
+      status.item("Cancel", ICON_EVENT_ESC);
+    }
+    else {
+      draw_shortcuts(status, data);
+    }
+  }
+}
+
+static void draw_preview(const bContext *C, ARegion *region, void *arg)
+{
+  const auto &data = *static_cast<const DrawData *>(static_cast<wmOperator *>(arg)->customdata);
+  if (region != data.region || (!data.tool_id.empty() && data.tool_id != sketch::active_tool_id(C))) {
+    return;
+  }
+  const auto *style = mesh_style(data);
   const auto previous_blend = GPU_blend_get();
   GPU_blend(GPU_BLEND_ALPHA);
   if (data.arc_mode >= 0 || data.shape) {
     draw_arc_overlay(static_cast<wmOperator *>(arg), region);
+  }
+  else if (style) {
+    draw_mesh_line_overlay(data, *style);
   }
   else {
     const uint pos = GPU_vertformat_attr_add(
@@ -2307,14 +2963,44 @@ static void draw_preview(const bContext *, ARegion *region, void *arg)
     }
     immUnbindProgram();
   }
+  if (style && data.points.is_empty() && data.arc_mode > 0 && (!data.circle || data.arc_mode <= 2))
+  {
+    const auto depth = GPU_depth_test_get();
+    const bool depth_write = GPU_depth_mask_get();
+    GPU_depth_test(GPU_DEPTH_NONE);
+    GPU_depth_mask(false);
+    const float3 point(data.current);
+    draw_sketch_points({&point, 1}, float4(0, 0, 0, 1), style->vertex_size);
+    GPU_depth_mask(depth_write);
+    GPU_depth_test(depth);
+  }
   GPU_blend(previous_blend);
 
   /* Use Blender's standard snap glyphs so the preview gives the same visual feedback as
    * viewport mesh snapping. The draw utility expects view matrices to already be active, as
    * they are for this REGION_DRAW_POST_VIEW callback. */
   if (data.snap_type != SCE_SNAP_TO_NONE) {
-    const uchar snap_color[4] = {
+    uchar snap_color[4] = {
         255, uchar(data.arc_mode >= 0 ? 204 : 255), uchar(data.arc_mode >= 0 ? 0 : 255), 255};
+    const bool custom_marker = style && data.arc_mode >= 0 && data.arc_mode < 3 &&
+                               (!data.circle || data.arc_mode > 0);
+    if (custom_marker) {
+      for (int i = 0; i < 4; i++) {
+        snap_color[i] = uchar(std::lround(255 * style->snap_marker_color[i]));
+      }
+      const auto blend = GPU_blend_get();
+      GPU_blend(GPU_BLEND_ALPHA);
+      const uint pos = GPU_vertformat_attr_add(
+          immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+      immBindBuiltinProgram(GPU_SHADER_3D_POINT_UNIFORM_SIZE_UNIFORM_COLOR_AA);
+      immUniform1f("size", style->snap_marker_size * U.pixelsize);
+      immUniform4fv("color", &style->snap_marker_color.x);
+      immBegin(GPU_PRIM_POINTS, 1);
+      immVertex3fv(pos, float3(data.current));
+      immEnd();
+      immUnbindProgram();
+      GPU_blend(blend);
+    }
     ED_view3d_cursor_snap_draw_util(static_cast<RegionView3D *>(region->regiondata),
                                     nullptr,
                                     float3(data.current),
@@ -2357,19 +3043,29 @@ static void draw_exit(bContext *C, wmOperator *op)
   if (!data) {
     return;
   }
-  ED_region_draw_cb_exit(data->region->runtime->type, data->draw_handle);
-  if (data->draw_handle_pixel) {
-    ED_region_draw_cb_exit(data->region->runtime->type, data->draw_handle_pixel);
+  if (data->rotate && !data->rotation_committed) {
+    if (data->source->mesh()) {
+      rotate_mesh_selection(*data, 0);
+    }
+    else if (data->rotation_applied != 0) {
+      data->source->restore_transform(C);
+    }
   }
+  ED_region_draw_cb_exit(data->region->runtime->type, data->draw_handle);
   if (data->navigation) {
     ED_view3d_navigation_free(C, data->navigation);
   }
   ed::transform::snap_object_context_destroy(data->snap);
   ED_region_tag_redraw(data->region);
-  ED_workspace_status_text(C, nullptr);
-  ED_area_status_text(CTX_wm_area(C), nullptr);
+  sketch::clear_status(C);
   MEM_delete(data);
   op->customdata = nullptr;
+}
+
+static wmOperatorStatus draw_commit_and_exit(bContext *C, wmOperator *op)
+{
+  draw_exit(C, op);
+  return draw_exec(C, op);
 }
 
 static void update_mouse(bContext *C,
@@ -2381,7 +3077,6 @@ static void update_mouse(bContext *C,
   if (data.numeric_applying && data.numeric_mode == DrawNumericMode::Segments) {
     draw_apply_segment_input(op);
     rebuild_preview(op);
-    update_arc_area_status_text(C, op);
     if (tag_redraw) {
       ED_region_tag_redraw(data.region);
     }
@@ -2393,7 +3088,6 @@ static void update_mouse(bContext *C,
   if ((pending && !data.numeric_applying) ||
       (data.numeric_hold && !pending && ELEM(event->type, LEFTMOUSE, EVT_RETKEY, EVT_PADENTER)))
   {
-    update_arc_area_status_text(C, op);
     if (tag_redraw) {
       ED_region_tag_redraw(data.region);
     }
@@ -2423,6 +3117,10 @@ static void update_mouse(bContext *C,
   if (!data.points.is_empty() && !(event->modifier & KM_SHIFT)) {
     data.shift_direction.reset();
   }
+  const float snap_strength = data.source->mesh() || data.rotate ?
+                                  sketch::global_preferences().snap_strength :
+                                  6.0f;
+  const float snap_limit = 2.0f * snap_strength * U.pixelsize;
   const bool linear_constraints = (data.shape && data.shape != 3 &&
                                    !(data.shape == 1 && data.shape_mode == 3) &&
                                    data.points.size() == 1) ||
@@ -2444,7 +3142,7 @@ static void update_mouse(bContext *C,
       }
       else if (RNA_boolean_get(op->ptr, "use_axis_snap")) {
         data.shift_direction = infer_axis_from_cursor(
-            *data.region, float2(event->mval), double3(anchor));
+            *data.region, float2(event->mval), double3(anchor), snap_strength);
       }
       if (!data.shift_direction && math::length_squared(target - anchor) > 1e-12f) {
         data.shift_direction = math::normalize(target - anchor);
@@ -2455,7 +3153,7 @@ static void update_mouse(bContext *C,
   std::optional<float3> inferred_axis;
   data.snap_type = SCE_SNAP_TO_NONE;
   float3 snap_location(target);
-  float snap_distance = 12.0f * U.pixelsize;
+  float snap_distance = snap_limit;
   eSnapMode snap_result = SCE_SNAP_TO_NONE;
   eSnapMode object_snap_modes = eSnapMode(
       snap_mode & (SCE_SNAP_TO_GEOM | SCE_SNAP_TO_GRID | SCE_SNAP_INDIVIDUAL_NEAREST));
@@ -2472,7 +3170,8 @@ static void update_mouse(bContext *C,
     ensure_native_centers(C, data, object_snap_modes);
   }
   std::optional<double3> native_center_position;
-  ed::transform::SnapObjectParams snap_params = snap_params_from_tool_settings(*tool_settings);
+  ed::transform::SnapObjectParams snap_params = ed::exact_drawing::snap_params_from_tool_settings(
+      *tool_settings);
   snap_params.grid_size = ED_view3d_grid_view_scale(scene, v3d, data.region, nullptr);
   float3 previous_point;
   const float *previous_point_ptr = nullptr;
@@ -2576,9 +3275,9 @@ static void update_mouse(bContext *C,
       snap_result = SCE_SNAP_TO_NONE;
       target = unsnapped_target;
       normal = float3(0);
-      snap_distance = 12.0f * U.pixelsize;
+      snap_distance = snap_limit;
     }
-    float center_distance = snap_result != SCE_SNAP_TO_NONE ? snap_distance : 12.0f * U.pixelsize;
+    float center_distance = snap_result != SCE_SNAP_TO_NONE ? snap_distance : snap_limit;
     float center_depth = snap_result != SCE_SNAP_TO_NONE ? math::dot(target - origin, direction) :
                                                            FLT_MAX;
     for (const NativeCenter &center : data.centers) {
@@ -2610,6 +3309,21 @@ static void update_mouse(bContext *C,
       normal = center.normal;
       snap_result = center.type;
     }
+    if ((data.source->mesh() || (snap_mode & SCE_SNAP_TO_EDGE)) &&
+        !(v3d->flag2 & V3D_HIDE_OVERLAYS))
+    {
+      float guide_distance = snap_result == SCE_SNAP_TO_NONE ? snap_limit : center_distance;
+      float3 guide;
+      if (sketch::snap_construction_line(
+              *scene, *data.region, float2(event->mval), guide_distance, guide) &&
+          (linear_constraints || position_on_draw_constraint(data, double3(guide))))
+      {
+        target = guide;
+        normal = float3(0);
+        native_center_position.reset();
+        snap_result = SCE_SNAP_TO_EDGE;
+      }
+    }
     snapped = snap_result != SCE_SNAP_TO_NONE;
     if (snapped) {
       data.snap_type = snap_result;
@@ -2628,14 +3342,14 @@ static void update_mouse(bContext *C,
     }
   }
   if (use_snap && !snapped && (snap_mode & SCE_SNAP_TO_VOLUME)) {
-    snapped = snap_to_volume(data.snap,
-                             CTX_data_ensure_evaluated_depsgraph(C),
-                             data.region,
-                             v3d,
-                             *tool_settings,
-                             snap_params,
-                             float2(event->mval),
-                             target);
+    snapped = ed::exact_drawing::snap_to_volume(data.snap,
+                                                CTX_data_ensure_evaluated_depsgraph(C),
+                                                data.region,
+                                                v3d,
+                                                *tool_settings,
+                                                snap_params,
+                                                float2(event->mval),
+                                                target);
     if (snapped) {
       data.snap_type = SCE_SNAP_TO_VOLUME;
       snap_location = target;
@@ -2661,7 +3375,8 @@ static void update_mouse(bContext *C,
       target = anchor + *axis * distance;
     }
     else if (!snapped && RNA_boolean_get(op->ptr, "use_axis_snap")) {
-      inferred_axis = infer_axis_from_cursor(*data.region, float2(event->mval), double3(anchor));
+      inferred_axis = infer_axis_from_cursor(
+          *data.region, float2(event->mval), double3(anchor), snap_strength);
       if (inferred_axis) {
         const float projection = math::dot(direction, *inferred_axis);
         const float denominator_axis = 1.0f - projection * projection;
@@ -2681,6 +3396,9 @@ static void update_mouse(bContext *C,
   if (!active_axis) {
     active_axis = inferred_axis;
   }
+  if (data.arc_mode < 0 && !data.shape) {
+    data.line_preview_axis = active_axis;
+  }
   if (!data.points.is_empty()) {
     if (active_axis) {
       data.current = constrain_to_axis(data.points.last(), data.current, *active_axis);
@@ -2688,7 +3406,8 @@ static void update_mouse(bContext *C,
   }
   if (use_snap && !snapped && (snap_mode & SCE_SNAP_TO_INCREMENT)) {
     float3 incremented(data.current);
-    snap_incremental(*scene, *v3d, *data.region, *tool_settings, data.points, incremented);
+    ed::exact_drawing::snap_incremental(
+        *scene, *v3d, *data.region, *tool_settings, data.points, incremented);
     data.current = double3(incremented);
     if (math::distance_squared(float3(data.current), float3(target)) > 1e-12f) {
       data.snap_type = SCE_SNAP_TO_GRID;
@@ -2707,7 +3426,7 @@ static void update_mouse(bContext *C,
   const bool can_snap_active_object = !(snap_params.snap_target_select &
                                         SCE_SNAP_TARGET_NOT_ACTIVE);
   if (use_snap) {
-    float best = 12.0f * U.pixelsize;
+    float best = snap_limit;
     if (snap_result != SCE_SNAP_TO_NONE) {
       best = snap_distance;
     }
@@ -2859,16 +3578,11 @@ static void update_mouse(bContext *C,
   }
   if (data.arc_mode >= 0) {
     if (data.circle) {
-      circle_update(C, op, event);
+      circle_update(op);
     }
     else {
       arc_update(C, op, event);
-      rebuild_preview(op);
-      update_arc_area_status_text(C, op);
     }
-  }
-  if (data.shape) {
-    shape_preview(op);
   }
   if (data.snap_type != SCE_SNAP_TO_NONE) {
     const double snap_tolerance = 1e-6 * std::max(1.0, double(math::length(snap_location)));
@@ -2879,7 +3593,9 @@ static void update_mouse(bContext *C,
     }
   }
   rebuild_preview(op);
-  update_arc_area_status_text(C, op);
+  if (data.rotate && !data.source->mesh() && data.source->supports_transform_preview()) {
+    rotate_native_selection(C, data, data.arc_valid ? data.arc_sweep : 0, true);
+  }
   if (tag_redraw) {
     ED_region_tag_redraw(data.region);
   }
@@ -2910,9 +3626,27 @@ static void draw_snap_hover(const bContext *context, wmGizmo *gizmo)
   ARegion *region = CTX_wm_region(C);
   const auto *rv3d = CTX_wm_region_view3d(C);
   const wmEvent *event_state = CTX_wm_window(C)->runtime->eventstate;
-  if (!tool || !rv3d || !event_state || (rv3d->rflag & RV3D_NAVIGATING) ||
-      !(ed::solid_editor::edit_poll(C) || ed::nurbs::topology_edit_poll(C)))
+  if (!tool || !rv3d || !event_state || (rv3d->rflag & RV3D_NAVIGATING) || !exact_draw_poll(C)) {
+    return;
+  }
+  wmEvent event = *event_state;
+  event.mval[0] = event.xy[0] - region->winrct.xmin;
+  event.mval[1] = event.xy[1] - region->winrct.ymin;
+  if (event.mval[0] < 0 || event.mval[1] < 0 || event.mval[0] >= region->winx ||
+      event.mval[1] >= region->winy)
   {
+    return;
+  }
+  auto *snap = reinterpret_cast<DrawSnapGizmo *>(gizmo)->snap;
+  if (STREQ(tool->idname, "builtin.mesh_sketch_dimension")) {
+    if (ED_area_find_region_xy_visual(CTX_wm_area(C), RGN_TYPE_ANY, event.xy) == region) {
+      sketch::draw_dimension_hover(C, snap, event);
+    }
+    return;
+  }
+  const bool guide = STREQ(tool->idname, "builtin.mesh_sketch_guide");
+  if (guide || STREQ(tool->idname, "builtin.mesh_sketch_erase")) {
+    sketch::draw_edge_hover(C, snap, float2(event.mval), guide);
     return;
   }
   const char *operator_id =
@@ -2923,6 +3657,7 @@ static void draw_snap_hover(const bContext *context, wmGizmo *gizmo)
       STREQ(tool->idname, "builtin.nurbs_draw_polygon")   ? "CURVE_OT_draw_polygon" :
       STREQ(tool->idname, "builtin.nurbs_draw_rectangle") ? "CURVE_OT_draw_rectangle" :
       STREQ(tool->idname, "builtin.nurbs_draw_circle")    ? "CURVE_OT_draw_circle" :
+      STREQ(tool->idname, "builtin.mesh_sketch_rotate")   ? "VIEW3D_OT_mesh_sketch_rotate" :
                                                             nullptr;
   if (!operator_id) {
     return;
@@ -2933,22 +3668,17 @@ static void draw_snap_hover(const bContext *context, wmGizmo *gizmo)
                          "CURVE_OT_draw_circle",
                          "CURVE_OT_draw_ellipse",
                          "CURVE_OT_draw_polygon",
-                         "CURVE_OT_draw_rectangle"})
+                         "CURVE_OT_draw_rectangle",
+                         "VIEW3D_OT_mesh_sketch_rotate"})
   {
     if (WM_operator_find_modal_by_type(CTX_wm_window(C), WM_operatortype_find(id, false))) {
       return;
     }
   }
-  wmEvent event = *event_state;
-  event.mval[0] = event.xy[0] - region->winrct.xmin;
-  event.mval[1] = event.xy[1] - region->winrct.ymin;
-  if (event.mval[0] < 0 || event.mval[1] < 0 || event.mval[0] >= region->winx ||
-      event.mval[1] >= region->winy)
-  {
-    return;
-  }
   const auto *settings = CTX_data_scene(C)->toolsettings;
-  if (bool(settings->snap_flag & SCE_SNAP) == bool(event.modifier & KM_CTRL)) {
+  if (bool(settings->snap_flag & SCE_SNAP) == bool(event.modifier & KM_CTRL) &&
+      !ed::exact_drawing::mesh_edit_poll(C))
+  {
     return;
   }
   DrawData data;
@@ -2967,17 +3697,19 @@ static void draw_snap_hover(const bContext *context, wmGizmo *gizmo)
   WM_toolsystem_ref_properties_ensure_ex(tool, op.type->idname, op.type->srna, &properties);
   op.ptr = &properties;
   op.customdata = &data;
+  data.rotate = is_rotate(&op);
   data.spline = is_spline(&op);
   data.circle = is_circle(&op);
   data.shape = shape_type(&op);
   data.shape_mode = data.shape ? RNA_enum_get(op.ptr, "mode") : 0;
-  data.arc_mode = is_arc(&op) || data.circle ? RNA_enum_get(op.ptr, "mode") : -1;
+  data.arc_mode = data.rotate ? 0 :
+                  is_arc(&op) || data.circle ? RNA_enum_get(op.ptr, "mode") : -1;
   data.region = region;
   data.plane_origin = CTX_data_scene(C)->cursor.location;
   data.plane_normal = (data.arc_mode >= 0 || data.shape) ?
                           float3(0, 0, 1) :
                           math::normalize(float3(rv3d->viewinv[2]));
-  data.snap = reinterpret_cast<DrawSnapGizmo *>(gizmo)->snap;
+  data.snap = snap;
   update_mouse(C, &op, &event, false);
   draw_preview(C, region, &op);
 }
@@ -3035,7 +3767,7 @@ static void draw_apply_segment_input(wmOperator *op)
     return;
   }
   const int minimum = draw_segment_minimum(
-      data.source->analytic(), data.circle, data.shape, data.arc_mode);
+      data.source->analytic(), data.source->mesh(), data.circle, data.shape, data.arc_mode);
   RNA_int_set(op->ptr, "preview_points", std::clamp(int(std::lround(count)), minimum, 256));
 }
 
@@ -3091,7 +3823,7 @@ static void arc_update(bContext * /*C*/, wmOperator *op, const wmEvent *event)
   const bool free = event->modifier & KM_ALT;
   const bool geometry_snap = data.snap_type != SCE_SNAP_TO_NONE &&
                              data.snap_type != SCE_SNAP_TO_GRID;
-  const double increment = RNA_float_get(op->ptr, "angle_increment");
+  const double increment = angle_increment(op, data);
   auto snap_angle = [&](const double angle) {
     if (free || geometry_snap || !RNA_boolean_get(op->ptr, "use_angle_snap")) {
       return angle;
@@ -3190,136 +3922,38 @@ static void arc_update(bContext * /*C*/, wmOperator *op, const wmEvent *event)
   if (math::distance(original, data.current) > 1e-8) {
     data.current_vertex = 0;
   }
-  std::ostringstream status;
-  status << std::fixed << std::setprecision(3);
+  DrawMeasurement measurement;
   if (data.points.size() == 1) {
-    status << (data.arc_mode == 0 ? "Radius: " : "Chord: ")
-           << math::distance(data.points[0], data.current);
+    measurement = {data.rotate ? "Reference Length" : data.arc_mode == 0 ? "Radius" : "Chord",
+                   math::distance(data.points[0], data.current)};
   }
   else if (data.arc_mode == 0) {
-    status << "Sweep: " << data.arc_sweep * 180 / M_PI << " degrees";
+    measurement = {data.rotate ? "Angle" : "Sweep", data.arc_sweep, true};
   }
   else if (data.arc_mode == 1) {
     const double3 midpoint = (data.points[0] + data.points[1]) / 2;
     const double3 side = math::normalize(
         math::cross(double3(data.plane_normal), data.points[1] - data.points[0]));
-    status << "S: " << math::dot(data.current - midpoint, side);
+    measurement = {"Sagitta", math::dot(data.current - midpoint, side)};
   }
   else {
-    status << "Chord: " << math::distance(data.points[0], data.points[1]);
+    measurement = {"Chord", math::distance(data.points[0], data.points[1])};
   }
-  data.arc_hud.clear();
-  data.arc_hud.append(data.arc_mode == 0 ? "Center Arc" :
-                      data.arc_mode == 1 ? "2 Point Arc" :
-                                           "3 Point Arc");
-  data.arc_hud.append(data.points.size() == 1 ?
-                          (data.arc_mode == 0 ? "Place start / radius (2/3)" : "Place end (2/3)") :
-                          (data.arc_mode == 0 ? "Place sweep (3/3)" :
+  data.status_prompt = data.points.size() == 1 ?
+                          (data.rotate        ? "Place reference point (2/3)" :
+                           data.arc_mode == 0 ? "Place start / radius (2/3)" :
+                                                "Place end (2/3)") :
+                          (data.rotate        ? "Confirm angle (3/3)" :
+                           data.arc_mode == 0 ? "Place sweep (3/3)" :
                            data.arc_mode == 1 ? "Place bulge (3/3)" :
-                                                "Place point on arc (3/3)"));
-  data.arc_hud.append(status.str());
-}
-
-/* Keep Arc construction information in the tool header instead of over the
- * compass and curve preview, where the cursor HUD can obscure the geometry. */
-static void update_arc_area_status_text(bContext *C, wmOperator *op)
-{
-  auto &data = *static_cast<DrawData *>(op->customdata);
-  std::ostringstream status;
-  bool first = true;
-  const auto append = [&](const std::string &text) {
-    if (!first) {
-      status << "  |  ";
-    }
-    status << text;
-    first = false;
-  };
-
-  const bool has_input = hasNumInput(&data.num);
-  if (data.shape) {
-    for (const std::string &line : data.arc_hud) {
-      append(line);
-    }
-  }
-  else if (data.arc_mode < 0) {
-    if (!data.spline && data.numeric_mode == DrawNumericMode::Automatic && !has_input) {
-      ED_area_status_text(CTX_wm_area(C), nullptr);
-      return;
-    }
-    if (data.spline) {
-      append("Segments: " + std::to_string(RNA_int_get(op->ptr, "preview_points")));
-    }
-  }
-  else if (data.circle) {
-    if (data.numeric_mode == DrawNumericMode::Automatic && !has_input) {
-      return;
-    }
-    if (data.arc_hud.size() > 1) {
-      append(data.arc_hud[1]);
-    }
-  }
-  else {
-    for (int i = 0; i < std::min<int>(2, data.arc_hud.size()); i++) {
-      append(data.arc_hud[i]);
-    }
-    const bool show_measurements = RNA_boolean_get(op->ptr, "show_measurements");
-    for (int i = 2; i < data.arc_hud.size(); i++) {
-      const std::string &line = data.arc_hud[i];
-      if (line.rfind("R: ", 0) == 0 || line.rfind("Segments: ", 0) == 0) {
-        continue;
-      }
-      if (i == 2 && !show_measurements) {
-        continue;
-      }
-      append(line);
-    }
-    if (show_measurements && data.arc_valid) {
-      if (data.points.size() > 1) {
-        std::ostringstream radius;
-        radius << "R: " << std::fixed << std::setprecision(3) << data.arc_radius;
-        append(radius.str());
-      }
-      append("Segments: " + std::to_string(std::max<int>(0, data.arc_markers.size() - 1)));
-    }
-  }
-
-  if (data.numeric_mode != DrawNumericMode::Automatic || has_input) {
-    const char *label = data.numeric_label.c_str();
-    if (data.numeric_mode == DrawNumericMode::Automatic) {
-      if (data.arc_mode < 0) {
-        label = "Length";
-      }
-      else if (data.circle) {
-        label = data.arc_mode == 0 ? "Radius" :
-                data.arc_mode == 1 ? (data.circle_input_radius ? "Radius" : "Diameter") :
-                                     "Distance";
-      }
-      else if (data.arc_mode == 0) {
-        label = data.points.size() == 1 ? "Radius" : "Sweep";
-      }
-      else if (data.arc_mode == 1) {
-        label = data.points.size() < 2 ? "Chord" : "Sagitta";
-      }
-      else {
-        label = data.points.size() < 2 ? "Chord" : "Distance";
-      }
-    }
-    char value[NUM_STR_REP_LEN] = "";
-    if (has_input) {
-      outputNumInput(&data.num, value, CTX_data_scene(C)->unit);
-    }
-    append(std::string(label) + ": " + value);
-  }
-  ED_area_status_text(CTX_wm_area(C), status.str().c_str());
+                                                "Place point on arc (3/3)");
+  data.measurements.clear();
+  data.measurements.append(measurement);
 }
 
 static wmOperatorStatus arc_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
   auto &data = *static_cast<DrawData *>(op->customdata);
-  if (event->type == RIGHTMOUSE && event->val == KM_PRESS) {
-    draw_exit(C, op);
-    return OPERATOR_CANCELLED;
-  }
   if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER) && event->val == KM_PRESS &&
       (data.numeric_mode == DrawNumericMode::Segments ||
        (data.numeric_mode != DrawNumericMode::Automatic && !hasNumInput(&data.num)) ||
@@ -3330,7 +3964,7 @@ static wmOperatorStatus arc_modal(bContext *C, wmOperator *op, const wmEvent *ev
     }
     arc_num_reset(C, data);
     data.numeric_hold = true;
-    update_arc_area_status_text(C, op);
+    ED_region_tag_redraw(data.region);
     return OPERATOR_RUNNING_MODAL;
   }
   const bool confirm = ELEM(event->type, LEFTMOUSE, EVT_RETKEY, EVT_PADENTER) &&
@@ -3355,12 +3989,24 @@ static wmOperatorStatus arc_modal(bContext *C, wmOperator *op, const wmEvent *ev
       update_mouse(C, op, event);
       return OPERATOR_RUNNING_MODAL;
     }
+    if (data.rotate) {
+      const bool changed = data.arc_valid;
+      if (changed && !data.source->mesh() &&
+          !rotate_native_selection(C, data, data.arc_sweep, false))
+      {
+        BKE_report(op->reports, RPT_WARNING, data.rotation_error.c_str());
+        return OPERATOR_RUNNING_MODAL;
+      }
+      data.rotation_committed = changed;
+      draw_exit(C, op);
+      return changed ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
+    }
     Vector<double3> points = data.points;
     if (data.arc_mode != 0) {
       points.append(data.current);
     }
     std::string error;
-    if (!drawing_arc(data.source->analytic(),
+    if (!drawing_arc(data.source->uses_analytic_support(),
                      points,
                      data.arc_mode,
                      double3(data.plane_normal),
@@ -3397,10 +4043,7 @@ static wmOperatorStatus arc_modal(bContext *C, wmOperator *op, const wmEvent *ev
     references << data.point_vertices[data.arc_mode == 0 ? 1 : 0] << ' '
                << (data.arc_mode == 0 ? data.current_vertex : data.point_vertices[1]);
     RNA_string_set(op->ptr, "vertex_references", references.str().c_str());
-    draw_exit(C, op);
-    const wmOperatorStatus result = arc_exec(C, op);
-    WM_toolsystem_ref_set_by_id(C, "builtin.select_box");
-    return result;
+    return draw_commit_and_exit(C, op);
   }
   if (event->val == KM_PRESS && draw_handle_numeric_event(C, data, event)) {
     update_mouse(C, op, event);
@@ -3586,7 +4229,8 @@ static double3 circle_contact(const DrawData &data,
                               const int chain_index,
                               const double3 &center,
                               const bool farthest = false,
-                              double *tangent_error = nullptr)
+                              double *tangent_error = nullptr,
+                              ed::exact_drawing::MeshContact *mesh_contact = nullptr)
 {
   const auto &geometry = data.source->source().geometry();
   const double4x4 transform(data.source->object().object_to_world());
@@ -3628,6 +4272,9 @@ static double3 circle_contact(const DrawData &data,
       if ((farthest && distance > best) || (!farthest && distance < best)) {
         best = distance;
         contact = point;
+        if (mesh_contact) {
+          *mesh_contact = {int(edge->id - 1), t, evaluate_curve(*curve, t)->position};
+        }
         if (tangent_error) {
           const double h = (hi - lo) * 1e-6;
           const double3 tangent = position(std::min(hi, t + h)) - position(std::max(lo, t - h));
@@ -3704,16 +4351,22 @@ static bool circle_solve_tangent(DrawData &data, const double3 &seed)
     }
   }
   data.circle_contacts.clear();
+  data.mesh_circle_contacts.clear();
   double radius = 0;
   for (const int i : data.circle_chains.index_range()) {
     double tangent_error = 1;
     const bool farthest = data.arc_mode == 4 && signs[data.circle_solution][i] < 0;
-    const double3 point = circle_contact(data, i, center, farthest, &tangent_error);
+    ed::exact_drawing::MeshContact mesh_contact;
+    const double3 point = circle_contact(
+        data, i, center, farthest, &tangent_error, data.source->mesh() ? &mesh_contact : nullptr);
     if (tangent_error > 1e-4) {
       data.circle_contacts.clear();
       return false;
     }
     data.circle_contacts.append(point);
+    if (data.source->mesh()) {
+      data.mesh_circle_contacts.append(mesh_contact);
+    }
     radius += math::distance(center, data.circle_contacts.last()) / data.circle_chains.size();
   }
   for (const double3 &p : data.circle_contacts) {
@@ -3729,18 +4382,13 @@ static bool circle_solve_tangent(DrawData &data, const double3 &seed)
   return radius > 1e-8;
 }
 
-static void circle_update(bContext *C, wmOperator *op, const wmEvent *event)
+static void circle_update(wmOperator *op)
 {
   auto &data = *static_cast<DrawData *>(op->customdata);
   if (data.points.is_empty()) {
     return;
   }
-  data.arc_hud.clear();
-  data.arc_hud.append(data.arc_mode == 0 ? "Center Circle" :
-                      data.arc_mode == 1 ? "2 Point Circle" :
-                      data.arc_mode == 2 ? "3 Point Circle" :
-                      data.arc_mode == 3 ? "Circle Tangent to 2 Curves" :
-                                           "Circle Tangent to 3 Curves");
+  data.measurements.clear();
   if (data.arc_mode >= 3) {
     /* The addon holds the three-curve solution while the pointer moves. Tab
      * solves the next contact configuration from the source curves again. */
@@ -3750,15 +4398,15 @@ static void circle_update(bContext *C, wmOperator *op, const wmEvent *event)
     }
     if (!data.circle_tangent_valid) {
       data.circle_contacts.clear();
+      data.mesh_circle_contacts.clear();
       data.current = data.points[0];
-      data.arc_hud.append("No tangent solution here; move the pointer or press Tab");
+      data.status_prompt = "No tangent solution";
     }
     else {
       data.points[0] = data.circle_center;
       data.current = data.circle_center +
                      arc_plane_axes(double3(data.plane_normal))[0] * data.arc_radius;
-      data.arc_hud.append(data.arc_mode == 4 ? "Tab: Next solution | Click: Confirm" :
-                                               "Move center | Click: Confirm");
+      data.status_prompt = data.arc_mode == 3 ? "Move center" : nullptr;
     }
     return;
   }
@@ -3795,27 +4443,20 @@ static void circle_update(bContext *C, wmOperator *op, const wmEvent *event)
     }
     data.current = arc_project(data, data.current);
   }
-  data.arc_hud.append(data.points.size() == 2 ? "Place third point (3/3)" :
+  data.status_prompt = data.points.size() == 2 ? "Place third point (3/3)" :
                       data.arc_mode == 0      ? "Place radius (2/2)" :
                       data.arc_mode == 1      ? "Place diameter endpoint (2/2)" :
-                                                "Place second point (2/3)");
+                                                "Place second point (2/3)";
   if (data.points.size() == 1) {
-    std::ostringstream label;
-    label << (data.arc_mode == 0 ? "R: " : "D: ") << std::fixed << std::setprecision(3)
-          << math::distance(data.points[0], data.current);
-    data.arc_hud.append(label.str());
+    data.measurements.append(
+        {data.arc_mode == 0 ? "Radius" : data.arc_mode == 1 ? "Diameter" : "Chord",
+         math::distance(data.points[0], data.current)});
   }
-  ED_area_status_text(CTX_wm_area(C), data.arc_hud.last().c_str());
-  UNUSED_VARS(event);
 }
 
 static wmOperatorStatus circle_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
   auto &data = *static_cast<DrawData *>(op->customdata);
-  if (event->type == RIGHTMOUSE && event->val == KM_PRESS) {
-    draw_exit(C, op);
-    return OPERATOR_CANCELLED;
-  }
   if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER) && event->val == KM_PRESS &&
       (hasNumInput(&data.num) || data.numeric_mode != DrawNumericMode::Automatic))
   {
@@ -3824,7 +4465,7 @@ static wmOperatorStatus circle_modal(bContext *C, wmOperator *op, const wmEvent 
     }
     arc_num_reset(C, data);
     data.numeric_hold = true;
-    update_arc_area_status_text(C, op);
+    ED_region_tag_redraw(data.region);
     return OPERATOR_RUNNING_MODAL;
   }
   if (event->val == KM_PRESS && ELEM(event->type, LEFTMOUSE, EVT_RETKEY, EVT_PADENTER)) {
@@ -3850,7 +4491,7 @@ static wmOperatorStatus circle_modal(bContext *C, wmOperator *op, const wmEvent 
     Vector<double3> points = data.points;
     points.append(data.current);
     std::string error;
-    if (!drawing_circle(data.source->analytic(),
+    if (!drawing_circle(data.source->uses_analytic_support(),
                         points,
                         data.arc_mode,
                         double3(data.plane_normal),
@@ -3868,14 +4509,22 @@ static wmOperatorStatus circle_modal(bContext *C, wmOperator *op, const wmEvent 
     }
     RNA_string_set(op->ptr, "points", input.str().c_str());
     RNA_float_set_array(op->ptr, "plane_normal", &data.plane_normal.x);
+    if (data.source->mesh() && data.arc_mode >= 3 &&
+        RNA_boolean_get(op->ptr, "anchor_tangent_markers"))
+    {
+      std::ostringstream contacts;
+      contacts << std::setprecision(17);
+      for (const ed::exact_drawing::MeshContact &contact : data.mesh_circle_contacts) {
+        contacts << contact.edge_index << ' ' << contact.parameter << ' ' << contact.position.x
+                 << ' ' << contact.position.y << ' ' << contact.position.z << '\n';
+      }
+      RNA_string_set(op->ptr, "mesh_tangent_contacts", contacts.str().c_str());
+    }
     const int64_t seam = data.arc_mode == 0 ? data.current_vertex : data.point_vertices[0];
     std::ostringstream references;
     references << (data.arc_mode >= 3 ? 0 : seam) << ' ' << (data.arc_mode >= 3 ? 0 : seam);
     RNA_string_set(op->ptr, "vertex_references", references.str().c_str());
-    draw_exit(C, op);
-    const wmOperatorStatus result = arc_exec(C, op);
-    WM_toolsystem_ref_set_by_id(C, "builtin.select_box");
-    return result;
+    return draw_commit_and_exit(C, op);
   }
   if (event->val == KM_PRESS && draw_handle_numeric_event(C, data, event)) {
     update_mouse(C, op, event);
@@ -3922,14 +4571,65 @@ static wmOperatorStatus circle_modal(bContext *C, wmOperator *op, const wmEvent 
 
 static wmOperatorStatus draw_invoke(bContext *C, wmOperator *op, const wmEvent *event)
 {
+  const RegionView3D *rv3d = CTX_wm_region_view3d(C);
+  if (!rv3d) {
+    BKE_report(op->reports, RPT_ERROR, "Start sketch drawing in the 3D View");
+    return OPERATOR_CANCELLED;
+  }
   std::string error;
-  auto source = ed::exact_drawing::Source::begin(C, &error);
+  const int circle_mode = is_circle(op) ? RNA_enum_get(op->ptr, "mode") : 0;
+  auto source = ed::exact_drawing::Source::begin(
+      C, &error, circle_mode >= 3 ? circle_mode - 1 : 0);
   if (!source) {
     BKE_report(op->reports, RPT_ERROR, error.c_str());
     return OPERATOR_CANCELLED;
   }
   auto *data = MEM_new<DrawData>(__func__);
   data->source = std::move(source);
+  data->tool_id = sketch::active_tool_id(C);
+  data->rotate = is_rotate(op);
+  if (data->rotate && data->source->mesh()) {
+    for (Object *object : BKE_view_layer_array_from_objects_in_edit_mode_unique_data(
+             *CTX_data_main(C), CTX_data_scene(C), CTX_data_view_layer(C), CTX_wm_view3d(C)))
+    {
+      BMEditMesh *edit = BKE_editmesh_from_object(object);
+      if (!edit || edit->bm->totvertsel == 0) {
+        continue;
+      }
+      const double4x4 to_world(object->object_to_world());
+      bool invertible;
+      const double4x4 to_local = math::invert(to_world, invertible);
+      if (!invertible) {
+        MEM_delete(data);
+        BKE_report(op->reports, RPT_ERROR, "Rotation requires an invertible object transform");
+        return OPERATOR_CANCELLED;
+      }
+      RotationTarget target{object, edit->bm, to_world, to_local, {}};
+      BMIter iter;
+      BMVert *vert;
+      BM_ITER_MESH (vert, &iter, edit->bm, BM_VERTS_OF_MESH) {
+        if (BM_elem_flag_test(vert, BM_ELEM_SELECT) && !BM_elem_flag_test(vert, BM_ELEM_HIDDEN)) {
+          target.vertices.append({vert, float3(vert->co)});
+        }
+      }
+      if (!target.vertices.is_empty()) {
+        data->rotation_targets.append(std::move(target));
+      }
+    }
+    if (data->rotation_targets.is_empty()) {
+      MEM_delete(data);
+      BKE_report(op->reports, RPT_INFO, "Select mesh geometry to rotate");
+      return OPERATOR_CANCELLED;
+    }
+  }
+  else if (data->rotate && !data->source->has_transform_selection()) {
+    MEM_delete(data);
+    BKE_report(op->reports, RPT_INFO, "Select geometry to rotate");
+    return OPERATOR_CANCELLED;
+  }
+  if (data->source->mesh()) {
+    RNA_boolean_set(op->ptr, "use_global_weld", true);
+  }
   data->spline = is_spline(op);
   data->shape = shape_type(op);
   data->shape_mode = data->shape ? RNA_enum_get(op->ptr, "mode") : 0;
@@ -3939,8 +4639,9 @@ static wmOperatorStatus draw_invoke(bContext *C, wmOperator *op, const wmEvent *
   if (data->circle) {
     data->locked = false;
   }
-  data->arc_mode = is_arc(op) || data->circle ? RNA_enum_get(op->ptr, "mode") : -1;
-  draw_clamp_segment_count(op, data->source->analytic());
+  data->arc_mode = data->rotate ? 0 :
+                   is_arc(op) || data->circle ? RNA_enum_get(op->ptr, "mode") : -1;
+  draw_clamp_segment_count(op, data->source->analytic(), data->source->mesh());
   bool invertible;
   data->inverse = math::invert(double4x4(data->source->object().object_to_world()), invertible);
   if (!invertible) {
@@ -3955,7 +4656,6 @@ static wmOperatorStatus draw_invoke(bContext *C, wmOperator *op, const wmEvent *
   data->num.flag |= NUM_USE_DOUBLE;
   data->region = CTX_wm_region(C);
   data->plane_origin = CTX_data_scene(C)->cursor.location;
-  const auto *rv3d = static_cast<RegionView3D *>(data->region->regiondata);
   data->plane_normal = (data->arc_mode >= 0 || data->shape) ?
                            float3(0, 0, 1) :
                            math::normalize(float3(rv3d->viewinv[2]));
@@ -3964,10 +4664,6 @@ static wmOperatorStatus draw_invoke(bContext *C, wmOperator *op, const wmEvent *
   op->customdata = data;
   data->draw_handle = ED_region_draw_cb_activate(
       data->region->runtime->type, draw_preview, op, REGION_DRAW_POST_VIEW);
-  if (data->circle && data->arc_mode >= 0) {
-    data->draw_handle_pixel = ED_region_draw_cb_activate(
-        data->region->runtime->type, draw_arc_hud, op, REGION_DRAW_POST_PIXEL);
-  }
   if (data->circle && data->arc_mode >= 3 && !circle_load_chains(*data, error)) {
     draw_exit(C, op);
     BKE_report(op->reports, RPT_ERROR, error.c_str());
@@ -3980,39 +4676,14 @@ static wmOperatorStatus draw_invoke(bContext *C, wmOperator *op, const wmEvent *
   data->arc_reference_normal = data->plane_normal;
   if (data->arc_mode >= 0) {
     if (data->circle) {
-      circle_update(C, op, event);
+      circle_update(op);
     }
     else {
       arc_update(C, op, event);
     }
-    rebuild_preview(op);
-    update_arc_area_status_text(C, op);
   }
-  ED_workspace_status_text(
-      C,
-      data->shape ?
-          "Click: Place construction point | Enter: Accept value / finish | Esc / Right Click: "
-          "Cancel | "
-          "Backspace: Previous stage | P: Perpendicular | X/Y: Plane / rectangle dimensions | "
-          "R/D: Size | S: Segments / sides | Shift: Square | Ctrl: Toggle snap" :
-      data->circle ?
-          "Click / Enter: Confirm circle placement | Esc / Right Click: Cancel | Backspace: "
-          "Previous stage | "
-          "P: Perpendicular plane | X/Y/Z: Axis | L: Plane lock | S: Segments | R/D: Size | "
-          "Tab: Tangent solution | C: Angle snap | Ctrl: Toggle snap | Alt: Free" :
-      data->arc_mode >= 0 ?
-          "Click: Radius / endpoint, then finish arc | Enter: Confirm | Esc / Right Click: Cancel "
-          "| "
-          "Backspace: Previous stage | P: Perpendicular plane | X/Y/Z: Axis | S: Segments | R: "
-          "Radius / length | D: Chord / sagitta | A: Sweep | H: Sagitta | C: Angle snap | "
-          "Ctrl: Toggle snap | Alt: Free" :
-      data->spline ?
-          "Click: Add point | Enter / Right Click: Finish | Esc: Cancel | "
-          "Backspace: Remove point | R: Length | S: Segments | X/Y/Z: Axis | N: Normal | "
-          "Shift: Direction | L: Plane lock | Tab: Fit Points / CVs | Ctrl: Toggle snap" :
-          "Click: Add point | Enter / Right Click: Finish | Esc: Cancel | "
-          "Backspace: Remove point | R: Length | X/Y/Z: Axis | N: Normal | Shift: Direction | "
-          "L: Plane lock | Ctrl: Toggle snap");
+  rebuild_preview(op);
+  update_draw_status(C, op);
   WM_event_add_modal_handler(C, op);
   return OPERATOR_RUNNING_MODAL;
 }
@@ -4033,37 +4704,22 @@ static bool draw_numeric_shortcut(bContext *C, wmOperator *op, const wmEvent *ev
     update_mouse(C, op, event);
     return true;
   }
-  if (event->type == EVT_RKEY && !data.points.is_empty()) {
-    if (data.circle) {
-      if (data.arc_mode == 0 && data.points.size() == 1) {
-        mode = DrawNumericMode::Radius;
-      }
-      else if (data.arc_mode == 1 && data.points.size() == 1) {
-        mode = DrawNumericMode::Radius;
-        data.numeric_initial_circle_input_radius = data.circle_input_radius;
+  if (event->type == EVT_RKEY) {
+    label = draw_radius_input_label(data);
+    if (label) {
+      mode = DrawNumericMode::Radius;
+      if (data.circle && data.arc_mode == 1) {
         data.circle_input_radius = true;
       }
     }
-    else if (data.arc_mode >= 0 || !data.points.is_empty()) {
-      mode = DrawNumericMode::Radius;
-    }
-    if (mode == DrawNumericMode::Radius) {
-      label = data.circle                                  ? "Radius" :
-              data.arc_mode == 0                           ? "Radius" :
-              data.arc_mode == 1 && data.points.size() > 1 ? "Sagitta" :
-              data.arc_mode == 1                           ? "Chord" :
-                                                             "Length";
-    }
   }
-  else if (event->type == EVT_SKEY && (data.arc_mode >= 0 || data.spline)) {
+  else if (event->type == EVT_SKEY && draw_has_segment_input(data)) {
     mode = DrawNumericMode::Segments;
     label = "Segments";
-    data.numeric_initial_segments = RNA_int_get(op->ptr, "preview_points");
   }
   else if (event->type == EVT_DKEY && data.circle && data.arc_mode == 1 && data.points.size() == 1)
   {
     mode = DrawNumericMode::Diameter;
-    data.numeric_initial_circle_input_radius = data.circle_input_radius;
     data.circle_input_radius = false;
     label = "Diameter";
   }
@@ -4095,7 +4751,6 @@ static bool draw_numeric_shortcut(bContext *C, wmOperator *op, const wmEvent *ev
     return false;
   }
   draw_num_input_begin(C, data, mode, label);
-  update_arc_area_status_text(C, op);
   ED_region_tag_redraw(data.region);
   return true;
 }
@@ -4137,8 +4792,11 @@ static wmOperatorStatus shape_modal(bContext *C, wmOperator *op, const wmEvent *
           RNA_int_set(op->ptr,
                       "preview_points",
                       std::clamp(int(std::lround(value)),
-                                 draw_segment_minimum(
-                                     data.source->analytic(), data.circle, data.shape, data.arc_mode),
+                                 draw_segment_minimum(data.source->analytic(),
+                                                      data.source->mesh(),
+                                                      data.circle,
+                                                      data.shape,
+                                                      data.arc_mode),
                                  256));
         }
         else if (mode == DrawNumericMode::Width || mode == DrawNumericMode::Height) {
@@ -4205,41 +4863,29 @@ static wmOperatorStatus shape_modal(bContext *C, wmOperator *op, const wmEvent *
       arc_num_reset(C, data);
       data.numeric_hold = true;
       rebuild_preview(op);
-      update_arc_area_status_text(C, op);
       ED_region_tag_redraw(data.region);
       return OPERATOR_RUNNING_MODAL;
     }
     if (event->val == KM_PRESS && event->type != LEFTMOUSE) {
       draw_handle_numeric_event(C, data, event);
-      update_arc_area_status_text(C, op);
       ED_region_tag_redraw(data.region);
     }
     return OPERATOR_RUNNING_MODAL;
   }
-  if (event->type == RIGHTMOUSE && event->val == KM_PRESS) {
-    draw_exit(C, op);
-    return OPERATOR_CANCELLED;
-  }
   if (event->val == KM_PRESS) {
     DrawNumericMode mode = DrawNumericMode::Automatic;
     const char *label = "Length";
-    if (event->type == EVT_SKEY && data.shape != 3) {
+    if (event->type == EVT_SKEY && draw_has_segment_input(data)) {
       mode = DrawNumericMode::Segments;
       label = data.shape == 2 ? "Sides" : "Segments";
-      data.numeric_initial_segments = RNA_int_get(op->ptr, "preview_points");
-    }
+      }
     else if (data.shape == 3 && ELEM(event->type, EVT_XKEY, EVT_YKEY)) {
       mode = event->type == EVT_XKEY ? DrawNumericMode::Width : DrawNumericMode::Height;
       label = event->type == EVT_XKEY ? "Width" : "Height";
     }
-    else if (event->type == EVT_RKEY &&
-             !(data.shape == 1 &&
-               (data.shape_mode == 3 || (data.shape_mode == 1 && data.points.size() > 1))) &&
-             data.shape != 3)
-    {
+    else if (event->type == EVT_RKEY && draw_radius_input_label(data)) {
       mode = DrawNumericMode::Radius;
-      label = data.shape == 1 ? (data.shape_mode == 1 ? "Focus distance" : "Minor radius") :
-                                "Radius";
+      label = draw_radius_input_label(data);
     }
     else if (event->type == EVT_DKEY && data.shape == 1 && ELEM(data.shape_mode, 0, 2)) {
       mode = DrawNumericMode::Diameter;
@@ -4253,7 +4899,6 @@ static wmOperatorStatus shape_modal(bContext *C, wmOperator *op, const wmEvent *
     }
     if (mode != DrawNumericMode::Automatic) {
       draw_num_input_begin(C, data, mode, label);
-      update_arc_area_status_text(C, op);
       ED_region_tag_redraw(data.region);
       return OPERATOR_RUNNING_MODAL;
     }
@@ -4292,7 +4937,6 @@ static wmOperatorStatus shape_modal(bContext *C, wmOperator *op, const wmEvent *
           shape_plane(data);
           data.numeric_hold = false;
           rebuild_preview(op);
-          update_arc_area_status_text(C, op);
           ED_region_tag_redraw(data.region);
         }
         return OPERATOR_RUNNING_MODAL;
@@ -4316,10 +4960,7 @@ static wmOperatorStatus shape_modal(bContext *C, wmOperator *op, const wmEvent *
         }
         RNA_string_set(op->ptr, "foci", foci.str().c_str());
       }
-      draw_exit(C, op);
-      const auto result = shape_exec(C, op);
-      WM_toolsystem_ref_set_by_id(C, "builtin.select_box");
-      return result;
+      return draw_commit_and_exit(C, op);
     }
     else if (((data.shape == 2) ||
               (data.shape == 1 && data.shape_mode != 3 &&
@@ -4333,7 +4974,6 @@ static wmOperatorStatus shape_modal(bContext *C, wmOperator *op, const wmEvent *
                                             DrawNumericMode::Diameter :
                                             DrawNumericMode::Radius;
       data.numeric_label = data.shape == 3 ? "Width" : "Size";
-      update_arc_area_status_text(C, op);
       ED_region_tag_redraw(data.region);
       return OPERATOR_RUNNING_MODAL;
     }
@@ -4344,12 +4984,18 @@ static wmOperatorStatus shape_modal(bContext *C, wmOperator *op, const wmEvent *
   return OPERATOR_RUNNING_MODAL;
 }
 
-static wmOperatorStatus draw_modal(bContext *C, wmOperator *op, const wmEvent *event)
+static wmOperatorStatus draw_modal_event(bContext *C, wmOperator *op, const wmEvent *event)
 {
   auto &data = *static_cast<DrawData *>(op->customdata);
-  if (event->type == EVT_ESCKEY && event->val == KM_PRESS) {
+  const bool mesh = data.source->mesh();
+  if (data.tool_id != sketch::active_tool_id(C) ||
+      CTX_data_edit_object(C) != &data.source->object())
+  {
     draw_exit(C, op);
-    WM_toolsystem_ref_set_by_id(C, "builtin.select_box");
+    return OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
+  }
+  if (event->val == KM_PRESS && event->type == EVT_ESCKEY) {
+    draw_exit(C, op);
     return OPERATOR_CANCELLED;
   }
   /* Include overlapping headers/toolbars when deciding which region owns input.
@@ -4358,26 +5004,34 @@ static wmOperatorStatus draw_modal(bContext *C, wmOperator *op, const wmEvent *e
   if (ED_area_find_region_xy_visual(CTX_wm_area(C), RGN_TYPE_ANY, event->xy) != data.region) {
     return OPERATOR_PASS_THROUGH;
   }
-  data.numeric_applying = event->val == KM_PRESS && ELEM(event->type, EVT_RETKEY, EVT_PADENTER);
-  if (CTX_data_edit_object(C) != &data.source->object()) {
-    draw_exit(C, op);
-    return OPERATOR_CANCELLED;
+  wmEvent confirm;
+  if (event->val == KM_PRESS &&
+      (event->type == RIGHTMOUSE || (mesh && event->type == EVT_SPACEKEY)))
+  {
+    if (event->type == EVT_SPACEKEY) {
+      const bool complete = data.shape || data.arc_mode >= 0 ? data.arc_valid :
+                                                               data.points.size() >= 2;
+      if (!complete) {
+        return OPERATOR_RUNNING_MODAL;
+      }
+    }
+    confirm = *event;
+    confirm.type = EVT_RETKEY;
+    event = &confirm;
   }
+  data.numeric_applying = event->val == KM_PRESS && ELEM(event->type, EVT_RETKEY, EVT_PADENTER);
   const auto *rv3d = static_cast<const RegionView3D *>(data.region->regiondata);
   /* Keep wheel segment adjustment, while native navigation owns complete orbit,
    * pan and zoom gestures. Drawing inputs stay fixed until navigation finishes. */
-  const bool segment_wheel = (data.arc_mode >= 0 || data.spline || data.shape) &&
+  const bool segment_wheel = draw_has_segment_input(data) &&
                              ELEM(event->type, WHEELUPMOUSE, WHEELDOWNMOUSE) &&
                              !(event->modifier & KM_CTRL) && !(rv3d->rflag & RV3D_NAVIGATING);
   if (!segment_wheel && ED_view3d_navigation_do(C, data.navigation, event, nullptr)) {
     return OPERATOR_RUNNING_MODAL;
   }
-  if ((data.arc_mode >= 0 || data.spline || (data.shape && data.shape != 3)) &&
-      ELEM(event->type, WHEELUPMOUSE, WHEELDOWNMOUSE) && event->val == KM_PRESS &&
-      !(event->modifier & KM_CTRL))
-  {
+  if (segment_wheel && event->val == KM_PRESS) {
     const int minimum = draw_segment_minimum(
-        data.source->analytic(), data.circle, data.shape, data.arc_mode);
+        data.source->analytic(), data.source->mesh(), data.circle, data.shape, data.arc_mode);
     RNA_int_set(op->ptr,
                 "preview_points",
                 std::clamp(RNA_int_get(op->ptr, "preview_points") +
@@ -4386,7 +5040,6 @@ static wmOperatorStatus draw_modal(bContext *C, wmOperator *op, const wmEvent *e
                            minimum,
                            256));
     rebuild_preview(op);
-    update_arc_area_status_text(C, op);
     ED_region_tag_redraw(data.region);
     return OPERATOR_RUNNING_MODAL;
   }
@@ -4413,13 +5066,8 @@ static wmOperatorStatus draw_modal(bContext *C, wmOperator *op, const wmEvent *e
   if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER) && event->val == KM_PRESS &&
       data.numeric_mode != DrawNumericMode::Automatic && !hasNumInput(&data.num))
   {
-    initNumInput(&data.num);
-    data.num.unit_sys = CTX_data_scene(C)->unit.system;
-    data.num.unit_type[0] = B_UNIT_LENGTH;
-    data.num.flag |= NUM_USE_DOUBLE;
-    data.numeric_mode = DrawNumericMode::Automatic;
-    data.numeric_label.clear();
-    update_arc_area_status_text(C, op);
+    arc_num_reset(C, data);
+    ED_region_tag_redraw(data.region);
     return OPERATOR_RUNNING_MODAL;
   }
   if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER) && event->val == KM_PRESS &&
@@ -4435,7 +5083,6 @@ static wmOperatorStatus draw_modal(bContext *C, wmOperator *op, const wmEvent *e
     data.numeric_mode = DrawNumericMode::Automatic;
     data.numeric_label.clear();
     rebuild_preview(op);
-    update_arc_area_status_text(C, op);
     return OPERATOR_RUNNING_MODAL;
   }
   if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER) && event->val == KM_PRESS &&
@@ -4453,13 +5100,11 @@ static wmOperatorStatus draw_modal(bContext *C, wmOperator *op, const wmEvent *e
     data.numeric_mode = DrawNumericMode::Automatic;
     data.numeric_label.clear();
     rebuild_preview(op);
-    update_arc_area_status_text(C, op);
     return OPERATOR_RUNNING_MODAL;
   }
-  if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER, RIGHTMOUSE) && event->val == KM_PRESS) {
+  if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER) && event->val == KM_PRESS) {
     if (data.points.size() < 2) {
       draw_exit(C, op);
-      WM_toolsystem_ref_set_by_id(C, "builtin.select_box");
       return OPERATOR_CANCELLED;
     }
     /* Preview coordinates are world-space. Store authoritative local input at full double
@@ -4488,10 +5133,7 @@ static wmOperatorStatus draw_modal(bContext *C, wmOperator *op, const wmEvent *e
       references << vertex << ' ';
     }
     RNA_string_set(op->ptr, "vertex_references", references.str().c_str());
-    draw_exit(C, op);
-    const wmOperatorStatus status = draw_exec(C, op);
-    WM_toolsystem_ref_set_by_id(C, "builtin.select_box");
-    return status;
+    return draw_commit_and_exit(C, op);
   }
   if (event->val == KM_PRESS && !data.points.is_empty() &&
       !(event->type == EVT_TABKEY && data.spline) && draw_handle_numeric_event(C, data, event))
@@ -4542,9 +5184,44 @@ static wmOperatorStatus draw_modal(bContext *C, wmOperator *op, const wmEvent *e
   return OPERATOR_RUNNING_MODAL | OPERATOR_PASS_THROUGH;
 }
 
+static wmOperatorStatus draw_modal(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  const wmOperatorStatus result = draw_modal_event(C, op, event);
+  if (result & OPERATOR_RUNNING_MODAL) {
+    update_draw_status(C, op);
+  }
+  return result;
+}
+
 static bool exact_draw_poll(bContext *C)
 {
-  return ed::solid_editor::edit_poll(C) || ed::nurbs::topology_edit_poll(C);
+  return ed::exact_drawing::edit_poll(C);
+}
+
+static void mesh_drawing_properties(wmOperatorType *ot)
+{
+  auto *prop = RNA_def_boolean(
+      ot->srna, "use_global_weld", false, "Use Global Sketch Preferences", "");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+  RNA_def_boolean(ot->srna,
+                  "mesh_weld",
+                  true,
+                  "Auto Weld",
+                  "Weld the drawn wire to nearby mesh vertices and intersecting edges");
+  RNA_def_boolean(ot->srna,
+                  "mesh_split_faces",
+                  true,
+                  "Weld to Faces",
+                  "Split mesh faces where the sketch joins their boundaries");
+  RNA_def_float_distance(ot->srna,
+                         "mesh_weld_distance",
+                         0.001f,
+                         0.0001f,
+                         FLT_MAX,
+                         "Weld Distance",
+                         "Distance in mesh coordinates used to join nearby geometry",
+                         0.0001f,
+                         0.1f);
 }
 
 static void draw_operator(wmOperatorType *ot, const bool spline)
@@ -4601,6 +5278,7 @@ static void draw_operator(wmOperatorType *ot, const bool spline)
                 128);
   }
   if (!spline) {
+    mesh_drawing_properties(ot);
     prop = RNA_def_float_distance(ot->srna,
                                   "segment_length",
                                   0,
@@ -4629,6 +5307,7 @@ static void arc_operator(wmOperatorType *ot, const bool circle = false)
   /* Construction modes live in the active tool settings. Don't leave the last-operation redo
    * panel open after an interactive drawing tool finishes. */
   ot->flag = OPTYPE_UNDO;
+  mesh_drawing_properties(ot);
   static const EnumPropertyItem modes[] = {
       {0, "CENTER", 0, "Center", "Center, start point, then signed sweep"},
       {1, "ENDPOINTS", 0, "2 Point", "Start and end points, then bulge height"},
@@ -4674,6 +5353,13 @@ static void arc_operator(wmOperatorType *ot, const bool circle = false)
                                         0,
                                         "Tangent Parameters",
                                         "Source parameters of tangent endpoints for replay");
+    RNA_def_property_flag(contact_prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+    contact_prop = RNA_def_string(ot->srna,
+                                  "mesh_tangent_contacts",
+                                  nullptr,
+                                  0,
+                                  "Mesh Tangency Contacts",
+                                  "Source edge indices, parameters, and positions for replay");
     RNA_def_property_flag(contact_prop, PROP_HIDDEN | PROP_SKIP_SAVE);
     static const float cyan[4] = {0, 0.8f, 1, 0.5f};
     RNA_def_float_color(ot->srna, "tangent_color", 4, cyan, 0, 1, "Curve Color", "", 0, 1);
@@ -4803,7 +5489,7 @@ static void arc_operator(wmOperatorType *ot, const bool circle = false)
                   "show_measurements",
                   true,
                   "Measurements",
-                  "Show construction stage and live measurements beside the pointer");
+                  "Show live measurements in the header or status bar");
 }
 static void shape_operator(wmOperatorType *ot, const int shape)
 {
@@ -4880,6 +5566,16 @@ void CURVE_OT_draw_line(wmOperatorType *ot)
 void CURVE_OT_draw_arc(wmOperatorType *ot)
 {
   arc_operator(ot);
+}
+
+void VIEW3D_OT_mesh_sketch_rotate(wmOperatorType *ot)
+{
+  arc_operator(ot);
+  ot->name = "Sketch Rotate";
+  ot->idname = "VIEW3D_OT_mesh_sketch_rotate";
+  ot->description = "Rotate selected geometry about a placed pivot and reference direction";
+  ot->poll = ed::exact_drawing::edit_poll;
+  ot->exec = nullptr;
 }
 void CURVE_OT_draw_circle(wmOperatorType *ot)
 {

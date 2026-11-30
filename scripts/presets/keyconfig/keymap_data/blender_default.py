@@ -7081,6 +7081,15 @@ def km_3d_view_tool_edit_mesh_rip_edge(params):
 # ------------------------------------------------------------------------------
 # Tool System (3D View, Edit Curve)
 
+def sketch_exit_keymap_items():
+    # Draw operators consume these presses whenever a stroke is active.
+    return [
+        ("wm.tool_set_by_id", {"type": key, "value": 'PRESS'},
+         {"properties": [("name", "builtin.select_box")]})
+        for key in ('RIGHTMOUSE', 'ESC')
+    ]
+
+
 def km_3d_view_tool_nurbs_draw(params, *, spline=False):
     return (
         "3D View Tool: NURBS Curve Interpolation" if spline else "3D View Tool: NURBS Line",
@@ -7088,8 +7097,7 @@ def km_3d_view_tool_nurbs_draw(params, *, spline=False):
         {"items": [
             ("curve.draw_spline" if spline else "curve.draw_line",
              {"type": params.tool_mouse, "value": 'PRESS'}, None),
-            ("wm.tool_set_by_id", {"type": 'RIGHTMOUSE', "value": 'PRESS'},
-             {"properties": [("name", "builtin.select_box")]}),
+            *sketch_exit_keymap_items(),
         ]},
     )
 
@@ -7100,6 +7108,7 @@ def km_3d_view_tool_nurbs_arc(params):
         {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
         {"items": [
             ("curve.draw_arc", {"type": params.tool_mouse, "value": 'PRESS'}, None),
+            *sketch_exit_keymap_items(),
         ]},
     )
 
@@ -7110,6 +7119,7 @@ def km_3d_view_tool_nurbs_circle(params):
         {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
         {"items": [
             ("curve.draw_circle", {"type": params.tool_mouse, "value": 'PRESS'}, None),
+            *sketch_exit_keymap_items(),
         ]},
     )
 
@@ -7120,7 +7130,22 @@ def km_3d_view_tool_nurbs_shape(params, shape):
         {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
         {"items": [
             ("curve.draw_" + shape, {"type": params.tool_mouse, "value": 'PRESS'}, None),
+            *sketch_exit_keymap_items(),
         ]},
+    )
+
+
+def km_3d_view_tool_mesh_sketch(params, kind):
+    items = [("view3d.mesh_sketch_" + kind, {"type": params.tool_mouse, "value": 'PRESS'}, None)]
+    if kind in {"dimension", "guide"}:
+        items[0][1].update({"any": True})
+        items.append(("view3d.mesh_sketch_annotation_delete", {"type": 'DEL', "value": 'PRESS'},
+                      {"properties": [("guides", kind == "guide")]}))
+    items.extend(sketch_exit_keymap_items())
+    return (
+        "3D View Tool: Mesh Sketch " + kind.title(),
+        {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
+        {"items": items},
     )
 
 
@@ -8026,6 +8051,7 @@ def generate_keymaps(params=None):
         km_3d_view_tool_nurbs_arc(params),
         km_3d_view_tool_nurbs_circle(params),
         *(km_3d_view_tool_nurbs_shape(params, shape) for shape in ("ellipse", "polygon", "rectangle")),
+        *(km_3d_view_tool_mesh_sketch(params, kind) for kind in ("erase", "dimension", "rotate", "guide")),
         km_3d_view_tool_edit_curve_pen(params),
         km_3d_view_tool_edit_curve_radius(params),
         km_3d_view_tool_edit_curve_tilt(params),

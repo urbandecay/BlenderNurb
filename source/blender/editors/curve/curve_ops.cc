@@ -18,6 +18,7 @@
 #include "ED_screen.hh"
 
 #include "curve_intern.hh"
+#include "mesh_sketch_annotations.hh"
 
 namespace blender {
 
@@ -138,6 +139,9 @@ void ED_operatortypes_curve()
   WM_operatortype_append(CURVE_OT_vertex_add);
   WM_operatortype_append(CURVE_OT_draw);
   WM_operatortype_append(CURVE_OT_draw_line);
+  WM_operatortype_append(VIEW3D_OT_mesh_sketch_preferences);
+  WM_operatortype_append(VIEW3D_OT_mesh_sketch_rotate);
+  ed::mesh_sketch::register_annotation_tools();
   WM_operatortype_append(CURVE_OT_draw_spline);
   WM_operatortype_append(CURVE_OT_draw_arc);
   WM_operatortype_append(CURVE_OT_draw_circle);

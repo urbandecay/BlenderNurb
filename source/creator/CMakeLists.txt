@@ -1921,6 +1921,9 @@ foreach(_f ${_icon_names})
     "${CMAKE_SOURCE_DIR}/release/datafiles/icons/${_f}.dat"
   )
 endforeach()
+list(APPEND _icon_files
+  "${CMAKE_SOURCE_DIR}/release/datafiles/icons/ops.view3d.mesh_sketch_erase.svg"
+)
 install(
   FILES ${_icon_files}
   DESTINATION ${TARGETDIR_VER}/datafiles/icons

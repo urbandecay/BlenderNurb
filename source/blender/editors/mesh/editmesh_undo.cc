@@ -33,6 +33,7 @@
 #include "BKE_customdata.hh"
 #include "BKE_deform.hh"
 #include "BKE_editmesh.hh"
+#include "BKE_idprop.hh"
 #include "BKE_key.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -45,6 +46,7 @@
 #include "DEG_depsgraph.hh"
 
 #include "ED_mesh.hh"
+#include "ED_mesh_sketch.hh"
 #include "ED_object.hh"
 #include "ED_undo.hh"
 #include "ED_util.hh"
@@ -1154,7 +1156,71 @@ struct MeshUndoStep_SceneData {
   eTool_UvSelectMode uv_selectmode;
   eTool_UvSticky uv_sticky;
   eTool_UvFlag uv_flag;
+  IDProperty *sketch_props[2];
+  struct Reference {
+    UndoRefID id;
+    IDProperty *property;
+  };
+  Reference *sketch_refs;
+  int num_sketch_refs;
 };
+
+static constexpr StringRef sketch_property_names[] = {ed::mesh_sketch::annotations_name,
+                                                      ed::mesh_sketch::hidden_guides_name};
+
+static void sketch_props_encode(MeshUndoStep_SceneData &data, const Scene &scene)
+{
+  const IDProperty *properties = scene.id.properties;
+  if (!properties) {
+    return;
+  }
+  Vector<IDProperty *> references;
+  for (int i = 0; i < ARRAY_SIZE(sketch_property_names); i++) {
+    if (const IDProperty *property = IDP_GetPropertyFromGroup(properties,
+                                                              sketch_property_names[i]))
+    {
+      data.sketch_props[i] = IDP_CopyProperty_ex(property, LIB_ID_CREATE_NO_USER_REFCOUNT);
+      IDP_foreach_property(data.sketch_props[i], 1 << IDP_ID, [&](IDProperty *reference) {
+        if (reference->data.pointer) {
+          references.append(reference);
+        }
+      });
+    }
+  }
+  if (!references.is_empty()) {
+    data.num_sketch_refs = references.size();
+    data.sketch_refs = MEM_new_array_zeroed<MeshUndoStep_SceneData::Reference>(references.size(),
+                                                                               __func__);
+    for (const int i : references.index_range()) {
+      IDProperty *reference = references[i];
+      data.sketch_refs[i].id.ptr = static_cast<ID *>(reference->data.pointer);
+      data.sketch_refs[i].property = reference;
+      reference->data.pointer = nullptr;
+    }
+  }
+}
+
+static void sketch_props_decode(MeshUndoStep_SceneData &data, Scene &scene)
+{
+  for (int i = 0; i < data.num_sketch_refs; i++) {
+    data.sketch_refs[i].property->data.pointer = data.sketch_refs[i].id.ptr;
+  }
+  for (int i = 0; i < ARRAY_SIZE(sketch_property_names); i++) {
+    if (const IDProperty *property = data.sketch_props[i]) {
+      IDP_ReplaceInGroup(IDP_EnsureProperties(&scene.id), IDP_CopyProperty(property));
+    }
+    else if (scene.id.properties) {
+      if (IDProperty *existing = IDP_GetPropertyFromGroup(scene.id.properties,
+                                                          sketch_property_names[i]))
+      {
+        IDP_FreeFromGroup(scene.id.properties, existing);
+      }
+    }
+  }
+  for (int i = 0; i < data.num_sketch_refs; i++) {
+    data.sketch_refs[i].property->data.pointer = nullptr;
+  }
+}
 
 struct MeshUndoStep {
   UndoStep step;
@@ -1198,6 +1264,7 @@ static bool mesh_undosys_step_encode(bContext *C, Main *bmain, UndoStep *us_p)
     scene_data.uv_selectmode = ts->uv_selectmode;
     scene_data.uv_sticky = ts->uv_sticky;
     scene_data.uv_flag = ts->uv_flag;
+    sketch_props_encode(scene_data, *scene);
   }
 
   for (uint i = 0; i < objects.size(); i++) {
@@ -1299,6 +1366,7 @@ static void mesh_undosys_step_decode(
 
   bmain->is_memfile_undo_flush_needed = true;
 
+  sketch_props_decode(us->scene_data, *scene);
   WM_event_add_notifier(C, NC_GEOM | ND_DATA, nullptr);
 }
 
@@ -1311,6 +1379,12 @@ static void mesh_undosys_step_free(UndoStep *us_p)
     undomesh_free_data(&elem->data);
   }
   MEM_delete(us->elems);
+  for (IDProperty *property : us->scene_data.sketch_props) {
+    if (property) {
+      IDP_FreeProperty_ex(property, false);
+    }
+  }
+  MEM_delete(us->scene_data.sketch_refs);
 }
 
 static void mesh_undosys_foreach_ID_ref(UndoStep *us_p,
@@ -1320,6 +1394,9 @@ static void mesh_undosys_foreach_ID_ref(UndoStep *us_p,
   MeshUndoStep *us = reinterpret_cast<MeshUndoStep *>(us_p);
 
   foreach_ID_ref_fn(user_data, (reinterpret_cast<UndoRefID *>(&us->scene_ref)));
+  for (int i = 0; i < us->scene_data.num_sketch_refs; i++) {
+    foreach_ID_ref_fn(user_data, &us->scene_data.sketch_refs[i].id);
+  }
   for (uint i = 0; i < us->elems_len; i++) {
     MeshUndoStep_Elem *elem = &us->elems[i];
     foreach_ID_ref_fn(user_data, (reinterpret_cast<UndoRefID *>(&elem->obedit_ref)));
