@@ -33,8 +33,9 @@ inline float edge_factor_calc(const float3 &a, const float3 &b)
 {
   const float cosine = math::dot(a, b);
 
-  /* Re-scale to the slider range. */
-  float fac = (200 * (cosine - 1.0f)) + 1.0f;
+  /* Map face angles from 0 to 45 degrees to the slider range. Keep sharper edges visible. */
+  constexpr float cos_limit = 0.70710678f;
+  float fac = (cosine - cos_limit) / (1.0f - cos_limit);
   CLAMP(fac, 0.0f, 1.0f);
   /* 1.0 is a reserved value to force hide the wire. */
   constexpr float factor = 254.0f / 255.0f;

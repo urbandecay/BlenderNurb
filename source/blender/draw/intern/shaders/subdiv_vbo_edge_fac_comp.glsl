@@ -20,8 +20,9 @@ float loop_edge_factor_get(float3 fa_no, float3 fb_no)
 {
   float cosine = dot(fa_no, fb_no);
 
-  /* Re-scale to the slider range. */
-  float fac = (200 * (cosine - 1.0f)) + 1.0f;
+  /* Map face angles from 0 to 45 degrees to the slider range. Keep sharper edges visible. */
+  const float cos_limit = 0.70710678f;
+  float fac = (cosine - cos_limit) / (1.0f - cos_limit);
 
   /* The maximum value (255) is unreachable through the UI. */
   return clamp(fac, 0.0f, 1.0f) * (254.0f / 255.0f);
