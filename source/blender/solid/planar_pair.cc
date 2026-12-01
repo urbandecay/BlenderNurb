@@ -322,6 +322,19 @@ void reconcile_spline_crossings_on_planar_rims(const Model &source,
       }
     }
   }
+  const auto plain_line_hit = [](const EdgeIntersectionParameter &hit) {
+    return !hit.tangent_quadric && !hit.rounded_line_point && !hit.crossing_line &&
+           !hit.rounded_line_spline && !hit.rounded_line_conic && !hit.rounded_spline_root;
+  };
+  const auto witnessed_line_hit = [](const EdgeIntersectionParameter &hit) {
+    return hit.rounded_line_point && hit.rounded_line_spline && !hit.crossing_line &&
+           !hit.tangent_quadric && !hit.rounded_line_conic && !hit.rounded_spline_root;
+  };
+  const auto plane_contains_rim = [&](Id plane_id, const Curve &line, const Edge &rim) {
+    const Surface &plane = *surfaces.at(plane_id);
+    return detail::exact::line_plane_sign(plane, line, rim.start) == 0 &&
+           detail::exact::line_plane_sign(plane, line, rim.end) == 0;
+  };
   for (const auto &[key, group] : reports) {
     visit();
     if (group.size() != 2 || group[0].plane == group[1].plane) {
@@ -330,10 +343,16 @@ void reconcile_spline_crossings_on_planar_rims(const Model &source,
     const auto &a = group[0], &b = group[1];
     const auto &hit_a = events[a.index].attachments.front();
     const auto &hit_b = events[b.index].attachments.front();
-    if (hit_a.tangent_quadric || hit_b.tangent_quadric ||
-        hit_a.rounded_line_point == hit_b.rounded_line_point || hit_a.rounded_line_spline ||
-        hit_b.rounded_line_spline || hit_a.rounded_line_conic || hit_b.rounded_line_conic ||
-        hit_a.rounded_spline_root || hit_b.rounded_spline_root)
+    if (hit_a.rounded_line_point == hit_b.rounded_line_point) {
+      continue;
+    }
+    const auto &plain_hit = hit_a.rounded_line_point ? hit_b : hit_a;
+    const auto &anchor_hit = hit_a.rounded_line_point ? hit_a : hit_b;
+    const bool has_witness = witnessed_line_hit(anchor_hit);
+    if (!plain_line_hit(plain_hit) ||
+        (!has_witness && (anchor_hit.tangent_quadric || anchor_hit.crossing_line ||
+                          anchor_hit.rounded_line_spline || anchor_hit.rounded_line_conic ||
+                          anchor_hit.rounded_spline_root)))
     {
       continue;
     }
@@ -354,10 +373,16 @@ void reconcile_spline_crossings_on_planar_rims(const Model &source,
     }
     auto &ordinary = events[hit_a.rounded_line_point ? b.index : a.index];
     const auto &anchor = events[hit_a.rounded_line_point ? a.index : b.index];
+    // A spline witness can reconstruct the line point more accurately than
+    // evaluating its rounded parameter. The two world positions can differ
+    // even though both reports reach the same exact point in the spline chart.
+    const bool proved_anchor = has_witness ?
+        plane_contains_rim(a.plane, line, rim) && plane_contains_rim(b.plane, line, rim) :
+        detail::rounded_line_point_parameter(line, rim, anchor.position, tolerance) ==
+            anchor_hit.parameter;
     if (ordinary.position != evaluate(line, ordinary.attachments.front().parameter) ||
         length(ordinary.position - anchor.position) > tolerance / 16 ||
-        detail::rounded_line_point_parameter(line, rim, anchor.position, tolerance) !=
-            anchor.attachments.front().parameter)
+        !proved_anchor)
     {
       continue;
     }
@@ -384,14 +409,6 @@ void reconcile_spline_crossings_on_planar_rims(const Model &source,
       continue;
     }
     auto &a = events[group[0].first.index], &b = events[group[1].first.index];
-    const auto plain_line_hit = [](const EdgeIntersectionParameter &hit) {
-      return !hit.tangent_quadric && !hit.rounded_line_point && !hit.crossing_line &&
-             !hit.rounded_line_spline && !hit.rounded_line_conic && !hit.rounded_spline_root;
-    };
-    const auto witnessed_line_hit = [](const EdgeIntersectionParameter &hit) {
-      return hit.rounded_line_point && hit.rounded_line_spline && !hit.crossing_line &&
-             !hit.tangent_quadric && !hit.rounded_line_conic && !hit.rounded_spline_root;
-    };
     const auto &ah = a.attachments.front(), &bh = b.attachments.front();
     const bool has_witness = (witnessed_line_hit(ah) && plain_line_hit(bh)) ||
                              (witnessed_line_hit(bh) && plain_line_hit(ah));
@@ -401,17 +418,18 @@ void reconcile_spline_crossings_on_planar_rims(const Model &source,
       continue;
     }
     const auto [low, high] = std::minmax(ah.parameter, bh.parameter);
-    if ((low == high) != has_witness ||
-        std::nextafter(std::nextafter(low, INFINITY), INFINITY) < high)
+    // The rounded witness and the ordinary line evaluation can store
+    // adjacent parameters for the same root, even at the same world point.
+    const double adjacent = std::nextafter(low, INFINITY);
+    if (has_witness ? high > adjacent :
+                      low == high || high > std::nextafter(adjacent, INFINITY))
     {
       continue;
     }
     const Edge &rim = *edges.at(std::get<0>(key));
     const Curve &line = *curves.at(rim.curve);
     if (has_witness && !std::ranges::all_of(group, [&](const auto &entry) {
-          const Surface &plane = *surfaces.at(entry.first.plane);
-          return detail::exact::line_plane_sign(plane, line, rim.start) == 0 &&
-                 detail::exact::line_plane_sign(plane, line, rim.end) == 0;
+          return plane_contains_rim(entry.first.plane, line, rim);
         }))
     {
       continue;
