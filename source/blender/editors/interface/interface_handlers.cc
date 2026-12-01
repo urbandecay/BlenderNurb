@@ -12953,6 +12953,38 @@ static bool can_activate_other_menu(Button *but, Button *but_other, const wmEven
   return (event->mval[0] < int(left) || event->mval[0] > int(right));
 }
 
+static bool tool_popover_close_for_navigation(const bContext *C,
+                                              const PopupBlockHandle &menu,
+                                              const wmEvent &event)
+{
+  const bool wheel_or_button = (event.type == MIDDLEMOUSE || ISMOUSE_WHEEL(event.type)) &&
+                               ELEM(event.val, KM_PRESS, KM_DBL_CLICK);
+  if (!wheel_or_button && !ELEM(event.type, MOUSEPAN, MOUSEZOOM, MOUSEROTATE, MOUSESMARTZOOM)) {
+    return false;
+  }
+
+  ARegion *region = menu.region;
+  const Block *block = static_cast<const Block *>(region->runtime->uiblocks.first);
+  if (!(block->flag & BLOCK_POPOVER) || menu.is_grab || menu.mmb_panning) {
+    return false;
+  }
+  const Button *but = region_find_active_but(region);
+  if (but && button_modal_state(but->active->state)) {
+    return false;
+  }
+
+  int x = event.xy[0];
+  int y = event.xy[1];
+  window_to_block(region, block, &x, &y);
+  if (BLI_rctf_isect_pt(&block->rect, x, y)) {
+    return false;
+  }
+
+  const ScrArea *area = BKE_screen_find_area_xy(CTX_wm_screen(C), SPACE_VIEW3D, event.xy);
+  const ARegion *target = ED_area_find_region_xy_visual(area, RGN_TYPE_ANY, event.xy);
+  return target && target->regiontype == RGN_TYPE_WINDOW;
+}
+
 /* handle buttons at the window level, modal, for example while
  * number sliding, text editing, or when a menu block is open */
 static int handler_region_menu(bContext *C, const wmEvent *event, void * /*userdata*/)
@@ -12960,6 +12992,7 @@ static int handler_region_menu(bContext *C, const wmEvent *event, void * /*userd
   ARegion *region_popup = CTX_wm_region_popup(C);
   ARegion *region = region_popup ? region_popup : CTX_wm_region(C);
   int retval = WM_UI_HANDLER_CONTINUE;
+  bool pass_through = false;
 
   Button *but = region_find_active_but(region);
 
@@ -12970,7 +13003,14 @@ static int handler_region_menu(bContext *C, const wmEvent *event, void * /*userd
     /* handle activated button events */
     HandleButtonData *data = but->active;
 
-    if ((data->state == BUTTON_STATE_MENU_OPEN) &&
+    if (data->state == BUTTON_STATE_MENU_OPEN && region->regiontype == RGN_TYPE_TOOL_HEADER &&
+        data->menu && tool_popover_close_for_navigation(C, *data->menu, *event))
+    {
+      data->menu->menuretval = RETURN_OUT;
+      handle_button_return_submenu(C, event, but);
+      pass_through = true;
+    }
+    else if ((data->state == BUTTON_STATE_MENU_OPEN) &&
         /* Make sure this popup isn't dragging a button.
          * can happen with popovers (see #67882). */
         (region_find_active_but(data->menu->region) == nullptr) &&
@@ -13036,10 +13076,8 @@ static int handler_region_menu(bContext *C, const wmEvent *event, void * /*userd
 
   /* Don't handle double-click events,
    * these will be converted into regular clicks which we handle. */
-  if (retval == WM_UI_HANDLER_CONTINUE) {
-    if (event->val == KM_DBL_CLICK) {
-      return WM_UI_HANDLER_CONTINUE;
-    }
+  if (pass_through || (retval == WM_UI_HANDLER_CONTINUE && event->val == KM_DBL_CLICK)) {
+    return WM_UI_HANDLER_CONTINUE;
   }
 
   /* we block all events, this is modal interaction */

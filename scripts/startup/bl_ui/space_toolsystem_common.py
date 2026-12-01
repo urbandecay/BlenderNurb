@@ -107,6 +107,8 @@ ToolDef = namedtuple(
         "data_block",
         # Optional primary operator (for introspection only).
         "operator",
+        # Optional action when this tool is selected.
+        "on_activate",
         # Optional draw settings (operator options, tool_settings).
         "draw_settings",
         # Optional draw cursor.
@@ -135,6 +137,7 @@ def from_dict(kw_args):
         "brush_type": None,
         "data_block": None,
         "operator": None,
+        "on_activate": None,
         "draw_settings": None,
         "draw_cursor": None,
     }
@@ -1132,6 +1135,9 @@ def _activate_by_item(context, space_type, item, index, *, as_fallback=False):
         else:
             handle = WindowManager.draw_cursor_add(handle_fn, (context, item, tool), space_type, 'WINDOW')
         handle_map[(space_type, view_type)] = handle
+
+    if not as_fallback and item.on_activate is not None:
+        item.on_activate(context, tool)
 
 
 _activate_by_item._cursor_draw_handle = {}

@@ -62,6 +62,7 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_duplicate);
   WM_operatortype_append(MESH_OT_remove_doubles);
   WM_operatortype_append(MESH_OT_spin);
+  WM_operatortype_append(MESH_OT_extrude_along_path);
   WM_operatortype_append(MESH_OT_screw);
 
   WM_operatortype_append(MESH_OT_extrude_region);

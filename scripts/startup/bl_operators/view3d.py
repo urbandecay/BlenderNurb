@@ -304,6 +304,23 @@ class VIEW3D_OT_edit_mesh_extrude_cursor(Operator):
         return self.execute(context)
 
 
+class VIEW3D_OT_edit_mesh_extrude_along_path(Operator):
+    """Activate the Extrude Along Path tool to sweep the selected profile"""
+    bl_label = "Extrude Along Path"
+    bl_idname = "view3d.edit_mesh_extrude_along_path"
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            context.mode == 'EDIT_MESH' and
+            context.space_data and context.space_data.type == 'VIEW_3D' and
+            not context.edit_object.data.is_solid_model
+        )
+
+    def execute(self, _context):
+        return bpy.ops.wm.tool_set_by_id(name="builtin.extrude_along_path")
+
+
 class VIEW3D_OT_transform_gizmo_set(Operator):
     """Set the current transform gizmo"""
     bl_label = "Transform Gizmo Set"
@@ -383,6 +400,7 @@ classes = (
     VIEW3D_OT_edit_mesh_extrude_shrink_fatten,
     VIEW3D_OT_edit_mesh_extrude_manifold_normal,
     VIEW3D_OT_edit_mesh_extrude_cursor,
+    VIEW3D_OT_edit_mesh_extrude_along_path,
     VIEW3D_OT_transform_gizmo_set,
     VIEW3D_FH_camera_background_image,
     VIEW3D_FH_vdb_volume,

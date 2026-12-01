@@ -158,6 +158,10 @@ void MESH_OT_extrude_edges_indiv(wmOperatorType *ot);
 void MESH_OT_extrude_faces_indiv(wmOperatorType *ot);
 void MESH_OT_dupli_extrude_cursor(wmOperatorType *ot);
 
+/* *** `editmesh_extrude_path.cc` *** */
+
+void MESH_OT_extrude_along_path(wmOperatorType *ot);
+
 /* *** `editmesh_extrude_screw.cc` *** */
 
 void MESH_OT_screw(wmOperatorType *ot);
@@ -291,6 +295,8 @@ void MESH_OT_mark_sharp(wmOperatorType *ot);
 void MESH_OT_flip_normals(wmOperatorType *ot);
 void MESH_OT_solidify(wmOperatorType *ot);
 void MESH_OT_separate(wmOperatorType *ot);
+/** Separate the active edit object's selection into an unselected object in the current undo step. */
+bool edbm_separate_selected_active(bContext *C);
 void MESH_OT_fill(wmOperatorType *ot);
 void MESH_OT_fill_grid(wmOperatorType *ot);
 void MESH_OT_fill_holes(wmOperatorType *ot);

@@ -591,6 +591,45 @@ class _defs_view3d_add:
 class _defs_edit_mesh:
 
     @ToolDef.from_fn
+    def extrude_along_path():
+        operator = "mesh.extrude_along_path"
+
+        def on_activate(context, _tool):
+            area = context.area
+            window = context.window
+            if area is None or area.type != 'VIEW_3D' or window is None:
+                return
+            area.spaces.active.show_region_tool_header = True
+            if any(op.bl_idname == "MESH_OT_extrude_along_path" for op in window.modal_operators):
+                return
+            region = next((region for region in area.regions if region.type == 'WINDOW'), None)
+            if region is not None:
+                with context.temp_override(region=region):
+                    if bpy.ops.mesh.extrude_along_path.poll() and context.edit_object.data.total_vert_sel:
+                        bpy.ops.mesh.extrude_along_path('INVOKE_DEFAULT', from_tool=True)
+
+        def draw_settings(context, layout, tool, *, extra=False):
+            props = tool.operator_properties(operator)
+            if not extra:
+                layout.row(align=True).prop(props, "output", expand=True)
+                if context.region.type == 'TOOL_HEADER':
+                    layout.popover("TOPBAR_PT_tool_settings_extra", text="", icon='PREFERENCES')
+                    return
+            for name in ("use_rake", "use_fan", "flip_normals", "separate", "delete_path"):
+                layout.prop(props, name)
+
+        return dict(
+            idname="builtin.extrude_along_path",
+            label="Extrude Along Path",
+            icon="ops.mesh.extrude_region_move",
+            cursor='CROSSHAIR',
+            operator=operator,
+            on_activate=on_activate,
+            keymap=(),
+            draw_settings=draw_settings,
+        )
+
+    @ToolDef.from_fn
     def rip_region():
         def draw_settings(_context, layout, tool):
             props = tool.operator_properties("mesh.rip_move")
@@ -3230,6 +3269,7 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
             None,
             *_tools_mesh_sketch,
             *_tools_mesh_sketch_extra,
+            _defs_edit_mesh.extrude_along_path,
             None,
             _defs_edit_mesh.inset,
             _defs_edit_mesh.bevel,

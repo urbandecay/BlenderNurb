@@ -4198,8 +4198,12 @@ enum {
 };
 
 /** TODO: Use #mesh_separate_arrays since it's more efficient. */
-static Base *mesh_separate_tagged(
-    Main *bmain, Scene *scene, ViewLayer *view_layer, Base *base_old, BMesh *bm_old)
+static Base *mesh_separate_tagged(Main *bmain,
+                                  Scene *scene,
+                                  ViewLayer *view_layer,
+                                  Base *base_old,
+                                  BMesh *bm_old,
+                                  const bool select_new = true)
 {
   Object *obedit = base_old->object;
   BMeshCreateParams create_params{};
@@ -4230,7 +4234,7 @@ static Base *mesh_separate_tagged(
                                    *BKE_object_material_len_p(obedit),
                                    false);
 
-  ed::object::base_select(base_new, ed::object::BA_SELECT);
+  ed::object::base_select(base_new, select_new ? ed::object::BA_SELECT : ed::object::BA_DESELECT);
 
   BMO_op_callf(bm_old,
                (BMO_FLAG_DEFAULTS & ~BMO_FLAG_RESPECT_HIDE),
@@ -4255,6 +4259,9 @@ static Base *mesh_separate_tagged(
     BM_mesh_normals_update(bm_new);
   }
 
+  if (!select_new) {
+    BM_mesh_elem_hflag_disable_all(bm_new, BM_VERT | BM_EDGE | BM_FACE, BM_ELEM_SELECT, false);
+  }
   BMeshToMeshParams to_mesh_params{};
   BM_mesh_bm_to_me(bmain, bm_new, id_cast<Mesh *>(base_new->object->data), &to_mesh_params);
 
@@ -4331,8 +4338,12 @@ static Base *mesh_separate_arrays(Main *bmain,
   return base_new;
 }
 
-static bool mesh_separate_selected(
-    Main *bmain, Scene *scene, ViewLayer *view_layer, Base *base_old, BMesh *bm_old)
+static bool mesh_separate_selected(Main *bmain,
+                                   Scene *scene,
+                                   ViewLayer *view_layer,
+                                   Base *base_old,
+                                   BMesh *bm_old,
+                                   const bool select_new = true)
 {
   BM_custom_loop_normals_to_vector_layer(bm_old);
 
@@ -4343,11 +4354,32 @@ static bool mesh_separate_selected(
   BM_mesh_elem_hflag_enable_test(
       bm_old, BM_FACE | BM_EDGE | BM_VERT, BM_ELEM_TAG, true, false, BM_ELEM_SELECT);
 
-  Base *base_new = mesh_separate_tagged(bmain, scene, view_layer, base_old, bm_old);
+  Base *base_new = mesh_separate_tagged(bmain, scene, view_layer, base_old, bm_old, select_new);
 
   BM_custom_loop_normals_from_vector_layer(bm_old, false);
 
   return (base_new != nullptr);
+}
+
+bool edbm_separate_selected_active(bContext *C)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  Base *base = BKE_view_layer_active_base_get(view_layer);
+  if (base == nullptr || base->object != CTX_data_edit_object(C)) {
+    return false;
+  }
+  if (!mesh_separate_selected(
+          bmain, scene, view_layer, base, BKE_editmesh_from_object(base->object)->bm, false))
+  {
+    return false;
+  }
+  DEG_relations_tag_update(bmain);
+  WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, nullptr);
+  ED_outliner_select_sync_from_object_tag(C);
+  return true;
 }
 
 /**
