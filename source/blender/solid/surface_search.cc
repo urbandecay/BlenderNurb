@@ -823,25 +823,36 @@ static std::optional<std::vector<CurveSurfaceRootBounds>> collect_trim_surface_r
     }
     return found != chart_bounds.end() && found->second ? &*found->second : nullptr;
   };
-  const bool line_on_spline = !owner && !projection_plane && curve.kind == CurveKind::Line &&
-                              target.kind == SurfaceKind::BSpline &&
-                              !surface.continue_boundary_spans;
-  const auto outside_line = [&](const std::array<double, 2> &parameters,
-                                const SurfaceDomain &chart,
-                                int depth) {
-    if (!line_on_spline || depth < 3) {
+  const bool use_world_bounds = !owner && target.kind == SurfaceKind::BSpline &&
+                                !surface.continue_boundary_spans &&
+                                (curve.kind == CurveKind::Line || projection_plane);
+  std::map<std::array<double, 2>, std::optional<SurfaceBounds>> curve_bounds;
+  const auto outside_curve = [&](const std::array<double, 2> &parameters,
+                                 const SurfaceDomain &chart,
+                                 int depth) {
+    if (!use_world_bounds || depth < 3) {
       return false;
     }
-    // Repeated subdivisions of the line often share a chart cell. Reject
-    // disjoint world bounds before evaluating the surface derivatives again.
     const SurfaceBounds *surface_bounds = bounds_for_chart(chart);
-    const auto line_bounds = bound_curve(curve, parameters[0], parameters[1]);
-    if (!surface_bounds || !line_bounds) {
+    if (!surface_bounds) {
       return false;
     }
+    auto found = curve_bounds.find(parameters);
+    constexpr size_t max_cached_curve_bounds = 4096;
+    if (found == curve_bounds.end() && curve_bounds.size() < max_cached_curve_bounds) {
+      found = curve_bounds.try_emplace(parameters, bound_curve(curve, parameters[0], parameters[1]))
+                  .first;
+    }
+    if (found == curve_bounds.end() || !found->second) {
+      return false;
+    }
+    const SurfaceBounds &bounds = *found->second;
+    /* The planar lift alters only the omitted coordinate. A disjoint bound in
+     * either preserved coordinate excludes the whole family before derivative proof. */
     for (int axis = 0; axis < 3; ++axis) {
-      if (line_bounds->min[axis] > surface_bounds->max[axis] ||
-          line_bounds->max[axis] < surface_bounds->min[axis])
+      if (axis != dropped_axis &&
+          (bounds.min[axis] > surface_bounds->max[axis] ||
+           bounds.max[axis] < surface_bounds->min[axis]))
       {
         return true;
       }
@@ -1155,7 +1166,7 @@ static std::optional<std::vector<CurveSurfaceRootBounds>> collect_trim_surface_r
     auto patch = surface;
     patch.domain = cell.box[1];
     const std::array parameters{cell.box[0].min[0], cell.box[0].max[0]};
-    if (outside_line(parameters, cell.box[1], cell.depth)) {
+    if (outside_curve(parameters, cell.box[1], cell.depth)) {
       continue;
     }
     const auto bound = projection_plane ?

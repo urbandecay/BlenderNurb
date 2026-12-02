@@ -17,7 +17,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numbers>
 #include <numeric>
@@ -38,10 +40,50 @@ struct I {
   I(long double value) : lo(value), hi(value) {}
   I(long double a, long double b) : lo(a), hi(b) {}
 };
+
+/** Round outward by exactly one representable value. For normal x87 values, step the
+ * significand directly to avoid a libm call on every interval operation. */
+static long double outward_step(long double value, const bool up)
+{
+#if defined(__x86_64__) && LDBL_MANT_DIG == 64 && LDBL_MAX_EXP == 16384 && \
+    defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  uint64_t mantissa;
+  uint16_t sign_exponent;
+  std::memcpy(&mantissa, &value, sizeof(mantissa));
+  std::memcpy(&sign_exponent, reinterpret_cast<const char *>(&value) + sizeof(mantissa),
+              sizeof(sign_exponent));
+  const unsigned exponent = sign_exponent & 0x7fff;
+  constexpr uint64_t integer_bit = uint64_t(1) << 63;
+  if (exponent > 1 && exponent < 0x7ffe && (mantissa & integer_bit)) {
+    const bool negative = (sign_exponent >> 15) != 0;
+    if (up != negative) {
+      ++mantissa;
+      if (!mantissa) {
+        mantissa = integer_bit;
+        ++sign_exponent;
+      }
+    }
+    else if (mantissa == integer_bit) {
+      mantissa = UINT64_MAX;
+      --sign_exponent;
+    }
+    else {
+      --mantissa;
+    }
+    std::memcpy(&value, &mantissa, sizeof(mantissa));
+    std::memcpy(reinterpret_cast<char *>(&value) + sizeof(mantissa), &sign_exponent,
+                sizeof(sign_exponent));
+    return value;
+  }
+#endif
+  return std::nextafter(value, up ? infinity : -infinity);
+}
+
 I outward(long double a, long double b)
 {
   if (std::isnan(a) || std::isnan(b)) throw Unresolved{};
-  return {std::nextafter(a,-infinity),std::nextafter(b,infinity)};
+  return {outward_step(a, false), outward_step(b, true)};
 }
 bool zero(I a) { return a.lo == 0 && a.hi == 0; }
 I operator+(I a, I b)
@@ -282,6 +324,22 @@ HomogeneousJet de_boor_jet(std::span<HomogeneousJet> values,
           const I difference = right.c[order] - left.c[order];
           if (zero(difference) && std::isfinite(fraction.lo) && std::isfinite(fraction.hi)) {
             blended.c[order] = left.c[order];
+          }
+          else if (0 <= fraction.lo && fraction.hi <= 1 && std::isfinite(difference.lo) &&
+                   std::isfinite(difference.hi) &&
+                   std::isfinite(left.c[order].lo) && std::isfinite(left.c[order].hi) &&
+                   std::isfinite(right.c[order].lo) && std::isfinite(right.c[order].hi))
+          {
+            // For a factor in [0,1], both endpoint coefficients are nonnegative.
+            // Its extremes come from interpolating the lower or upper control bounds.
+            const I a = left.c[order], b = right.c[order];
+            const long double lower_factor = b.lo < a.lo ? fraction.hi : fraction.lo;
+            const long double upper_factor = b.hi < a.hi ? fraction.lo : fraction.hi;
+            const auto lower_difference = outward_step(b.lo - a.lo, false);
+            const auto upper_difference = outward_step(b.hi - a.hi, true);
+            blended.c[order] = {
+                outward_step(a.lo + outward_step(lower_factor * lower_difference, false), false),
+                outward_step(a.hi + outward_step(upper_factor * upper_difference, true), true)};
           }
           else {
             const I centered = left.c[order] + difference * fraction;

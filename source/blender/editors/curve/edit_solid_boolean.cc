@@ -7,6 +7,7 @@
 #include "ED_solid.hh"
 #include "SOL_boolean.hh"
 #include "SOL_classify.hh"
+#include "SOL_parameter_curves.hh"
 #include "SOL_parametric.hh"
 #include "SOL_sheet_split.hh"
 #include "SOL_boolean_replay.hh"
@@ -1998,6 +1999,14 @@ static wmOperatorStatus solid_boolean_exec(bContext *C, wmOperator *op)
   const bool preserve_source_faces = source_mesh.totcol > 1 ||
       CustomData_has_layer(&source_mesh.runtime->edit_mesh->bm->ldata, CD_PROP_FLOAT2);
   const int boolean_solver = section ? 3 : RNA_enum_get(op->ptr, "solver");
+  std::optional<solid::detail::ScopedParameterCurveProofs> parameter_proofs;
+  if (boolean_solver == 3) {
+    /* Operand checks, native solving and publication can reuse proofs for the same trims. */
+    parameter_proofs.emplace();
+    if (source.validation && source.validation->matches(source.model)) {
+      parameter_proofs->reuse_verified_spline_trims(*source.validation);
+    }
+  }
   const bool allow_sheet_operands = section || (boolean_solver == 3 && requested_mode == 3);
   const auto validate_body = boolean_solver == 3 ? solid::validate_source_body :
                                                    solid::validate_body;

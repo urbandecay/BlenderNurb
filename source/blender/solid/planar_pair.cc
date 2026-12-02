@@ -2669,11 +2669,12 @@ struct IndependentSplinePair {
   size_t chart_visits = 0;
 };
 
-std::vector<std::optional<IndependentSplinePair>> collect_independent_spline_pairs(
+std::vector<std::optional<IndependentSplinePair>> collect_spline_pairs_in_parallel(
     const Model &source,
     std::span<const PlanarQuadricFacePair> pairs,
     const PlanarQuadricBatchOptions &options,
-    const detail::SplinePlanePairCache &plane_cache) try
+    const detail::SplinePlanePairCache &plane_cache,
+    const std::map<Id, std::set<Id>> *coplanar_edges = nullptr) try
 {
   const size_t count = pairs.size();
   const size_t workers = std::min<size_t>({4, count, std::thread::hardware_concurrency()});
@@ -2712,6 +2713,7 @@ std::vector<std::optional<IndependentSplinePair>> collect_independent_spline_pai
   const auto collect = [&]() {
     try {
       const detail::ScopedParameterCurveProofs parameter_proofs;
+      const detail::ScopedSplineFaceTrims face_trims(source);
       while (!failed.load(std::memory_order_relaxed)) {
         const size_t index = next.fetch_add(1, std::memory_order_relaxed);
         if (index >= count) {
@@ -2721,10 +2723,19 @@ std::vector<std::optional<IndependentSplinePair>> collect_independent_spline_pai
         size_t work = chart_limit;
         try {
           // Each speculative pair has its own budget, independent of worker order.
-          const detail::ScopedSplineFaceTrims face_trims(source);
-          auto section = detail::collect_spline_spline_face_cuts(
-              source, {pair.plane_face, pair.quadric_face}, pair.charts, discovery,
-              map_limit, cut_limit, work, segment_limit, &plane_cache);
+          auto section = [&]() {
+            if (!coplanar_edges) {
+              return detail::collect_spline_spline_face_cuts(
+                  source, {pair.plane_face, pair.quadric_face}, pair.charts, discovery,
+                  map_limit, cut_limit, work, segment_limit, &plane_cache);
+            }
+            const auto edges = coplanar_edges->find(pair.plane_face);
+            return detail::collect_spline_plane_face_cuts(
+                source, pair.quadric_face, pair.plane_face, pair.charts[1], discovery, map_limit,
+                cut_limit, &work, segment_limit,
+                edges == coplanar_edges->end() ? nullptr : &edges->second,
+                std::ranges::binary_search(options.planar_contact_projections, pair.plane_face));
+          }();
           if (work <= chart_limit && section.events.size() <= discovery.max_events &&
               section.cuts.size() <= cut_limit && section.verification_visits <= map_limit &&
               section.fitted_segments <= segment_limit &&
@@ -2883,6 +2894,9 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
   };
   std::vector<std::optional<IndependentSplinePair>> parallel_sections;
   size_t parallel_start = 0, parallel_until = 0;
+  std::vector<size_t> planar_pair_indices;
+  std::vector<std::optional<IndependentSplinePair>> planar_sections;
+  size_t planar_batch_end = 0;
   const auto spline_face = [&](Id id) {
     const Face *boundary = face(source, id);
     const Surface *support = boundary ? surface(source, boundary->surface) : nullptr;
@@ -2967,6 +2981,36 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
       mapped.junction_visits = allowance - proof_work;
       remaining.discovery.max_junction_visits -= mapped.junction_visits;
       if (!on_completed_rims) {
+        const auto parallel_budget = [&]() {
+          auto budget = options;
+          budget.discovery = remaining.discovery;
+          budget.discovery.max_events -= events.size();
+          budget.max_cuts -= cuts.size();
+          budget.max_map_visits = remaining.max_map_visits;
+          budget.max_map_segments -= segments;
+          budget.max_surface_box_visits = regular_chart_work;
+          return budget;
+        };
+        const auto take_parallel_section = [&](std::optional<IndependentSplinePair> &prepared)
+            -> std::optional<detail::SplinePlaneFaceCuts> {
+          if (!prepared || prepared->chart_visits > regular_chart_work) {
+            return {};
+          }
+          auto &section = prepared->section;
+          if (section.events.size() > options.discovery.max_events - events.size() ||
+              section.cuts.size() > cut_limit ||
+              section.verification_visits > remaining.max_map_visits ||
+              section.fitted_segments > remaining.max_map_segments ||
+              section.junction_visits > remaining.discovery.max_junction_visits ||
+              section.spline_visits > remaining.discovery.max_spline_visits ||
+              section.spline_coefficient_updates > remaining.discovery.max_spline_coefficient_updates)
+          {
+            return {};
+          }
+          *used_parallel_collection = true;
+          regular_chart_work -= prepared->chart_visits;
+          return std::move(section);
+        };
         auto section = [&]() {
           if (spline_pair) {
             if constexpr (std::is_same_v<Pair, PlanarQuadricFacePair>) {
@@ -2982,35 +3026,14 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
                                      pending.begin();
                 parallel_start = index;
                 parallel_until = index + count;
-                auto budget = options;
-                budget.discovery = remaining.discovery;
-                budget.discovery.max_events -= events.size();
-                budget.max_cuts -= cuts.size();
-                budget.max_map_visits = remaining.max_map_visits;
-                budget.max_map_segments -= segments;
-                budget.max_surface_box_visits = regular_chart_work;
-                parallel_sections = collect_independent_spline_pairs(
-                    source, pending.first(count), budget, plane_cache);
+                parallel_sections = collect_spline_pairs_in_parallel(
+                    source, pending.first(count), parallel_budget(), plane_cache);
               }
               if (used_parallel_collection && index >= parallel_start &&
                   index - parallel_start < parallel_sections.size())
               {
-                auto &prepared = parallel_sections[index - parallel_start];
-                if (prepared && prepared->chart_visits <= regular_chart_work) {
-                  auto &section = prepared->section;
-                  if (section.events.size() <= options.discovery.max_events - events.size() &&
-                      section.cuts.size() <= cut_limit &&
-                      section.verification_visits <= remaining.max_map_visits &&
-                      section.fitted_segments <= remaining.max_map_segments &&
-                      section.junction_visits <= remaining.discovery.max_junction_visits &&
-                      section.spline_visits <= remaining.discovery.max_spline_visits &&
-                      section.spline_coefficient_updates <=
-                          remaining.discovery.max_spline_coefficient_updates)
-                  {
-                    *used_parallel_collection = true;
-                    regular_chart_work -= prepared->chart_visits;
-                    return std::move(section);
-                  }
+                if (auto prepared = take_parallel_section(parallel_sections[index - parallel_start])) {
+                  return std::move(*prepared);
                 }
               }
             }
@@ -3018,6 +3041,42 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
                 source, {pair.plane_face, curved_face(pair)}, pair.charts, remaining.discovery,
                 remaining.max_map_visits, cut_limit, regular_chart_work,
                 remaining.max_map_segments, &plane_cache);
+          }
+          if constexpr (std::is_same_v<Pair, PlanarQuadricFacePair>) {
+            if (used_parallel_collection) {
+              const size_t index = &pair - ordered.data();
+              if (index >= planar_batch_end) {
+                // The sorted coplanar prefix is complete. Candidate cuts can be discovered
+                // independently. An earlier accepted rim can still make a later pair redundant.
+                std::vector<Pair> requests;
+                planar_pair_indices.clear();
+                constexpr size_t batch_size = 24;
+                for (planar_batch_end = index;
+                     planar_batch_end < ordered.size() && requests.size() < batch_size;
+                     ++planar_batch_end)
+                {
+                  const auto &candidate = ordered[planar_batch_end];
+                  if (spline_face(curved_face(candidate)) &&
+                      surface(source, face(source, candidate.plane_face)->surface)->kind ==
+                          SurfaceKind::Plane)
+                  {
+                    requests.push_back(candidate);
+                    planar_pair_indices.push_back(planar_batch_end);
+                  }
+                }
+                planar_sections = collect_spline_pairs_in_parallel(
+                    source, requests, parallel_budget(), plane_cache, &coplanar_edges);
+              }
+              const auto found = std::ranges::lower_bound(planar_pair_indices, index);
+              if (found != planar_pair_indices.end() && *found == index && !planar_sections.empty())
+              {
+                if (auto prepared = take_parallel_section(
+                        planar_sections[found - planar_pair_indices.begin()]))
+                {
+                  return std::move(*prepared);
+                }
+              }
+            }
           }
           return detail::collect_spline_plane_face_cuts(
               source, curved_face(pair), pair.plane_face, pair.charts[1], remaining.discovery,
