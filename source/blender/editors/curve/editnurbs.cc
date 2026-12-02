@@ -16,6 +16,7 @@
 #include <cmath>
 #include <limits>
 
+#include "BLI_array.hh"
 #include "BLI_function_ref.hh"
 #include "BLI_listbase.h"
 #include "BLI_math_matrix.h"
@@ -406,10 +407,23 @@ static void project_face_triangles(const ViewContext &vc,
                                    FunctionRef<void(int64_t, float3, float3, float3)> callback,
                                    std::string &error)
 {
+  struct ProjectedPoint {
+    bool visited = false;
+    std::optional<float3> screen;
+  };
+  Array<ProjectedPoint> projected(preview.points_num());
+  const auto screen_position = [&](int index) -> const std::optional<float3> & {
+    ProjectedPoint &point = projected[index];
+    if (!point.visited) {
+      point.visited = true;
+      point.screen = project_position(vc, preview.position(index), error);
+    }
+    return point.screen;
+  };
   for (const auto &triangle : preview.triangles) {
-    const auto a = project_position(vc, preview.position(triangle.points.x), error);
-    const auto b = project_position(vc, preview.position(triangle.points.y), error);
-    const auto c = project_position(vc, preview.position(triangle.points.z), error);
+    const auto &a = screen_position(triangle.points.x);
+    const auto &b = screen_position(triangle.points.y);
+    const auto &c = screen_position(triangle.points.z);
     if (a && b && c) {
       callback(triangle.face_id, *a, *b, *c);
     }
@@ -474,6 +488,7 @@ std::optional<int64_t> topology_preview_face_under_cursor(
 
 /** Retain every source lease before resolving a click/linked hit. */
 static bool find_component(const ViewContext &vc,
+                           const SelectionDepth &depth,
                            const int mval[2],
                            const int distance,
                            Vector<SelectionTarget> &targets,
@@ -482,7 +497,6 @@ static bool find_component(const ViewContext &vc,
                            std::string &error)
 {
   using namespace bke::nurbs;
-  SelectionDepth depth(vc);
   if (depth.required && depth.depths == nullptr) {
     error = "NURBS component selection could not acquire viewport scene depth";
     return false;
@@ -521,11 +535,22 @@ static bool find_component(const ViewContext &vc,
     }
     targets.append({object, curve.editnurb->nurbs_edit->read_snapshot()});
     const auto &target = targets.last();
+    const auto &geometry = target.source.geometry();
     const auto mode = target.source.selection().mode;
+    const auto index = TopologyIndex::build(geometry, &error);
+    if (!index) {
+      return false;
+    }
+    const auto faces = face_patch_groups(geometry, *index);
+    const auto edges = mode == SelectionMode::Face ? EdgePatchGroups{} :
+                                                     edge_patch_groups(geometry, *index, faces);
     ED_view3d_init_mats_rv3d(object, vc.rv3d);
     ED_view3d_clipping_local(vc.rv3d, object->object_to_world().ptr());
     if (flag_is_set(mode, SelectionMode::Vertex)) {
-      for (const NurbsTopologyVertex &vertex : target.source.geometry().vertices) {
+      for (const NurbsTopologyVertex &vertex : geometry.vertices) {
+        if (edges.hidden_vertex(vertex.id)) {
+          continue;
+        }
         if (const auto point = project_position(vc, double3(vertex.position), error)) {
           const float2 delta = float2(point->x - mval[0], point->y - mval[1]);
           consider(
@@ -544,6 +569,9 @@ static bool find_component(const ViewContext &vc,
             vc,
             preview,
             [&](int64_t id, const float3 a, const float3 b) {
+              if (faces.seams.contains(id)) {
+                return;
+              }
               const float2 delta(b.x - a.x, b.y - a.y);
               const float length_squared = math::length_squared(delta);
               const float factor = length_squared == 0 ?
@@ -555,7 +583,7 @@ static bool find_component(const ViewContext &vc,
                                            1.0f);
               const float3 point = a + factor * (b - a);
               consider(object,
-                       {ElementDomain::Edge, id},
+                       {ElementDomain::Edge, edges.edge_id(id)},
                        point,
                        math::length_squared(float2(point.x - mval[0], point.y - mval[1])));
             },
@@ -583,12 +611,12 @@ static bool find_component(const ViewContext &vc,
 
 static std::optional<bool> select_control_point_pick(bContext *C,
                                                      const ViewContext &vc,
+                                                     const SelectionDepth &depth,
                                                      const int mval[2],
                                                      const int distance,
                                                      const SelectPick_Params &params)
 {
   using namespace bke::nurbs;
-  SelectionDepth depth(vc);
   if (depth.required && !depth.depths) {
     return std::nullopt;
   }
@@ -730,14 +758,15 @@ bool select_pick(bContext *C,
 {
   using namespace bke::nurbs;
   ViewContext vc = ED_view3d_viewcontext_init(C, CTX_data_ensure_evaluated_depsgraph(C));
-  if (const auto control_hit = select_control_point_pick(C, vc, mval, distance, params)) {
+  const SelectionDepth depth(vc);
+  if (const auto control_hit = select_control_point_pick(C, vc, depth, mval, distance, params)) {
     return *control_hit;
   }
   Vector<SelectionTarget> targets;
   Object *hit_object = nullptr;
   ElementRef hit{ElementDomain::Vertex, 0};
   std::string error;
-  if (!find_component(vc, mval, distance, targets, hit_object, hit, error)) {
+  if (!find_component(vc, depth, mval, distance, targets, hit_object, hit, error)) {
     BKE_report(CTX_wm_reports(C), RPT_ERROR, error.c_str());
     return false;
   }
@@ -1019,7 +1048,17 @@ bool select_box(const ViewContext &vc, const rcti &rect, const eSelectOp operati
     });
   }
   const SelectionTarget target{vc.obedit, curve.editnurb->nurbs_edit->read_snapshot()};
+  const auto &geometry = target.source.geometry();
   const auto mode = target.source.selection().mode;
+  std::string error;
+  const auto index = TopologyIndex::build(geometry, &error);
+  if (!index) {
+    WM_global_report(RPT_ERROR, error.c_str());
+    return false;
+  }
+  const auto faces = face_patch_groups(geometry, *index);
+  const auto edges = mode == SelectionMode::Face ? EdgePatchGroups{} :
+                                                   edge_patch_groups(geometry, *index, faces);
   SelectionDepth depth(vc);
   if (depth.required && depth.depths == nullptr) {
     WM_global_report(RPT_ERROR,
@@ -1029,11 +1068,13 @@ bool select_box(const ViewContext &vc, const rcti &rect, const eSelectOp operati
   ED_view3d_init_mats_rv3d(vc.obedit, vc.rv3d);
   ED_view3d_clipping_local(vc.rv3d, vc.obedit->object_to_world().ptr());
   Vector<ElementRef> hits;
-  std::string error;
   const rctf box{float(rect.xmin), float(rect.xmax), float(rect.ymin), float(rect.ymax)};
   auto inside = [&](const float3 &point) { return BLI_rctf_isect_pt(&box, point.x, point.y); };
   if (flag_is_set(mode, SelectionMode::Vertex)) {
-    for (const NurbsTopologyVertex &vertex : target.source.geometry().vertices) {
+    for (const NurbsTopologyVertex &vertex : geometry.vertices) {
+      if (edges.hidden_vertex(vertex.id)) {
+        continue;
+      }
       if (const auto point = project_position(vc, double3(vertex.position), error)) {
         if (inside(*point) && depth.visible(*point)) {
           hits.append({ElementDomain::Vertex, vertex.id});
@@ -1053,7 +1094,11 @@ bool select_box(const ViewContext &vc, const rcti &rect, const eSelectOp operati
       project_edge_segments(
           vc,
           preview,
-          [&](int64_t id, const float3 a, const float3 b) {
+          [&](int64_t segment, const float3 a, const float3 b) {
+            if (faces.seams.contains(segment)) {
+              return;
+            }
+            const int64_t id = edges.edge_id(segment);
             if (!inside(a) || !inside(b)) {
               not_fully_inside.add(id);
             }
@@ -1102,8 +1147,8 @@ bool select_box(const ViewContext &vc, const rcti &rect, const eSelectOp operati
     }
     if (flag_is_set(mode, SelectionMode::Face)) {
       if (depth.depths == nullptr) {
-        const auto centers = face_display_centers(target.source.geometry(), preview);
-        for (const NurbsTopologyFace &face : target.source.geometry().faces) {
+        const auto centers = face_display_centers(geometry, preview, faces);
+        for (const NurbsTopologyFace &face : geometry.faces) {
           if (const auto *center = centers.lookup_ptr(face.id)) {
             if (const auto point = project_position(vc, *center, error)) {
               if (inside(*point)) {
@@ -2803,7 +2848,8 @@ bool select_linked_pick(bContext *C, const int mval[2], const int distance, cons
   using namespace bke::nurbs;
   ElementRef hit{ElementDomain::Vertex, 0};
   std::string error;
-  if (!find_component(vc, mval, distance, targets, hit_object, hit, error)) {
+  const SelectionDepth depth(vc);
+  if (!find_component(vc, depth, mval, distance, targets, hit_object, hit, error)) {
     BKE_report(CTX_wm_reports(C), RPT_ERROR, error.c_str());
     return false;
   }

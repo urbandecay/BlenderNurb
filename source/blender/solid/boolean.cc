@@ -904,9 +904,37 @@ std::optional<SurfaceDomain> prepare_wall_spline_chart(Model &model,
     }
     const double first = use.reversed ? edge.end : edge.start;
     const double last = use.reversed ? edge.start : edge.end;
+    const Vec3 start_uv = corners[i];
+    const Vec3 end_uv = corners[(i + 1) % corners.size()];
     Curve map;
-    map.u = (corners[(i + 1) % corners.size()] - corners[i]) / (last - first);
-    map.origin = corners[i] - map.u * first;
+    map.u = (end_uv - start_uv) / (last - first);
+    map.origin = start_uv - map.u * first;
+    const auto exact_at_corner = [&](double parameter, Vec3 uv) {
+      for (int axis = 0; axis < 2; ++axis) {
+        if (detail::exact::product_sum_sign(
+                {{map.origin[axis]}, {map.u[axis], parameter}, {-uv[axis]}}) != 0)
+        {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (!exact_at_corner(first, start_uv) || !exact_at_corner(last, end_uv)) {
+      // Affine coefficients can round outside a clamped wall chart or make
+      // adjacent coedges disagree at a corner. Store the exact UV endpoints
+      // with the original edge parameters as the spline's knots.
+      const auto [low, high] = std::minmax(first, last);
+      auto bounded = bspline_curve({1,
+                                  {low, low, high, high},
+                                  {first < last ? start_uv : end_uv,
+                                   first < last ? end_uv : start_uv},
+                                  {1, 1}},
+                                  &error);
+      if (!bounded) {
+        return {};
+      }
+      map = std::move(*bounded);
+    }
     use.parameter_curve = std::make_shared<const Curve>(std::move(map));
   }
   lifted->id = model.next_id++;
@@ -2309,6 +2337,11 @@ static BooleanResult solve_boolean_bodies(
             options.collection.max_surface_box_visits, allowance);
       }
       if (has_spline_support) {
+        // A subdivided operand adds independent exact trim checks. Scale the
+        // shared allowance with the face count and cap the entire batch.
+        options.collection.discovery.max_junction_visits = std::max(
+            options.collection.discovery.max_junction_visits,
+            std::min(face_count, size_t(256)) * (10 * 1024));
         options.collection.max_map_segments =
             std::max(options.collection.max_map_segments,
                      std::min(face_count, PlanarQuadricBatchOptions::max_total_map_segments / 64) *

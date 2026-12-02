@@ -60,6 +60,11 @@ struct SurfacePreview {
 Map<int64_t, double3> face_display_centers(const NurbsGeometry &source,
                                            const SurfacePreview &preview);
 
+struct FacePatchGroups;
+Map<int64_t, double3> face_display_centers(const NurbsGeometry &source,
+                                          const SurfacePreview &preview,
+                                          const FacePatchGroups &groups);
+
 /** Numerical arc-length midpoint in world space. Integrates rational derivatives over knot
  * spans; independent of display sampling. Returns absent for degenerate/failed evaluations. */
 std::optional<double3> curve_length_midpoint(const NurbsCurveGeometry &curve,

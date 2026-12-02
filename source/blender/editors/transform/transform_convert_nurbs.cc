@@ -80,7 +80,7 @@ struct NurbsTransformData {
   std::optional<double3> custom_snap_source;
   std::shared_ptr<const nurbs::ObjectEvaluation> original_evaluation;
   nurbs::OwnedMesh original_display_mesh;
-  bool translation_preview_active = false;
+  bool transform_preview_active = false;
   bool opened_manifold_exit = false;
 
   explicit NurbsTransformData(nurbs::ReadSnapshot source)
@@ -199,8 +199,10 @@ static void create_trans_nurbs(bContext *C, TransInfo *t)
                                               !selection.faces.is_empty() ||
                                               data->vertices.size() ==
                                                   data->original.geometry().vertices.count();
-  if (!control_edit && (t->flag & T_MODAL) && t->mode == TFM_TRANSLATION &&
-      possible_component_translation)
+  const bool whole_model_rotation =
+      t->mode == TFM_ROTATION && data->vertices.size() == data->original.geometry().vertices.count();
+  if (!control_edit && (t->flag & T_MODAL) &&
+      ((t->mode == TFM_TRANSLATION && possible_component_translation) || whole_model_rotation))
   {
     /* Retain one independently owned original display for the complete drag. This can also
      * transport independently duplicated components while leaving the original surfaces fixed.
@@ -210,7 +212,7 @@ static void create_trans_nurbs(bContext *C, TransInfo *t)
     const Object *evaluated = DEG_get_evaluated(depsgraph, tc.obedit);
     const auto evaluation = evaluated->runtime->nurbs_evaluation;
     const Mesh *mesh = BKE_object_get_evaluated_mesh(evaluated);
-    if (evaluation && evaluation->result && !evaluation->result->is_translation_preview && mesh &&
+    if (evaluation && evaluation->result && !evaluation->result->is_transform_preview && mesh &&
         &evaluation->result->source.geometry() == &data->original.geometry())
     {
       data->original_evaluation = evaluation;
@@ -324,7 +326,7 @@ static bool restore_nurbs(TransInfo *t, TransDataContainer &tc, NurbsTransformDa
   data.changed = false;
   data.applied_offset = double3(0);
   data.applied_mode = TFM_DUMMY;
-  data.translation_preview_active = false;
+  data.transform_preview_active = false;
   return true;
 }
 
@@ -376,6 +378,7 @@ static void recalc_trans_nurbs(TransInfo *t)
     }
     std::string error;
     std::optional<nurbs::GeometryTransformResult> result;
+    std::optional<double4x4> rotation_preview;
     double3 local_offset(0);
     const double geometry_start = BLI_time_now_seconds();
     if (!data.control_points.is_empty()) {
@@ -483,8 +486,9 @@ static void recalc_trans_nurbs(TransInfo *t)
       if (whole_model_rotation) {
         /* One rigid transform over the whole topology does not need per-vertex support ownership
          * planning. Transform the referenced NURBS supports once, like the whole-model move path. */
+        rotation_preview = group_matrix(groups->first());
         result = nurbs::transform_all_vertices(data.original.geometry(),
-                                               group_matrix(groups->first()),
+                                               *rotation_preview,
                                                std::numeric_limits<double>::max(),
                                                &error);
       }
@@ -565,8 +569,8 @@ static void recalc_trans_nurbs(TransInfo *t)
     Curve &curve = *id_cast<Curve *>(tc->obedit->data);
     const double commit_start = BLI_time_now_seconds();
     bool committed = false;
-    bool translation_preview = false;
-    if (translation && !data.opened_manifold_exit && data.original_evaluation &&
+    bool transport_preview = false;
+    if ((translation || rotation_preview) && !data.opened_manifold_exit && data.original_evaluation &&
         nurbs::curve_preview_options(curve) == data.original_evaluation->options)
     {
       auto preview_edit = nurbs::EditData::create(std::move(candidate), &error);
@@ -576,20 +580,25 @@ static void recalc_trans_nurbs(TransInfo *t)
       }
       auto evaluation = std::make_shared<nurbs::ObjectEvaluation>();
       evaluation->options = data.original_evaluation->options;
-      evaluation->result = nurbs::translate_mesh_preview(preview_edit->read_snapshot(),
-                                                         *data.original_evaluation,
-                                                         *data.original_display_mesh,
-                                                         local_offset);
+      evaluation->result = rotation_preview ?
+          nurbs::rotate_mesh_preview(preview_edit->read_snapshot(),
+                                     *data.original_evaluation,
+                                     *data.original_display_mesh,
+                                     *rotation_preview) :
+          nurbs::translate_mesh_preview(preview_edit->read_snapshot(),
+                                        *data.original_evaluation,
+                                        *data.original_display_mesh,
+                                        local_offset);
       if (evaluation->result) {
         committed = ed::nurbs::edit_commit_evaluated(
             *t->bmain, curve, std::move(evaluation), data.current, &error);
-        translation_preview = true;
+        transport_preview = true;
       }
       else {
         candidate = preview_edit->read_snapshot().copy_for_edit();
       }
     }
-    if (!translation_preview) {
+    if (!transport_preview) {
       committed = ed::nurbs::edit_commit(
           *t->bmain, curve, std::move(candidate), data.current, &error);
     }
@@ -606,7 +615,7 @@ static void recalc_trans_nurbs(TransInfo *t)
     data.chart_error_bound = result->chart_error_bound;
     data.reparameterized_faces = result->reparameterized_faces;
     data.changed = true;
-    data.translation_preview_active = translation_preview;
+    data.transform_preview_active = transport_preview;
     NURBS_DEBUG_LOG(
               "transform update: %.3f ms total; geometry %.3f ms, validation %.3f ms, commit "
               "%.3f ms; mode %d, selected vertices %d, translation %d, offset "
@@ -855,7 +864,7 @@ static void after_trans_nurbs(bContext * /*C*/, TransInfo *t)
   }
   FOREACH_TRANS_DATA_CONTAINER (t, tc) {
     auto &data = *static_cast<NurbsTransformData *>(tc->custom.type.data);
-    if (data.translation_preview_active) {
+    if (data.transform_preview_active) {
       /* Confirmation publishes the exact source through the ordinary evaluation path. This
        * clears the temporary display before undo storage, mode changes or subsequent tools. */
       Curve &curve = *id_cast<Curve *>(tc->obedit->data);
@@ -864,14 +873,14 @@ static void after_trans_nurbs(bContext * /*C*/, TransInfo *t)
               *t->bmain, curve, data.current.copy_for_edit(), data.current, &error))
       {
         BKE_reportf(
-            t->reports, RPT_ERROR, "NURBS translation could not finalize: %s", error.c_str());
+            t->reports, RPT_ERROR, "NURBS transform could not finalize: %s", error.c_str());
         t->state = TRANS_CANCEL;
         restore_nurbs(t, *tc, data);
         return;
       }
       data.current = curve.editnurb->nurbs_edit->read_snapshot();
-      data.translation_preview_active = false;
-      NURBS_DEBUG_LOG("translation preview confirmed: ordinary source evaluation restored");
+      data.transform_preview_active = false;
+      NURBS_DEBUG_LOG("transform preview confirmed: ordinary source evaluation restored");
     }
     if (!data.opened_manifold_exit && data.op && data.op->opm &&
         STREQ(data.op->opm->type->idname, "CURVE_OT_extrude_manifold"))

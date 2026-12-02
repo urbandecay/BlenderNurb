@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -94,6 +95,68 @@ struct RimOwners {
   std::array<std::pair<const Face *, const Coedge *>, 4> uses{};
   size_t count = 0;
 };
+
+/** A previously split spline still uses the original knots. Solving only a
+ * child trim can miss a root whose nearest parameter is its endpoint. Prove
+ * the root on the original span before using the existing vertex. */
+std::optional<double> represented_spline_split(const Model &source,
+                                               const Edge &edge,
+                                               const Curve &curve,
+                                               const Surface &plane,
+                                               const EdgePlaneIntersection &hits,
+                                               const BoundaryPlaneOptions &options,
+                                               BoundaryPlaneIntersections &work)
+{
+  if (options.tolerance.distance <= 0 || hits.state == EdgePlaneState::Coincident || hits.tangent ||
+      hits.parameters.size() > 1 || curve.spline->degree > detail::max_exact_spline_degree)
+  {
+    return {};
+  }
+  const auto &spline = *curve.spline;
+  const auto domain = *spline_domain(spline);
+  for (int end : {0, 1}) {
+    const double parameter = end ? edge.end : edge.start;
+    if (!(domain.min < parameter && parameter < domain.max) ||
+        (!hits.parameters.empty() && hits.parameters.front() == parameter))
+    {
+      continue;
+    }
+    const Vec3 point = vertex(source, edge.vertices[end])->position;
+    if (detail::exact::line_plane_sign(plane, {0, CurveKind::Line, point}, 0) != 0 ||
+        evaluate(curve, parameter) != point)
+    {
+      continue;
+    }
+    const auto upper = std::upper_bound(spline.knots.begin(), spline.knots.end(), parameter);
+    const double low = *std::prev(upper), high = *upper;
+    if (low == parameter ||
+        (!hits.parameters.empty() &&
+         !(low < hits.parameters.front() && hits.parameters.front() < high)) ||
+        work.spline_visits >= options.max_spline_visits ||
+        work.spline_coefficient_updates >= options.max_spline_coefficient_updates)
+    {
+      continue;
+    }
+    const Edge span{0, 0, {}, low, high};
+    const auto original = intersect_spline_plane(
+        curve,
+        span,
+        plane,
+        {options.tolerance.distance,
+         std::min(options.max_spline_visits - work.spline_visits, size_t(2048)),
+         std::min(options.max_spline_coefficient_updates - work.spline_coefficient_updates,
+                  size_t(65536)),
+         true});
+    work.spline_visits += original.visited;
+    work.spline_coefficient_updates += original.coefficient_updates;
+    if (original.status == SplinePlaneStatus::Complete && original.roots.size() == 1 &&
+        !original.roots.front().tangent && original.roots.front().parameter == parameter)
+    {
+      return parameter;
+    }
+  }
+  return {};
+}
 
 /** A saved edge can have rounded spatial coefficients even though both
  * original coedges agree on its support. Keep those native end identities. */
@@ -498,7 +561,13 @@ static BoundaryPlaneIntersections intersect_face_boundaries_support(
           throw Failure{state,spline.message};
         }
         hits = spline.intersection;
-        if (plane.id && surface(source, plane.id) == &plane &&
+        if (const auto endpoint = represented_spline_split(
+                source, e, c, plane, hits, options, result))
+        {
+          hits.state = EdgePlaneState::Points;
+          hits.parameters = {*endpoint};
+        }
+        else if (plane.id && surface(source, plane.id) == &plane &&
             c.spline->degree <= detail::max_exact_spline_degree &&
             std::any_of(spline.roots.begin(), spline.roots.end(),
                         [](const SplinePlaneRoot &root) { return root.lower != root.upper; }) &&

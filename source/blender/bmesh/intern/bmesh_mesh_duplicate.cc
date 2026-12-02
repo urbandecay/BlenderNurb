@@ -48,7 +48,7 @@ static BMEdge *bm_edge_copy_with_arrays(BMesh *bm_dst,
 }
 
 static BMFace *bm_face_copy_with_arrays(BMesh *bm_dst,
-                                        const std::optional<BMCustomDataCopyMap> cd_face_map,
+                                        const std::optional<BMCustomDataCopyMap> &cd_face_map,
                                         const std::optional<BMCustomDataCopyMap> &cd_loop_map,
                                         BMFace *f_src,
                                         BMVert **verts_dst,
@@ -161,6 +161,31 @@ void BM_mesh_copy_arrays(BMesh *bm_src,
   /* Cleanup. */
   MEM_delete(verts_dst);
   MEM_delete(edges_dst);
+}
+
+void BM_mesh_duplicate_components(BMesh &bm,
+                                  const MutableSpan<BMVert *> vertices,
+                                  const MutableSpan<BMEdge *> edges,
+                                  const MutableSpan<BMFace *> faces)
+{
+  BLI_assert((bm.elem_index_dirty & (BM_VERT | BM_EDGE)) == 0);
+  Array<BMVert *> vertex_copies(bm.totvert);
+  Array<BMEdge *> edge_copies(bm.totedge);
+  for (BMVert *&vertex : vertices) {
+    BMVert *copy = bm_vert_copy(&bm, std::nullopt, vertex);
+    vertex_copies[BM_elem_index_get(vertex)] = copy;
+    vertex = copy;
+  }
+  for (BMEdge *&edge : edges) {
+    BMEdge *copy = bm_edge_copy_with_arrays(&bm, std::nullopt, edge, vertex_copies.data());
+    edge_copies[BM_elem_index_get(edge)] = copy;
+    edge = copy;
+  }
+  for (BMFace *&face : faces) {
+    face = bm_face_copy_with_arrays(
+        &bm, std::nullopt, std::nullopt, face, vertex_copies.data(), edge_copies.data());
+  }
+  BM_lnorspace_invalidate(&bm, true);
 }
 
 }  // namespace blender

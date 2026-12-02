@@ -83,6 +83,101 @@ Id patch(Model &model, const Curve &top)
   return f.id;
 }
 
+void check_reuses_verified_plane_trim()
+{
+  Model source;
+  const Id id = patch(source, bezier({0, 0, 0}));
+  const Face &boundary = *face(source, id);
+  const Surface &plane = *surface(source, boundary.surface);
+  const detail::ScopedSplineFaceTrims trims(source);
+
+  size_t low_budget = 1;
+  require(!detail::prepare_projected_plane_trim(source, boundary, plane, 1e-9, low_budget),
+          "An unprepared curved trim exceeded the test budget");
+  size_t initial_budget = 65536;
+  const auto original = detail::prepare_projected_plane_trim(
+      source, boundary, plane, 1e-9, initial_budget);
+  require(original && initial_budget < 65536, "The curved plane trim needs a completed proof");
+
+  low_budget = 1;
+  const auto repeated = detail::prepare_projected_plane_trim(
+      source, boundary, plane, 1e-9, low_budget);
+  require(repeated && low_budget == 1 && repeated->axes == original->axes,
+          "Reusing a verified trim should preserve its axes without repeating the proof");
+  const auto inside = repeated->classifier.classify({1, -1});
+  const auto outside = repeated->classifier.classify({1, 1});
+  require(inside.status == UVArrangementStatus::Success && inside.inside &&
+              outside.status == UVArrangementStatus::Success && !outside.inside,
+          "Reusing a verified trim should preserve its region");
+
+  low_budget = 1;
+  require(!detail::prepare_projected_plane_trim(source, boundary, plane, 1e-10, low_budget),
+          "A tighter tolerance must verify the border again");
+  const Model copy = source;
+  low_budget = 1;
+  require(!detail::prepare_projected_plane_trim(
+              copy, *face(copy, id), *surface(copy, boundary.surface), 1e-9, low_budget),
+          "Matching IDs in another model must verify the border again");
+
+  auto shifted = plane;
+  shifted.origin.z += 1;
+  size_t shifted_budget = 65536;
+  require(!detail::prepare_projected_plane_trim(source, boundary, shifted, 1e-9, shifted_budget),
+          "A different support with the same ID must verify the border again");
+}
+
+void check_plane_reuses_saved_spline_split()
+{
+  const auto carrier = bspline_curve({2,
+                                     {0, 0, 0, 1, 1, 1},
+                                     {{0, 2.565769133448963, 0},
+                                      {1, 2.565769133448963, 0},
+                                      {2, 1.884004326882466, 0}},
+                                     {1, .70710678118654757, 1}});
+  require(bool(carrier), "Could not build the saved spline split fixture");
+  Model source;
+  const Id owner = patch(source, *carrier);
+  const Edge rim = source.edges.front();
+  Surface cutter;
+  cutter.origin = {0, 2.39978879439867, 0};
+  cutter.u = {1, 0, 0};
+  cutter.v = {0, 0, 1};
+  const auto roots = intersect_spline_plane(*carrier, rim, cutter, {1e-9, 65536, 4194304, true});
+  require(roots.status == SplinePlaneStatus::Complete && roots.roots.size() == 1 &&
+              roots.roots.front().lower != roots.roots.front().upper,
+          "The split fixture needs one rounded root on the unsplit carrier");
+  const double root = roots.roots.front().parameter;
+  const auto check_split = [&](double parameter, bool same_root) {
+    const Vec3 position = evaluate(*carrier, parameter);
+    const std::array event{IntersectionEvent{1, position, {{rim.id, parameter}}}};
+    std::string error;
+    const auto saved = reconcile_intersection_events(source, event, 1e-9, &error);
+    require(bool(saved), error);
+    const Id corner = saved->vertices.front().vertex;
+    const std::array face_ids{owner};
+    const auto recut = intersect_face_boundaries_plane(saved->model, face_ids, cutter);
+    require(recut.status == BoundaryPlaneStatus::Resolved, recut.message);
+    int count = 0;
+    for (const IntersectionEvent &hit : recut.events) {
+      const auto &attachment = hit.attachments.front();
+      if (edge(saved->model, attachment.edge)->curve != rim.curve) {
+        continue;
+      }
+      ++count;
+      if (same_root) {
+        require(hit.vertex == corner && hit.position == position && attachment.parameter == root,
+                "An adjacent trim reported a duplicate point instead of the saved split");
+      }
+      else {
+        require(hit.vertex == 0, "A distinct nearby split was mistaken for the plane root");
+      }
+    }
+    require(count == (same_root ? 2 : 1), "The recut changed the spline boundary event count");
+  };
+  check_split(root, true);
+  check_split(root - 1e-12, false);
+}
+
 void check_surface_sections(const Surface &plane)
 {
   const std::array<double,4> heights{-.28125,.40625,-.40625,.28125};
@@ -472,6 +567,42 @@ void check_trimmed_surface_sections(const Surface &plane)
     return std::pair{std::move(model),faces};
   };
   const SurfaceDomain chart{{0,0},{1,1}};
+  // The profile is rational and the two ruling rows have different widths.
+  // The plane section uses the same independent U, with a non-affine V.
+  for (bool reversed : {false, true}) {
+    RationalBSplineSurface variable{2, 1, {0, 0, 0, 1, 1, 1}, {0, 0, 1, 1}, 3, 2,
+                                    {{.5, 0, -.5}, {.5, .5, -1}, {.75, 1, -.5},
+                                     {.5, 0, .5}, {.5, .5, .25}, {.75, 1, 1.5}},
+                                    {1, .75, 1, 1, .75, 1}};
+    if (reversed) {
+      std::swap_ranges(variable.poles.begin(), variable.poles.begin() + 3,
+                       variable.poles.begin() + 3);
+    }
+    const auto axial = bspline_surface(variable);
+    require(bool(axial), "Invalid variable-width axial spline");
+    auto [body, ids] = fixture(false, -.25, 1.25, false, false, false, &*axial);
+    std::string error;
+    const auto graph = build_spline_plane_face_graph(body, ids[0], ids[1], chart, {}, &error);
+    require(graph && graph->cuts.size() == 1, "Variable-width axial section failed: " + error);
+    const auto &cut = graph->cuts.front();
+    const Edge &segment = *edge(graph->model, cut.edge);
+    const Curve &carrier = *curve(graph->model, segment.curve);
+    require(carrier.kind == CurveKind::BSpline && segment.start == 0 && segment.end == 1 &&
+                evaluate(carrier, 0) == Vec3{.5, 0, 0} && evaluate(carrier, 1) == Vec3{.75, 1, 0},
+            "Variable-width axial section lost its native endpoints");
+    const auto occurrence = std::ranges::find(cut.uses, ids[0], &IntersectionFaceArc::face);
+    require(occurrence != cut.uses.end() && bool(occurrence->use.parameter_curve),
+            "Variable-width axial section lost its chart map");
+    for (double u : {.125, .5, .875}) {
+      const double w0 = (1 - u) * (1 - u), w1 = 1.5 * u * (1 - u), w2 = u * u;
+      const double v = (.5 * w0 + w1 + .5 * w2) / (w0 + 1.25 * w1 + 2 * w2);
+      const Vec3 uv{u, reversed ? 1 - v : v, 0};
+      const auto point = evaluate_spline(variable, uv.x, uv.y);
+      require(point && length(point->position - evaluate(carrier, u)) < 1e-13 &&
+                  length(evaluate(*occurrence->use.parameter_curve, u) - uv) < 1e-13,
+              "Variable-width axial section lost the exact projected profile or its chart");
+    }
+  }
   auto [model,faces] = fixture(true,.125,.875);
   const auto before = encode(model,{});
   require(!before.empty(),"Invalid original plane/spline face fixture");
@@ -1741,6 +1872,46 @@ void check_spherical_cut_of_pretrimmed_splines(const Model &saved)
     }
     require(classify_body_points(reopened->model, faces, points, {}, &error) == expected,
             "Spherical cut of a saved NURBS solid kept the wrong material: " + error);
+  }
+}
+
+void check_certified_spline_copy_translation()
+{
+  Model model;
+  RationalBSplineSurface net{2, 2, {0, 0, 0, 1, 1, 1}, {0, 0, 0, 1, 1, 1}, 3, 3, {}, {}};
+  for (int v = 0; v < 3; ++v) {
+    for (int u = 0; u < 3; ++u) {
+      net.poles.push_back({u * .5, v * .5, 1 + (u == 1 ? .125 : 0) + (v == 1 ? .0625 : 0)});
+      net.weights.push_back(1);
+    }
+  }
+  Selection selection;
+  selection.mode = 4;
+  for (const auto &region : append_test_spline_roof(model, {0, 0, -1}, {1, 1, 0}, net)) {
+    selection.faces.push_back(region.face);
+  }
+  std::string error;
+  const auto bytes = encode(model, selection);
+  const auto source = ValidatedModel::decode(bytes.data(), bytes.size(), selection, &error);
+  require(source && !source->spline_trim_bounds().empty(), error);
+  const auto duplicated = duplicate_elements(source->model(), selection, &error, &*source);
+  require(bool(duplicated), error);
+  const auto checked = ValidatedModel::create_appended(
+      std::make_shared<const Model>(duplicated->model), *source, &error);
+  require(checked && checked->spline_trim_bounds().size() == 2 * source->spline_trim_bounds().size(),
+          "The translated copy lost its source boundary certificates: " + error);
+
+  for (const Vec3 offset : {Vec3{2.5, -.1, .07}, Vec3{1e12, -1e12, .25}}) {
+    const auto moved = translate_validated_spline_components(*checked, duplicated->selection, offset, &error);
+    Affine matrix;
+    matrix.translation = offset;
+    const auto ordinary = transform_selected(duplicated->model, duplicated->selection, matrix);
+    require(bool(moved) == bool(ordinary), "Reused trim bounds disagreed with independent validation");
+    if (moved) {
+      const auto actual = encode(moved->model, moved->selection);
+      require(!actual.empty() && actual == encode(ordinary->model, ordinary->selection),
+              "Reused trim bounds changed the geometry, selection or tolerance of the copy");
+    }
   }
 }
 
@@ -6832,7 +7003,7 @@ void check_rounded_line_event_identity()
           "An unproved event claimed a rounded attachment: "+error);
 }
 }
-void check_finite_shared_isoline_endpoint()
+static void check_finite_shared_isoline_endpoint()
 {
   for (const double corner : {1., .75}) {
     Model model;
@@ -6896,9 +7067,524 @@ void check_finite_shared_isoline_endpoint()
   }
 }
 
+static void check_stepped_planar_face_shares_rounded_ruling()
+{
+  // The exact U of the plane section is irrational. The shared rim stores
+  // the rounded value and ends where the planar outline steps in or out.
+  const double u = std::sqrt(.5);
+  const SurfaceDomain chart{{0, 0}, {1, 1}};
+  RationalBSplineSurface surface_data{
+      2, 1, {0, 0, 0, 1, 1, 1}, {0, 0, 1, 1}, 3, 2,
+      {{0, 0, -1}, {.5, 0, -1}, {1, 0, 1}, {0, 1, -1}, {.5, 1, -1}, {1, 1, 1}},
+      {1, 1, 1, 1, 1, 1}};
+  const auto roof = bspline_surface(surface_data);
+  require(bool(roof), "Could not build the ruled spline test surface");
+
+  enum class TrimLayout { SharedStep, CrossingStep, Separated, Sloped, PlanarCap, HoledCap };
+  for (const TrimLayout layout : {TrimLayout::SharedStep,
+                                 TrimLayout::CrossingStep,
+                                 TrimLayout::Separated,
+                                 TrimLayout::Sloped,
+                                 TrimLayout::PlanarCap,
+                                 TrimLayout::HoledCap})
+  {
+    const double step = layout == TrimLayout::CrossingStep ? 1. : -.5;
+    const bool separate = layout == TrimLayout::Separated || layout == TrimLayout::Sloped;
+    const bool capped = layout == TrimLayout::PlanarCap || layout == TrimLayout::HoledCap;
+    Model model;
+    std::string error;
+    std::map<std::array<double, 3>, Id> vertices;
+    const auto vertex_at = [&](Vec3 point) {
+      const auto [item, inserted] = vertices.try_emplace(
+          std::array{point.x, point.y, point.z}, model.next_id);
+      if (inserted) {
+        model.vertices.push_back({model.next_id++, point});
+      }
+      return item->second;
+    };
+    const auto add_edge = [&](const Curve &curve, double first, double last, Vec3 a, Vec3 b) {
+      require(append_curve(model, curve, first, last, vertex_at(a), vertex_at(b), false,
+                           nullptr, &error), error);
+      return model.edges.back().id;
+    };
+    const auto new_face = [&](Surface support) {
+      support.id = model.next_id++;
+      model.surfaces.push_back(std::move(support));
+      Face face;
+      face.id = model.next_id++;
+      face.surface = model.surfaces.back().id;
+      return face;
+    };
+    Face sheet = new_face(*roof);
+    std::vector<Vec3> roof_points{{u, 0, 0}, {1, 0, 1}, {1, 1, 1},
+                                  {u, 1, 0}, {u, .75, 0}, {u, .25, 0}};
+    if (layout == TrimLayout::Separated) {
+      for (Vec3 &point : roof_points) {
+        point.y = .75 + .25 * point.y;
+      }
+    }
+    else if (layout == TrimLayout::Sloped) {
+      // The full face bounds overlap the wall. At the root U, the sloping
+      // trim keeps every point of the roof above the wall's Y extent.
+      roof_points = {{0, 0, -1}, {1, .875, 1}, {1, 1, 1}, {0, 1, -1}};
+    }
+    else if (capped) {
+      roof_points = {{u, 0, 0}, {1, 0, 1}, {1, 1, 1}, {u, 1, 0}, {u, .25, 0}};
+    }
+    Id rim = 0;
+    for (size_t i = 0; i < roof_points.size(); ++i) {
+      const Vec3 a = roof_points[i], b = roof_points[(i + 1) % roof_points.size()];
+      Coedge use;
+      Curve map;
+      if (a.x != b.x) {
+        const double slope = (b.y - a.y) / (b.x - a.x);
+        const double origin = a.y - slope * a.x;
+        const auto curve = bspline_curve(
+            {2,
+             surface_data.u_knots,
+             {{0, origin, -1}, {.5, origin + .5 * slope, -1}, {1, origin + slope, 1}},
+             {1, 1, 1}});
+        require(bool(curve), "Could not build the roof profile");
+        if (a.x < b.x) {
+          use.edge = add_edge(*curve, a.x, b.x, a, b);
+        }
+        else {
+          use.edge = add_edge(*curve, b.x, a.x, b, a);
+          use.reversed = true;
+        }
+        map.u = {1, slope, 0};
+        map.origin.y = origin;
+      }
+      else {
+        use.edge = add_edge(*line(a, b), 0, 1, a, b);
+        map = *line({a.x, a.y, 0}, {b.x, b.y, 0});
+      }
+      if (i == (capped ? 3 : 4)) {
+        rim = use.edge;
+      }
+      use.parameter_curve = std::make_shared<const Curve>(std::move(map));
+      sheet.outer.push_back(std::move(use));
+    }
+    model.faces.push_back(sheet);
+
+    Face flat = new_face(Surface{0, SurfaceKind::Plane, {}, {1, 0, 0}, {0, 1, 0}});
+    std::vector<Vec3> flat_points{{-1, 0, 0}, {step, 0, 0}, {step, .25, 0}, {u, .25, 0},
+                                  {u, .75, 0}, {-.5, .75, 0}, {-.5, 1, 0}, {-1, 1, 0}};
+    if (separate) {
+      // The untrimmed ruling still reaches this outline. The actual roof
+      // starts above the extent of the flat face along the ruling axis.
+      for (Vec3 &point : flat_points) {
+        point.y *= .5;
+      }
+    }
+    else if (capped) {
+      flat_points = {{-.5, .25, 0}, {u, .25, 0}, {1.25, .25, 0},
+                     {1.25, 1.25, 0}, {-.5, 1.25, 0}};
+    }
+    for (size_t i = 0; i < flat_points.size(); ++i) {
+      const Vec3 a = flat_points[i], b = flat_points[(i + 1) % flat_points.size()];
+      flat.outer.push_back((i == 3 && !separate && !capped) ?
+                               Coedge{rim, true} :
+                               Coedge{add_edge(*line(a, b), 0, 1, a, b), false});
+    }
+    if (layout == TrimLayout::HoledCap) {
+      const std::array hole{Vec3{.625, .625, 0}, Vec3{.625, .875, 0},
+                            Vec3{.875, .875, 0}, Vec3{.875, .625, 0}};
+      flat.holes.emplace_back();
+      for (size_t i = 0; i < hole.size(); ++i) {
+        const Vec3 a = hole[i], b = hole[(i + 1) % hole.size()];
+        flat.holes.back().push_back({add_edge(*line(a, b), 0, 1, a, b), false});
+      }
+    }
+    model.faces.push_back(flat);
+
+    const auto before = encode(model, {});
+    const auto result = build_spline_plane_face_graph(model, sheet.id, flat.id, chart, {}, &error);
+    if (layout == TrimLayout::PlanarCap) {
+      require(result && result->cuts.size() == 1 && result->cuts.front().edge == rim &&
+                  result->vertices.size() == 2,
+              "The planar cap could not reuse the native ruling: " + error);
+    }
+    else if (layout == TrimLayout::HoledCap) {
+      if (result) {
+        const auto original = edge(model, rim)->vertices;
+        require(std::ranges::none_of(result->cuts, [&](const auto &cut) {
+                  const auto ends = edge(result->model, cut.edge)->vertices;
+                  return std::minmax(ends[0], ends[1]) == std::minmax(original[0], original[1]);
+                }),
+                "The native ruling crossed a hole in the receiving face");
+      }
+    }
+    else if (separate) {
+      require(result && result->cuts.empty() && result->vertices.empty() &&
+                  result->partitions.empty(),
+              "The ruling does not reach the finite planar face: " + error);
+    }
+    else if (step < u) {
+      require(result && result->cuts.empty() && result->vertices.empty() &&
+                  result->partitions.empty(),
+              "The saved rim covers the stepped planar face's entire section: " + error);
+    }
+    else {
+      require(!result || !result->cuts.empty() || !result->partitions.empty(),
+              "Reusing the saved rim lost a section through the planar step");
+    }
+    require(encode(model, {}) == before, "The shared ruling changed its input topology");
+  }
+}
+
+static void check_saved_axial_rim_against_planar_face()
+{
+  // The upper ruling row reaches the cutting plane only for U >= .5.
+  // The saved rim spans that part of the roof's trimmed chart.
+  const auto sheet = bspline_surface(
+      {2, 1, {0, 0, 0, 1, 1, 1}, {0, 0, 1, 1}, 3, 2,
+       {{0, 0, 0}, {.5, 0, 0}, {1, 0, 2}, {0, 1, 0}, {.5, 1.5, 0}, {1, 2, 2}},
+       {1, 1, 1, 1, 1, 1}});
+  const auto roof = bspline_curve(
+      {2, {0, 0, 0, 1, 1, 1}, {{.5, 1.5, .5}, {.75, 1.75, 1}, {1, 2, 2}}, {1, 1, 1}});
+  require(sheet && roof, "Could not construct the saved axial rim fixture");
+  enum class WallLayout { Flat, Holed, Shared, Crossing };
+  for (const WallLayout layout :
+       {WallLayout::Flat, WallLayout::Holed, WallLayout::Shared, WallLayout::Crossing})
+  {
+    const bool shared = layout == WallLayout::Shared || layout == WallLayout::Crossing;
+    Model model;
+    std::string error;
+    const auto vertex_at = [&](Vec3 point) {
+      const auto found = std::ranges::find(model.vertices, point, &Vertex::position);
+      if (found != model.vertices.end()) {
+        return found->id;
+      }
+      model.vertices.push_back({model.next_id++, point});
+      return model.vertices.back().id;
+    };
+    const auto add_edge = [&](const Curve &curve) {
+      const Id start = vertex_at(evaluate(curve, 0));
+      const Id end = vertex_at(evaluate(curve, 1));
+      require(append_curve(model, curve, 0, 1, start, end, false, nullptr, &error), error);
+      return model.edges.back().id;
+    };
+    const auto new_face = [&](Surface support) {
+      support.id = model.next_id++;
+      model.surfaces.push_back(std::move(support));
+      Face face;
+      face.id = model.next_id++;
+      face.surface = model.surfaces.back().id;
+      return face;
+    };
+
+    Face spline = new_face(*sheet);
+    const Id roof_id = add_edge(*roof);
+    const Id side_id = add_edge(*line({1, 2, 2}, {1, 1.5, 2}));
+    spline.outer = {
+        {roof_id, false, std::make_shared<const Curve>(*line({.5, 1, 0}, {1, 1, 0}))},
+        {side_id, false, std::make_shared<const Curve>(*line({1, 1, 0}, {1, .75, 0}))},
+    };
+    const auto add_rim = [&](double a, double b) {
+      const auto curve = bspline_curve(
+          {2,
+           {0, 0, 0, 1, 1, 1},
+           {{a, 1.5, 2 * a * a}, {std::midpoint(a, b), 1.5, 2 * a * b}, {b, 1.5, 2 * b * b}},
+           {1, 1, 1}});
+      const double weight = 1 + std::midpoint(a, b);
+      const auto map = bspline_curve(
+          {2,
+           {0, 0, 0, 1, 1, 1},
+           {{a, 1.5 / (1 + a), 0},
+            {std::midpoint(a * (1 + b), b * (1 + a)) / weight, 1.5 / weight, 0},
+            {b, 1.5 / (1 + b), 0}},
+           {1 + a, weight, 1 + b}});
+      require(curve && map, "Could not construct a native axial rim");
+      const Id id = add_edge(*curve);
+      spline.outer.push_back({id, true, std::make_shared<const Curve>(*map)});
+      return id;
+    };
+    if (shared) {
+      add_rim(.875, 1);
+    }
+    const Id rim_id = shared ? add_rim(.625, .875) : add_rim(.5, 1);
+    if (shared) {
+      add_rim(.5, .625);
+    }
+    model.faces.push_back(spline);
+
+    Face flat = new_face(
+        Surface{0, SurfaceKind::Plane, {0, 1.5, 0}, {1, 0, 0}, {0, 0, 1}});
+    const auto loop = [&](const std::array<Vec3, 4> &corners) {
+      std::vector<Coedge> uses;
+      for (size_t i = 0; i < corners.size(); ++i) {
+        uses.push_back({add_edge(*line(corners[i], corners[(i + 1) % corners.size()])), false});
+      }
+      return uses;
+    };
+    if (shared) {
+      const Vec3 left{-1, 1.5, 0};
+      const Vec3 right{layout == WallLayout::Crossing ? .75 : -.125, 1.5, 0};
+      const Vec3 low{.625, 1.5, 2 * .625 * .625}, high{.875, 1.5, 2 * .875 * .875};
+      const Vec3 cap{-1, 1.5, high.z};
+      flat.outer = {{add_edge(*line(left, right)), false},
+                    {add_edge(*line(right, low)), false},
+                    {rim_id, false},
+                    {add_edge(*line(high, cap)), false},
+                    {add_edge(*line(cap, left)), false}};
+    }
+    else {
+      flat.outer = loop({Vec3{0, 1.5, 0}, Vec3{2, 1.5, 0}, Vec3{2, 1.5, 3}, Vec3{0, 1.5, 3}});
+      if (layout == WallLayout::Holed) {
+        flat.holes.push_back(loop({Vec3{.625, 1.5, .625}, Vec3{.625, 1.5, 1.75},
+                                   Vec3{.875, 1.5, 1.75}, Vec3{.875, 1.5, .625}}));
+      }
+    }
+    model.faces.push_back(flat);
+
+    const auto before = encode(model, {});
+    const auto result = build_spline_plane_face_graph(
+        model, spline.id, flat.id, {{0, 0}, {1, 1}}, {}, &error);
+    if (layout == WallLayout::Flat) {
+      require(result && result->cuts.size() == 1 && result->cuts.front().edge == rim_id &&
+                  result->vertices.size() == 2,
+              "The bounded wall could not reuse the entire original axial rim: " + error);
+    }
+    else if (layout == WallLayout::Shared) {
+      require(result && result->cuts.empty() && result->vertices.empty(),
+              "Both continuations clear the shared axial rim: " + error);
+    }
+    else if (layout == WallLayout::Crossing) {
+      require(!result || !result->cuts.empty() || !result->partitions.empty(),
+              "A shared axial rim hid a continuation inside the planar face");
+    }
+    else if (result) {
+      const auto original = edge(model, rim_id)->vertices;
+      require(std::ranges::none_of(result->cuts, [&](const auto &cut) {
+                const auto ends = edge(result->model, cut.edge)->vertices;
+                return std::minmax(ends[0], ends[1]) == std::minmax(original[0], original[1]);
+              }),
+              "The saved axial rim cut across a hole in its receiving face");
+    }
+    require(encode(model, {}) == before, "The axial rim query changed the input geometry");
+  }
+}
+
+static void check_clamped_isoline_uses_shared_native_rim()
+{
+  // The native line evaluates the saved split with a rounded world position.
+  // Both chart borders must retain that same edge and its original parameter.
+  constexpr double first = .36112296208739281, last = 2.565769133448963;
+  constexpr double split = .9247133888392689;
+  const auto sheet = bspline_surface(
+      {2, 1, {0, 0, 0, 1, 1, 1}, {0, 0, 1, 1}, 3, 2,
+       {{0, first, .5}, {.5, first, .5}, {1, first, 2.5},
+        {0, last, .5}, {.5, last, .5}, {1, last, 2.5}},
+       {1, 1, 1, 1, 1, 1}});
+  require(bool(sheet), "Could not construct the clamped ruling surface");
+  enum class Continuation { None, EntersWall, OutsideWall };
+  for (const auto continuation :
+       {Continuation::None, Continuation::EntersWall, Continuation::OutsideWall})
+  {
+    Model model;
+    std::string error;
+    const auto vertex_at = [&](Vec3 point) {
+      const auto found = std::ranges::find(model.vertices, point, &Vertex::position);
+      if (found != model.vertices.end()) {
+        return found->id;
+      }
+      model.vertices.push_back({model.next_id++, point});
+      return model.vertices.back().id;
+    };
+    const auto add_edge = [&](const Curve &curve, double low = 0, double high = 1) {
+      const Id start = vertex_at(evaluate(curve, low)), end = vertex_at(evaluate(curve, high));
+      require(append_curve(model, curve, low, high, start, end, false, nullptr, &error), error);
+      return model.edges.back().id;
+    };
+    const auto new_face = [&](Surface support) {
+      support.id = model.next_id++;
+      model.surfaces.push_back(std::move(support));
+      Face face;
+      face.id = model.next_id++;
+      face.surface = model.surfaces.back().id;
+      return face;
+    };
+
+    const Curve ruling{0, CurveKind::Line, {0, first, .5}, {0, last - first, 0}};
+    const auto chart_ruling = std::make_shared<const Curve>(Curve{0, CurveKind::Line, {}, {0, 1, 0}});
+    const Id shared = add_edge(ruling, split, 1);
+    const Vec3 a = evaluate(ruling, split), b = evaluate(ruling, 1), c{.5, last, 1};
+    const double lower = continuation == Continuation::None ? split : .8;
+    const Vec3 d = evaluate(ruling, lower);
+    const auto upper = bspline_curve(
+        {2, {0, 0, 0, 1, 1, 1}, {b, {.25, last, .5}, c}, {1, 1, 1}});
+    const auto lower_curve = bspline_curve(
+        {2, {0, 0, 0, 1, 1, 1}, {c, {.25, std::midpoint(last, d.y), .5}, d}, {1, 1, 1}});
+    require(upper && lower_curve, "Could not build the remaining spline borders");
+    Face curved = new_face(*sheet);
+    if (continuation != Continuation::None) {
+      curved.outer.push_back({add_edge(ruling, lower, split), false, chart_ruling});
+    }
+    curved.outer.push_back({shared, false, chart_ruling});
+    curved.outer.push_back({add_edge(*upper), false,
+                            std::make_shared<const Curve>(*line({0, 1, 0}, {.5, 1, 0}))});
+    curved.outer.push_back({add_edge(*lower_curve), false,
+                            std::make_shared<const Curve>(*line({.5, 1, 0}, {0, lower, 0}))});
+    model.faces.push_back(curved);
+
+    Face flat = new_face(Surface{0, SurfaceKind::Plane, {}, {0, 1, 0}, {0, 0, 1}});
+    if (continuation == Continuation::OutsideWall) {
+      const Vec3 bottom{0, last, 0};
+      const auto border = bspline_curve(
+          {2, {0, 0, 0, 1, 1, 1}, {a, {0, a.y, .25}, bottom}, {1, 1, 1}});
+      require(bool(border), "Could not build the finite wall's curved border");
+      flat.outer = {{add_edge(*line(bottom, b)), false}, {shared, true},
+                    {add_edge(*border), false}};
+    }
+    else {
+      const std::array outline{Vec3{0, 0, 0}, Vec3{0, 3, 0}, Vec3{0, 3, .5},
+                               b, a, Vec3{0, 0, .5}};
+      for (size_t i = 0; i < outline.size(); ++i) {
+        flat.outer.push_back(i == 3 ? Coedge{shared, true} :
+            Coedge{add_edge(*line(outline[i], outline[(i + 1) % outline.size()])), false});
+      }
+    }
+    model.faces.push_back(flat);
+    const auto before = encode(model, {});
+    const auto result = build_spline_plane_face_graph(
+        model, curved.id, flat.id, {{0, 0}, {1, 1}}, {}, &error);
+    if (continuation == Continuation::EntersWall) {
+      require(!result || !result->cuts.empty() || !result->vertices.empty() ||
+                  !result->partitions.empty(),
+              "A shared clamped rim hid another coincident trim");
+    }
+    else {
+      require(result && result->cuts.empty() && result->vertices.empty() &&
+                  result->partitions.empty(),
+              "The complete clamped section was already a shared native rim: " + error);
+    }
+    require(encode(model, {}) == before, "The clamped ruling changed the input geometry");
+  }
+}
+
+static void check_saved_perpendicular_ruling_rim()
+{
+  for (const bool interrupted : {false, true}) {
+    Model model;
+    std::string error;
+    const auto add_surface = [&](RationalBSplineSurface geometry) {
+      auto support = bspline_surface(std::move(geometry));
+      require(bool(support), "Invalid ruled support");
+      support->id = model.next_id++;
+      model.surfaces.push_back(*support);
+      return support->id;
+    };
+    const Id drawing = add_surface(
+        {2, 1, {0, 0, 0, 1, 1, 1}, {0, 0, 1, 1}, 3, 2,
+         {{0, 0, 1}, {0, 0, 1.5}, {1, 0, 2},
+          {0, 2, 1}, {0, 2.5, 1.5}, {1, 3, 2}}, {1, 1, 1, 1, 1, 1}});
+    const Id receiving = add_surface(
+        {1, 1, {0, 0, 1, 1}, {0, 0, 1, 1}, 2, 2,
+         {{.25, .5, 0}, {.25, 2.5, 4}, {2.25, .5, 0}, {2.25, 2.5, 4}}, {1, 1, 1, 1}});
+    const auto vertex_at = [&](Vec3 point) {
+      const auto found = std::ranges::find(model.vertices, point, &Vertex::position);
+      if (found != model.vertices.end()) {
+        return found->id;
+      }
+      model.vertices.push_back({model.next_id++, point});
+      return model.vertices.back().id;
+    };
+    const auto add_edge = [&](const Curve &curve, double low, double high) {
+      const Id a = vertex_at(evaluate(curve, low)), b = vertex_at(evaluate(curve, high));
+      require(append_curve(model, curve, low, high, a, b, false, nullptr, &error), error);
+      return model.edges.back().id;
+    };
+    const auto map = [](Vec3 a, Vec3 b) { return std::make_shared<const Curve>(*line(a, b)); };
+    const auto stroke = [&](Id support, Vec3 a, Vec3 b) {
+      const auto &spline = *surface(model, support)->spline;
+      const Vec3 first = evaluate_spline(spline, a.x, a.y)->position;
+      const Vec3 last = evaluate_spline(spline, b.x, b.y)->position;
+      return Coedge{add_edge(*line(first, last), 0, 1), false, map(a, b)};
+    };
+    const auto make_face = [&](Id support, std::vector<Coedge> outer,
+                                std::vector<std::vector<Coedge>> holes = {}) {
+      Face face;
+      face.id = model.next_id++;
+      face.surface = support;
+      face.outer = std::move(outer);
+      face.holes = std::move(holes);
+      model.faces.push_back(std::move(face));
+      return model.faces.back().id;
+    };
+    constexpr double start = .5, end = 1.;
+    const auto section = bspline_curve(
+        {2, {0, 0, 0, 1, 1, 1}, {{0, 1, 1}, {0, 1.25, 1.5}, {1, 1.5, 2}}, {1, 1, 1}});
+    const auto top = bspline_curve(
+        {2, {0, 0, 0, 1, 1, 1}, {{0, 2, 1}, {0, 2.5, 1.5}, {1, 3, 2}}, {1, 1, 1}});
+    const auto receiving_uv = bspline_curve(
+        {2, {start, start, start, end, end, end},
+         {{.375, 0, 0}, {.4375, .125, 0}, {.5, .375, 0}}, {1, 1, 1}});
+    require(section && top && receiving_uv, "Could not construct the saved rim fixture");
+    const Id rim = add_edge(*section, start, end);
+    const Id owner = make_face(
+        drawing,
+        {{rim, false, map({0, .5, 0}, {1, .5, 0})},
+         stroke(drawing, {1, .5, 0}, {1, 1, 0}),
+         {add_edge(*top, start, end), true, map({0, 1, 0}, {1, 1, 0})},
+         stroke(drawing, {.5, 1, 0}, {.5, .5, 0})});
+    make_face(receiving, {stroke(receiving, {.375, 0, 0}, {.5, 0, 0}),
+                          stroke(receiving, {.5, 0, 0}, {.5, .375, 0}),
+                          {rim, true, std::make_shared<const Curve>(*receiving_uv)}});
+    std::vector<std::vector<Coedge>> holes;
+    if (interrupted) {
+      const Vec3 a{.40625, .03125, 0}, b{.40625, .3125, 0};
+      const Vec3 c{.46875, .3125, 0}, d{.46875, .03125, 0};
+      holes.push_back({stroke(receiving, a, b), stroke(receiving, b, c),
+                       stroke(receiving, c, d), stroke(receiving, d, a)});
+    }
+    const Id target = make_face(
+        receiving,
+        {stroke(receiving, {0, 0, 0}, {.375, 0, 0}),
+         stroke(receiving, {.375, 0, 0}, {1, 0, 0}),
+         stroke(receiving, {1, 0, 0}, {1, 1, 0}),
+         stroke(receiving, {1, 1, 0}, {0, 1, 0}),
+         stroke(receiving, {0, 1, 0}, {0, 0, 0})},
+        std::move(holes));
+    require(validate_source(model, &error), error);
+    const auto before = encode(model, {});
+    size_t chart_work = 524288;
+    const SurfaceDomain chart;
+    std::optional<detail::SplinePlaneFaceCuts> result;
+    try {
+      result = detail::collect_spline_spline_face_cuts(
+          model, {owner, target}, {chart, chart}, {}, 1048576, 4096, chart_work, 4096);
+    }
+    catch (const std::runtime_error &failure) {
+      require(interrupted, failure.what());
+    }
+    if (interrupted) {
+      require(!result || std::ranges::none_of(result->cuts, [&](const IntersectionCurve &cut) {
+                return cut.source_edge == rim && cut.start == start && cut.end == end;
+              }),
+              "A hole in the receiving trim was crossed by a full saved ruling");
+    }
+    else {
+      require(result && result->cuts.size() == 1 && result->cuts[0].source_edge == rim &&
+                  result->events.size() == 2,
+              "The complete intersection did not reuse the original perpendicular ruling");
+      const auto graph = build_intersection_graph(model, result->events, result->cuts, 1e-9, &error);
+      require(graph && graph->cuts.size() == 1 && graph->cuts[0].edge == rim,
+              "The reused perpendicular ruling did not retain its edge identity: " + error);
+    }
+    require(encode(model, {}) == before, "Saved perpendicular ruling discovery changed the input");
+  }
+}
+
 int main()
 {
+  check_saved_perpendicular_ruling_rim();
+  check_reuses_verified_plane_trim();
+  check_plane_reuses_saved_spline_split();
   check_finite_shared_isoline_endpoint();
+  check_stepped_planar_face_shares_rounded_ruling();
+  check_saved_axial_rim_against_planar_face();
+  check_clamped_isoline_uses_shared_native_rim();
   Surface plane; plane.u = {1,0,0}; plane.v = {0,1,0};
   check_surface_sections(plane);
   check_isolated_spline_plane_contacts(plane);
@@ -6911,6 +7597,7 @@ int main()
   check_independent_chart_spline_boolean(SplineCutLayout::Closed);
   check_independent_chart_spline_boolean(SplineCutLayout::OpenExact);
   check_independent_chart_spline_boolean(SplineCutLayout::OpenRounded);
+  check_certified_spline_copy_translation();
   check_boolean_of_two_pretrimmed_spline_solids();
   check_mixed_spline_cylinder_contour();
   check_mixed_spline_cone_contour(ConeContour::Closed);

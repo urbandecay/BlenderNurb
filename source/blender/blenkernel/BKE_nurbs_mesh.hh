@@ -60,10 +60,9 @@ struct MeshEvaluation {
   bool reused_normals = false;
   /** A completed preview of the identical immutable geometry was shared for this evaluation. */
   bool reused_evaluation = false;
-  /** Temporary component translation of an existing display, rebuilt from the source on
-   * confirmation. Its positions are transported from the drag's original preview, never from
-   * a previous translated frame. Source coefficients and tolerances remain authoritative. */
-  bool is_translation_preview = false;
+  /** Temporary rigid transform of an existing display. Each frame uses the drag's original
+   * preview. Confirmation rebuilds the display from the source coefficients and tolerances. */
+  bool is_transform_preview = false;
 };
 
 /** Object runtime owns this immutable result; failed evaluation retains its diagnostic. */
@@ -123,5 +122,12 @@ std::optional<MeshEvaluation> translate_mesh_preview(const ReadSnapshot &source,
                                                      const ObjectEvaluation &previous,
                                                      const Mesh &display_mesh,
                                                      const double3 &translation);
+
+/** Transport an interactive rotation using the same coefficient and display checks as Move.
+ * The caller discards this temporary preview when the transform ends. */
+std::optional<MeshEvaluation> rotate_mesh_preview(const ReadSnapshot &source,
+                                                  const ObjectEvaluation &previous,
+                                                  const Mesh &display_mesh,
+                                                  const double4x4 &transform);
 
 }  // namespace blender::bke::nurbs

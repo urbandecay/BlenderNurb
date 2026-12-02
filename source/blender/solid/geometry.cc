@@ -625,7 +625,7 @@ static bool validate_cone_rim_order(const Surface &support,
 }
 
 static bool validate_impl(const Model &m, std::string *error, const Model *trusted_source = nullptr,
-                          bool general = false)
+                          bool general = false, std::vector<double> *spline_bounds = nullptr)
 {
   if (m.next_id == 0 || (trusted_source && m.next_id < trusted_source->next_id)) {
     fail(error, "Invalid source identity counter");
@@ -776,6 +776,9 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
           !std::isfinite(s.start) || !std::isfinite(s.end) || s.start == s.end)))
       goto invalid;
   }
+  if (general && !trusted_source) {
+    detail::precheck_source_spline_trims(m);
+  }
   for (const auto &f : m.faces) {
     if (trusted_source && f.id && f.id < trusted_source->next_id) {
       if (!identity(f.id) || (f.orientation != 1 && f.orientation != -1))
@@ -811,10 +814,20 @@ static bool validate_impl(const Model &m, std::string *error, const Model *trust
               index.curves.at(support.curve) : nullptr;
           const Curve *other = index.curves.contains(support.other_curve) ?
               index.curves.at(support.other_curve) : nullptr;
-          if (!detail::verify_source_parameter_curve(
-                  c, *use.parameter_curve, support, e, use.parameter_tolerance, profile, other))
+          double bound;
+          if (!detail::verify_source_parameter_curve(c,
+                                                       *use.parameter_curve,
+                                                       support,
+                                                       e,
+                                                       use.parameter_tolerance,
+                                                       profile,
+                                                       other,
+                                                       spline_bounds && spline_face ? &bound : nullptr))
           {
             goto invalid;
+          }
+          if (spline_bounds && spline_face) {
+            spline_bounds->push_back(bound);
           }
           if (spline_face) {
             const Vec3 start_uv = evaluate(*use.parameter_curve, use.reversed ? e.end : e.start);
@@ -1141,6 +1154,13 @@ bool validate_source(const Model &m, std::string *error)
   return validate_impl(m, error, nullptr, true);
 }
 
+bool detail::validate_source_spline_bounds(const Model &model,
+                                          std::vector<double> &bounds,
+                                          std::string *error)
+{
+  return validate_impl(model, error, nullptr, true, &bounds);
+}
+
 static bool validate_extrusion_delta(const Profile &profile,
                                     const Model &result,
                                     std::string *error)
@@ -1237,12 +1257,24 @@ invalid_source:
 std::optional<ValidatedModel> ValidatedModel::create(std::shared_ptr<const Model> model,
                                                       std::string *error)
 {
-  if (!model || !validate_source(*model, error))
+  std::vector<double> bounds;
+  if (!model || !detail::validate_source_spline_bounds(*model, bounds, error))
     return {};
-  return ValidatedModel(std::move(model));
+  ValidatedModel result(std::move(model));
+  if (!bounds.empty()) {
+    result.spline_bounds_ = std::make_shared<const std::vector<double>>(std::move(bounds));
+  }
+  return result;
 }
 
 bool ValidatedModel::validate_append(const Model &result, std::string *error) const
+{
+  return validate_append_impl(result, error, nullptr);
+}
+
+bool ValidatedModel::validate_append_impl(const Model &result,
+                                        std::string *error,
+                                        std::vector<double> *spline_bounds) const
 {
   const Model &source = *model_;
   const auto prefix = [&](const auto &before, const auto &after, auto same) {
@@ -1276,17 +1308,33 @@ bool ValidatedModel::validate_append(const Model &result, std::string *error) co
     fail(error, "Append edit changed existing solid geometry");
     return false;
   }
-  return validate_impl(result, error, &source, true);
+  return validate_impl(result, error, &source, true, spline_bounds);
 }
 
 std::optional<ValidatedModel> ValidatedModel::create_appended(std::shared_ptr<const Model> model,
                                                             const ValidatedModel &source,
                                                             std::string *error)
 {
-  if (!model || !source.validate_append(*model, error)) {
+  const auto existing = source.spline_trim_bounds();
+  std::vector<double> bounds(existing.begin(), existing.end());
+  if (bounds.empty()) {
+    const IdIndex<Surface> supports(source.model().surfaces);
+    for (const Face &face : source.model().faces) {
+      if (supports.at(face.surface)->kind == SurfaceKind::BSpline) {
+        for (const auto *loop : loops(face)) {
+          bounds.insert(bounds.end(), loop->size(), std::numeric_limits<double>::infinity());
+        }
+      }
+    }
+  }
+  if (!model || !source.validate_append_impl(*model, error, &bounds)) {
     return {};
   }
-  return ValidatedModel(std::move(model));
+  ValidatedModel result(std::move(model));
+  if (!bounds.empty()) {
+    result.spline_bounds_ = std::make_shared<const std::vector<double>>(std::move(bounds));
+  }
+  return result;
 }
 
 std::optional<Profile> prepare_profile(const Model &source,

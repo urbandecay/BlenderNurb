@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 Blender Authors
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "affine_source_internal.hh"
+#include "SOL_parameter_curves.hh"
 #include "SOL_spline.hh"
 #include "exact_predicates.hh"
 #include "id_index.hh"
@@ -645,10 +646,12 @@ std::optional<EditResult> translate_affine_components(
   return EditResult{std::move(*mapped),normalized};
 }
 
-std::optional<EditResult> transform_source_components(const Model &model,
-                                                      Selection selection,
-                                                      const Affine &matrix,
-                                                      std::string *error)
+static std::optional<EditResult> transform_source_components_impl(
+    const Model &model,
+    Selection selection,
+    const Affine &matrix,
+    std::string *error,
+    const ValidatedModel *translation_source)
 {
   const auto scope = component_scope(model, selection);
   if (!scope) {
@@ -730,8 +733,20 @@ std::optional<EditResult> transform_source_components(const Model &model,
       transform_trimmed_face(face, determinant < 0, trim_stretch);
     }
   }
+  ScopedParameterCurveProofs proofs;
+  if (translation_source) {
+    proofs.reuse_translated_spline_trims(*translation_source, moved, matrix.translation);
+  }
   if (!validate_source(moved, error)) return {};
   return result;
+}
+
+std::optional<EditResult> transform_source_components(const Model &model,
+                                                      Selection selection,
+                                                      const Affine &matrix,
+                                                      std::string *error)
+{
+  return transform_source_components_impl(model, std::move(selection), matrix, error, nullptr);
 }
 
 std::optional<EditResult> translate_source_components(const Model &model,
@@ -890,6 +905,19 @@ void remember_replayed_extrusion(const AffineSourceFrame &frame,
   result.model.affine_source = mapped->affine_source;
 }
 }  // namespace detail
+
+std::optional<EditResult> translate_validated_spline_components(
+    const ValidatedModel &source, Selection selection, const Vec3 translation, std::string *error)
+{
+  const Model &model = source.model();
+  selection = normalize_selection(model, std::move(selection));
+  Affine matrix;
+  matrix.translation = translation;
+  detail::ScopedParameterCurveProofs proofs;
+  proofs.reuse_verified_spline_trims(source);
+  return detail::transform_source_components_impl(
+      model, std::move(selection), matrix, error, &source);
+}
 bool preserve_append_source(const Model &before,Model &after)
 {
   // Recover before clearing optional metadata, including for aliased callers.

@@ -82,7 +82,12 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
                                                int subdivisions,
                                                CornerTopology corner_topology,
                                                double eps,
+                                               std::optional<double> clearance,
                                                std::string *error);
+std::optional<EditResult> chamfer_single_planar_edge(const Model &model,
+                                                    Selection selection,
+                                                    double width,
+                                                    std::string *error);
 std::optional<EditResult> fillet_vertices(const Model &model,
                                          Selection selection,
                                          double width,

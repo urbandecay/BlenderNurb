@@ -49,11 +49,13 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
                                                const std::map<Id, std::vector<Id>> &uses,
                                                const std::map<Id, std::vector<Id>> &vertex_faces,
                                                double width,
-                                               int divisions,
+                                               int subdivisions,
                                                CornerTopology corner_topology,
                                                double eps,
+                                               std::optional<double> clearance,
                                                std::string *error)
 {
+  const int divisions = std::max(1, subdivisions);
   auto reject = [&](const char *s) -> std::optional<EditResult> {
     if (error)
       *error = s;
@@ -63,6 +65,7 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
   std::map<Id, int> count;
   std::set<Id> affected, body_edges;
   std::map<Id, std::vector<Id>> boundaries;
+  std::map<Id, const std::vector<Coedge> *> active_loops;
   std::map<Id, std::vector<Corner>> corners;
   std::map<SlotKey, int> slots;
   std::vector<std::array<int, 2>> pairs;
@@ -87,8 +90,27 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
       return reject("Rounded bevel currently needs a three-face endpoint fan");
   for (const auto &[id, normal] : normals) {
     const Face &f = *face(model, id);
+    const auto affected_loop = [&](const std::vector<Coedge> &loop) {
+      return std::ranges::any_of(loop, [&](const Coedge &use) {
+        const auto &ends = edge(model, use.edge)->vertices;
+        return affected.contains(ends[0]) || affected.contains(ends[1]);
+      });
+    };
+    const auto *active = affected_loop(f.outer) ? &f.outer : nullptr;
+    for (const auto &hole : f.holes) {
+      if (affected_loop(hole)) {
+        if (active) {
+          return reject("Fillet needs one affected boundary per planar face");
+        }
+        active = &hole;
+      }
+    }
+    if (!active) {
+      return reject("Fillet could not find the affected face boundary");
+    }
+    active_loops[id] = active;
     auto &points = boundaries[id];
-    for (Coedge use : f.outer) {
+    for (const Coedge &use : *active) {
       const Edge &e = *edge(model, use.edge);
       points.push_back(e.vertices[use.reversed ? 1 : 0]);
       body_edges.insert(e.id);
@@ -96,7 +118,7 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
     if (f.orientation < 0)
       std::reverse(points.begin(), points.end());
     auto find_edge = [&](Id a, Id b) {
-      for (Coedge use : f.outer) {
+      for (const Coedge &use : *active) {
         const Edge &e = *edge(model, use.edge);
         if ((e.vertices[0] == a && e.vertices[1] == b) ||
             (e.vertices[0] == b && e.vertices[1] == a))
@@ -110,14 +132,15 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
       Corner c{v, find_edge(before, v), find_edge(v, after)};
       const Vec3 a = vertex(model, before)->position - vertex(model, v)->position,
                  b = vertex(model, after)->position - vertex(model, v)->position;
-      if (selected.contains(c.outgoing))
-        c.h0 = length(a - b * (dot(a, b) / dot(b, b)));
-      if (selected.contains(c.incoming))
-        c.h1 = length(b - a * (dot(a, b) / dot(a, a)));
-      if ((selected.contains(c.outgoing) && c.h0 <= eps) ||
-          (selected.contains(c.incoming) && c.h1 <= eps))
-        return reject("Fillet has a degenerate planar corner");
       const bool in = selected.contains(c.incoming), out = selected.contains(c.outgoing);
+      if (out) {
+        c.h0 = dot(a, cross(normal, unit(b)));
+      }
+      if (in) {
+        c.h1 = dot(b, cross(unit(a), normal));
+      }
+      if ((out && !(std::abs(c.h0) > eps)) || (in && !(std::abs(c.h1) > eps)))
+        return reject("Fillet has a degenerate planar corner");
       if (in != out) {
         const Id sharp = in ? c.outgoing : c.incoming;
         rays[{v, sharp}].push_back(
@@ -141,6 +164,9 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
       return reject("Fillet width constraints are ambiguous");
     groups[a] = groups[b] = columns++;
     scales[b] = ray[1].second / ray[0].second;
+    if (scales[b] <= 0) {
+      return reject("Fillet rails move in opposite directions at a shared corner");
+    }
   }
   for (int &group : groups)
     if (group < 0)
@@ -222,8 +248,15 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
       face_station[{c.vertex, f}] = index;
     }
   }
-  for (Station &station : stations)
+  for (Station &station : stations) {
     station.motion = station.motion / station.uses;
+    if (clearance) {
+      const double displacement = length(station.motion);
+      if (displacement > 0) {
+        limit = std::min(limit, *clearance / displacement);
+      }
+    }
+  }
   auto motion = [&](Id v, Id e) {
     auto it = edge_station.find({v, e});
     return it == edge_station.end() ? Vec3{} : stations[it->second].motion;
@@ -301,12 +334,10 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
     }
     const Id id = out.next_id++;
     /* Own the curve value: appending more curves may reallocate out.curves. */
-    Curve geometry{id,
-                   CurveKind::RationalQuadratic,
-                   vertex(out, a)->position,
-                   control,
-                   vertex(out, b)->position,
-                   {1, weight, 1}};
+    const Vec3 first = vertex(out, a)->position, last = vertex(out, b)->position;
+    Curve geometry = subdivisions > 0 ?
+                         Curve{id, CurveKind::RationalQuadratic, first, control, last, {1, weight, 1}} :
+                         Curve{id, CurveKind::Line, first, last - first};
     out.curves.push_back(geometry);
     Ref ref{id, a, b, false, geometry};
     profiles[key] = ref;
@@ -421,14 +452,30 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
       last.reversed = !last.reversed;
       Surface s;
       s.id = out.next_id++;
-      s.kind = SurfaceKind::Ruled;
-      s.curve = refs[0].curve;
-      s.other_curve = refs[1].curve;
-      s.reverse_first = refs[0].reverse;
-      s.reverse_second = refs[1].reverse;
-      s.start = u0;
-      s.end = u1;
-      const Vec3 n = ruled_normal(s, refs[0].geometry, refs[1].geometry, (u0 + u1) * .5, .5);
+      Vec3 n;
+      if (subdivisions > 0) {
+        s.kind = SurfaceKind::Ruled;
+        s.curve = refs[0].curve;
+        s.other_curve = refs[1].curve;
+        s.reverse_first = refs[0].reverse;
+        s.reverse_second = refs[1].reverse;
+        s.start = u0;
+        s.end = u1;
+        n = ruled_normal(s, refs[0].geometry, refs[1].geometry, (u0 + u1) * .5, .5);
+      }
+      else {
+        s.kind = SurfaceKind::Plane;
+        s.origin = vertex(out, a)->position;
+        s.u = vertex(out, b)->position - s.origin;
+        s.v = vertex(out, d)->position - s.origin;
+        n = cross(s.u, s.v);
+        const double magnitude = length(n);
+        if (!(magnitude > eps * eps) ||
+            std::abs(dot(vertex(out, c)->position - s.origin, n / magnitude)) > eps)
+        {
+          return reject("The chamfer rails do not bound a planar face");
+        }
+      }
       const int orientation = dot(n, normals.at(adjacent[0]) + normals.at(adjacent[1])) > 0 ? 1 :
                                                                                               -1;
       const Id face_id = out.next_id++;
@@ -438,6 +485,9 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
     }
   }
   for (const auto &[f, list] : corners) {
+    const Face &original_face = *face(model, f);
+    const auto &original_loop = *active_loops.at(f);
+    Face rebuilt = original_face;
     std::vector<Coedge> loop;
     for (size_t i = 0; i < list.size(); ++i) {
       const Corner &c = list[i], &next = list[(i + 1) % list.size()];
@@ -445,14 +495,20 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
         loop.push_back(line(stations[face_station.at({c.vertex, f})].vertex,
                             stations[face_station.at({next.vertex, f})].vertex));
       else {
-        const Coedge use = keep_or_rebuild(c.outgoing,
-                                           c.vertex,
-                                           next.vertex,
-                                           station_vertex(c.vertex, c.outgoing),
-                                           station_vertex(next.vertex, c.outgoing));
+        Coedge use = keep_or_rebuild(c.outgoing,
+                                    c.vertex,
+                                    next.vertex,
+                                    station_vertex(c.vertex, c.outgoing),
+                                    station_vertex(next.vertex, c.outgoing));
         if (!use.edge)
           return reject("Fillet would need to move an existing curved boundary edge");
-        loop.push_back(use);
+        const Edge &original = *edge(model, c.outgoing);
+        if (use.edge == original.id && edge(out, use.edge)->curve == original.curve) {
+          const Coedge &saved = *std::ranges::find(original_loop, original.id, &Coedge::edge);
+          use.parameter_curve = saved.parameter_curve;
+          use.parameter_tolerance = saved.parameter_tolerance;
+        }
+        loop.push_back(std::move(use));
       }
       if (affected.contains(next.vertex) && !face_station.contains({next.vertex, f})) {
         const Id a = station_vertex(next.vertex, next.incoming),
@@ -472,13 +528,17 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
         }
       }
     }
-    Face rebuilt = *face(model, f);
-    rebuilt.outer = std::move(loop);
     rebuilt.group = 0;
     if (rebuilt.orientation < 0) {
-      std::reverse(rebuilt.outer.begin(), rebuilt.outer.end());
-      for (Coedge &use : rebuilt.outer)
+      std::reverse(loop.begin(), loop.end());
+      for (Coedge &use : loop)
         use.reversed = !use.reversed;
+    }
+    if (&original_loop == &original_face.outer) {
+      rebuilt.outer = std::move(loop);
+    }
+    else {
+      rebuilt.holes[&original_loop - original_face.holes.data()] = std::move(loop);
     }
     out.faces.push_back(std::move(rebuilt));
   }
@@ -591,7 +651,7 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
   });
   result.selection.active = result.selection.faces.front();
   result.selection = normalize_selection(out, std::move(result.selection));
-  if (!validate_body(out, result.selection.active, error))
+  if (!validate_source_body(out, result.selection.active, error))
     return {};
   return result;
 }

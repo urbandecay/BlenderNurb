@@ -116,6 +116,83 @@ class SolidBooleanContractTest(unittest.TestCase):
         # Integrate the union of the two rounded rectangular sections across Z.
         self.assertAlmostEqual(self.volume(obj), 8.58825279, delta=.009)
 
+    def test_union_rounded_block_with_lower_planar_extension(self):
+        def add_profile(z):
+            self.assertEqual(bpy.ops.curve.draw_rectangle(
+                mode='CORNER_CORNER',
+                points=f'-1 -1 {z} 1 -1 {z} 1 1 {z} -1 1 {z} -1 -1 {z}'), {'FINISHED'})
+
+        reference = None
+        for use_boolean in (False, True):
+            self.setUp()
+            self.assertEqual(bpy.ops.solid.sketch_add(type='EMPTY'), {'FINISHED'})
+            bottom = 1 if use_boolean else 0
+            add_profile(bottom)
+            self.assertEqual(bpy.ops.solid.extrude(distance=3 - bottom), {'FINISHED'})
+            self.source_select('EDGE', lambda edge: all(v.co.z == 3 for v in edge.verts))
+            self.assertEqual(bpy.ops.solid.bevel(offset=.25, segments=4, corner_topology='QUADS'),
+                             {'FINISHED'})
+            obj = bpy.context.object
+            if use_boolean:
+                bpy.ops.mesh.select_all(action='DESELECT')
+                add_profile(0)
+                self.assertEqual(bpy.ops.solid.extrude(distance=1.5), {'FINISHED'})
+                self.source_select('FACE', lambda face: True)
+                self.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID'),
+                                 {'FINISHED'})
+            self.assertTrue(obj.data.is_solid_model)
+            counts = self.native_counts(obj)
+            volume = self.volume(obj)
+            self.source_select('FACE', lambda face: all(v.co.z == 3 for v in face.verts))
+            self.assertEqual(bpy.ops.solid.extrude(distance=.4), {'FINISHED'})
+            self.assertEqual(self.native_counts(obj), (counts[0] + 4, counts[1] + 8, counts[2] + 4))
+            self.assertAlmostEqual(self.volume(obj) - volume, .9, delta=.003)
+            if reference is None:
+                reference = counts, volume
+            else:
+                self.assertEqual(counts, reference[0])
+                self.assertAlmostEqual(volume, reference[1], delta=.003)
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, 'rounded-boolean-block.blend')
+                    self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=path), {'FINISHED'})
+                    self.assertEqual(bpy.ops.wm.open_mainfile(filepath=path), {'FINISHED'})
+                    reopened = bpy.context.object
+                    self.assertEqual(self.native_counts(reopened),
+                                     (counts[0] + 4, counts[1] + 8, counts[2] + 4))
+                    self.assertAlmostEqual(self.volume(reopened), volume + .9, delta=.003)
+                    obj = reopened
+
+            self.source_select('EDGE', lambda edge: all(v.co.y == -1 and v.co.z == 0
+                                                         for v in edge.verts))
+            before_bevel = self.volume(obj)
+            self.assertEqual(bpy.ops.solid.bevel(offset=.1, segments=1), {'FINISHED'})
+            self.assertEqual(self.native_counts(obj), (counts[0] + 6, counts[1] + 11, counts[2] + 5))
+            mesh = bmesh.from_edit_mesh(obj.data)
+            self.assertTrue(all(edge.is_manifold and edge.is_contiguous for edge in mesh.edges))
+            self.assertAlmostEqual(before_bevel - self.volume(obj),
+                                   2 * .1**2 * (1 - math.pi / 4), delta=.00015)
+
+            self.source_select('EDGE', lambda edge: all(v.co.y == 1 and v.co.z == 0
+                                                         for v in edge.verts))
+            before_chamfer = self.volume(obj)
+            self.assertEqual(bpy.ops.solid.bevel(offset=.1, segments=0), {'FINISHED'})
+            self.assertEqual(self.native_counts(obj), (counts[0] + 8, counts[1] + 14, counts[2] + 6))
+            mesh = bmesh.from_edit_mesh(obj.data)
+            self.assertTrue(all(edge.is_manifold and edge.is_contiguous for edge in mesh.edges))
+            bevel_volume = self.volume(obj)
+            self.assertAlmostEqual(before_chamfer - bevel_volume, .01, delta=.00015)
+
+            with tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, 'beveled-rounded-block.blend')
+                self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=path), {'FINISHED'})
+                self.assertEqual(bpy.ops.wm.open_mainfile(filepath=path), {'FINISHED'})
+                reopened = bpy.context.object
+                self.assertEqual(self.native_counts(reopened),
+                                 (counts[0] + 8, counts[1] + 14, counts[2] + 6))
+                self.assertAlmostEqual(self.volume(reopened), bevel_volume, delta=1e-6)
+                mesh = bmesh.from_edit_mesh(reopened.data)
+                self.assertTrue(all(edge.is_manifold and edge.is_contiguous for edge in mesh.edges))
+
     def make_rotated_cylinder_pair(self, offset, stretch=1, radial_scale=1):
         self.assertEqual(bpy.ops.solid.sketch_add(type='CIRCLE', size=1), {'FINISHED'})
         self.assertEqual(bpy.ops.solid.extrude(distance=2), {'FINISHED'})
@@ -268,7 +345,7 @@ class SolidBooleanContractTest(unittest.TestCase):
                 self.assertEqual(len(bpy.context.scene.objects), 1)
                 self.assertEqual(tuple(bpy.context.tool_settings.mesh_select_mode),
                                  (False, False, True))
-                self.assertEqual(obj.data.solid_faces_count, 18 if spacing == 1 else 16)
+                self.assertEqual(obj.data.solid_faces_count, 8)
                 self.assertTrue(all(face.select for face in bmesh.from_edit_mesh(obj.data).faces))
                 overlap = 2 * math.acos(spacing / 2) - .5 * spacing * math.sqrt(4 - spacing * spacing)
                 expected = 2 * (3 * math.pi - 2 * overlap)
@@ -298,7 +375,7 @@ class SolidBooleanContractTest(unittest.TestCase):
         obj = self.make_three_cylinder_chain(1.25, .5)
         self.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID'), {'FINISHED'})
         self.assertEqual(obj.mode, 'EDIT')
-        self.assertEqual(obj.data.solid_faces_count, 16)
+        self.assertEqual(obj.data.solid_faces_count, 8)
         self.assertEqual(len(bpy.context.scene.objects), 1)
         distance = math.hypot(1.25, .5)
         overlap = 2 * math.acos(distance / 2) - .5 * distance * math.sqrt(4 - distance * distance)
@@ -625,14 +702,14 @@ class SolidBooleanContractTest(unittest.TestCase):
             bpy.context.preferences.edit.use_global_undo = True
             self.assertEqual(bpy.ops.ed.undo_push(message='Before native analytic Boolean'), {'FINISHED'})
             self.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID'), {'FINISHED'})
-            self.assertEqual(bpy.context.object.data.solid_faces_count, 18)
+            self.assertEqual(bpy.context.object.data.solid_faces_count, 8)
             self.assertEqual(bpy.ops.ed.undo_push(message='After native analytic Boolean'), {'FINISHED'})
             self.assertEqual(bpy.ops.ed.undo(), {'FINISHED'})
             self.assertEqual(bpy.context.object.mode, 'EDIT')
             self.assertEqual(bpy.context.object.data.solid_faces_count, 9)
             self.assertEqual(bpy.ops.ed.redo(), {'FINISHED'})
             self.assertEqual(bpy.context.object.mode, 'EDIT')
-            self.assertEqual(bpy.context.object.data.solid_faces_count, 18)
+            self.assertEqual(bpy.context.object.data.solid_faces_count, 8)
             self.assertTrue(bpy.context.object.data.is_solid_model)
             self.assertGreater(self.volume(bpy.context.object), 0)
         finally:
@@ -977,7 +1054,8 @@ class SolidBooleanContractTest(unittest.TestCase):
         self.assertEqual(bpy.ops.solid.extrude(distance=2), {'FINISHED'})
         self.select_boolean_cutter(1, -1)
         self.assertEqual(bpy.ops.solid.boolean(
-            operation_mode='SUBTRACT', solver='SOLID', swap_subtract=True), {'FINISHED'})
+            operation_mode='SUBTRACT', solver='SOLID', swap_subtract=True,
+            limited_dissolve=True), {'FINISHED'})
         before = self.volume(bpy.context.object)
         self.assertAlmostEqual(before, 4.9118, delta=.02)
 
@@ -996,8 +1074,8 @@ class SolidBooleanContractTest(unittest.TestCase):
         self.assertEqual(bpy.ops.solid.fill(), {'FINISHED'})
         self.assertEqual(bpy.ops.solid.extrude(distance=5), {'FINISHED'})
         self.select_boolean_cutter(1, -2)
-        self.assertEqual(bpy.ops.solid.boolean(operation_mode='INTERSECT', solver='SOLID'),
-                         {'FINISHED'})
+        self.assertEqual(bpy.ops.solid.boolean(
+            operation_mode='INTERSECT', solver='SOLID', limited_dissolve=True), {'FINISHED'})
         result = bmesh.from_edit_mesh(obj.data)
         # In this half of the stock, the groove reaches both side walls and the
         # top. The two corner pockets and the main piece have separate interiors.
@@ -1493,7 +1571,7 @@ class SolidBooleanContractTest(unittest.TestCase):
 
     def test_union_across_native_cylinder_crease(self):
         # Recut both the older compact sweep and the general solver's partitioned result.
-        for first_solver, face_count in (('EXACT', 13), ('SOLID', 21)):
+        for first_solver, face_count in (('EXACT', 13), ('SOLID', 16)):
             with self.subTest(first_solver=first_solver):
                 self.setUp()
                 obj = self.make_tilted_cylinder_chain(
@@ -1555,33 +1633,41 @@ class SolidBooleanContractTest(unittest.TestCase):
         # Finite section integration of the joined pair plus the untouched body.
         self.assertAlmostEqual(mesh.calc_volume(signed=True), 13.83515225, delta=.04)
 
-        def check_result():
+        def check_result(face_count):
             current = bpy.context.object
             self.assertTrue(current.data.is_solid_model)
             self.assertEqual(current.mode, 'EDIT')
-            self.assertEqual(current.data.solid_faces_count, 23)
+            self.assertEqual(current.data.solid_faces_count, face_count)
             result = bmesh.from_edit_mesh(current.data)
             self.assertTrue(all(edge.is_contiguous for edge in result.edges))
             self.assertTrue(all(vertex.is_manifold for vertex in result.verts))
             self.assertEqual(len(self.connected_mesh_components(result)), 1)
-            self.assertAlmostEqual(result.calc_volume(signed=True), 12.06260167, delta=.04)
+            volume = result.calc_volume(signed=True)
+            self.assertAlmostEqual(volume, 12.06260167, delta=.04)
+            return volume
 
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, 'oblique-chain-first-union.blend')
             bpy.ops.object.mode_set(mode='OBJECT')
             bpy.ops.wm.save_as_mainfile(filepath=path)
-            bpy.ops.wm.open_mainfile(filepath=path)
-            bpy.ops.object.mode_set(mode='EDIT')
-            self.source_select('FACE', lambda face: True)
-            self.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID'), {'FINISHED'})
-            check_result()
+            volumes = []
+            for dissolve, face_count in ((True, 17), (False, 23)):
+                with self.subTest(limited_dissolve=dissolve):
+                    bpy.ops.wm.open_mainfile(filepath=path)
+                    bpy.ops.object.mode_set(mode='EDIT')
+                    self.source_select('FACE', lambda face: True)
+                    self.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID',
+                                                           limited_dissolve=dissolve), {'FINISHED'})
+                    volumes.append(check_result(face_count))
 
-            path = os.path.join(directory, 'oblique-chain-result.blend')
-            bpy.ops.object.mode_set(mode='OBJECT')
-            bpy.ops.wm.save_as_mainfile(filepath=path)
-            bpy.ops.wm.open_mainfile(filepath=path)
-            bpy.ops.object.mode_set(mode='EDIT')
-            check_result()
+                    result_path = os.path.join(directory, 'oblique-chain-result.blend')
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                    bpy.ops.wm.save_as_mainfile(filepath=result_path)
+                    bpy.ops.wm.open_mainfile(filepath=result_path)
+                    bpy.ops.object.mode_set(mode='EDIT')
+                    check_result(face_count)
+            if len(volumes) == 2:
+                self.assertAlmostEqual(volumes[0], volumes[1], delta=1e-5)
 
     def test_union_reuses_saved_oblique_rim(self):
         obj = self.make_tilted_cylinder_chain(
@@ -1597,7 +1683,7 @@ class SolidBooleanContractTest(unittest.TestCase):
         def check_result():
             current = bpy.context.object
             self.assertTrue(current.data.is_solid_model)
-            self.assertEqual(current.data.solid_faces_count, 21)
+            self.assertEqual(current.data.solid_faces_count, 16)
             mesh = bmesh.from_edit_mesh(current.data)
             self.assertTrue(all(edge.is_contiguous for edge in mesh.edges))
             self.assertTrue(all(vertex.is_manifold for vertex in mesh.verts))
@@ -1630,7 +1716,7 @@ class SolidBooleanContractTest(unittest.TestCase):
         def check_result():
             current = bpy.context.object
             self.assertTrue(current.data.is_solid_model)
-            self.assertEqual(current.data.solid_faces_count, 24)
+            self.assertEqual(current.data.solid_faces_count, 19)
             preview = bmesh.from_edit_mesh(current.data)
             self.assertTrue(all(edge.is_contiguous for edge in preview.edges))
             self.assertTrue(all(vertex.is_manifold for vertex in preview.verts))
@@ -1934,7 +2020,7 @@ class SolidBooleanContractTest(unittest.TestCase):
             solid = bpy.context.object
             self.assertTrue(solid.data.is_solid_model)
             self.assertEqual(solid.mode, 'EDIT')
-            self.assertEqual(solid.data.solid_faces_count, 24)
+            self.assertEqual(solid.data.solid_faces_count, 22)
             mesh = bmesh.from_edit_mesh(solid.data)
             self.assertTrue(all(edge.is_contiguous for edge in mesh.edges))
             self.assertTrue(all(vertex.is_manifold for vertex in mesh.verts))

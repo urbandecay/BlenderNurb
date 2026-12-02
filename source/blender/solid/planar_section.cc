@@ -552,6 +552,15 @@ PlanarFaceSection section_planar_face(const Model &source, Id face_id, const Sur
       result.status = BoundaryPlaneStatus::Resolved;
       return result;
     }
+    if (opposing_face && intersection->state == SurfaceIntersectionState::Uncertain &&
+        boundary.events.empty() && boundary.coincident_edges.empty())
+    {
+      /* A line through a bounded planar face must meet its boundary. A completed query with
+       * no contacts excludes a finite cut even when nearly parallel supports have no stable
+       * intersection line in world coordinates. */
+      result.status = BoundaryPlaneStatus::Resolved;
+      return result;
+    }
     if (intersection->state != SurfaceIntersectionState::Curves ||
         intersection->curves.size() != 1 || intersection->curves[0].kind != CurveKind::Line)
       throw Failure{BoundaryPlaneStatus::Unresolved,"Planar section needs resolved noncoincident support and borders"};

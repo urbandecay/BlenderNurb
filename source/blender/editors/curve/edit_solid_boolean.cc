@@ -10,6 +10,7 @@
 #include "SOL_parametric.hh"
 #include "SOL_sheet_split.hh"
 #include "SOL_boolean_replay.hh"
+#include "SOL_unify.hh"
 #include "curve_intern.hh"
 #include "id_index.hh"
 #include "solid_cylinder_boolean.hh"
@@ -70,6 +71,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -960,6 +962,28 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
     solid::Model model;
     FaceOrigins origins;
   };
+  const bool dissolve = !preserve_source_faces && RNA_boolean_get(op->ptr, "limited_dissolve");
+  const bool dissolve_each = dissolve && RNA_boolean_get(op->ptr, "dissolve_per_iteration");
+  const auto dissolve_planar_seams = [](Operand &operand) {
+    if (operand.model.faces.empty()) {
+      return;
+    }
+    std::map<Id, Id> merged_sources;
+    auto simplified = solid::boolean_unify_coplanar_faces(operand.model, nullptr, &merged_sources);
+    if (!simplified || merged_sources.empty()) {
+      return;
+    }
+    FaceOrigins origins;
+    for (const solid::Face &face : simplified->faces) {
+      const auto merged = merged_sources.find(face.id);
+      const Id previous = merged == merged_sources.end() ? face.id : merged->second;
+      if (const auto origin = operand.origins.find(previous); origin != operand.origins.end()) {
+        origins.emplace(face.id, origin->second);
+      }
+    }
+    operand.model = std::move(*simplified);
+    operand.origins = std::move(origins);
+  };
   auto face_ids = [](const solid::Model &m) {
     FaceSet result;
     for (const solid::Face &face : m.faces)
@@ -1034,6 +1058,9 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
         {
           result.origins.emplace(entry.face, origin->second);
         }
+      }
+      if (dissolve_each) {
+        dissolve_planar_seams(result);
       }
       return result;
     };
@@ -1230,7 +1257,10 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
     return {};
   const size_t first_vertex = result.model.vertices.size(), first_edge = result.model.edges.size(),
                first_face = result.model.faces.size();
-  for (const Operand &output : outputs) {
+  for (Operand &output : outputs) {
+    if (dissolve && !dissolve_each) {
+      dissolve_planar_seams(output);
+    }
     if (!append_source_components(
             result.model, output.model, face_ids(output.model), {}, &face_origins, &output.origins))
     {

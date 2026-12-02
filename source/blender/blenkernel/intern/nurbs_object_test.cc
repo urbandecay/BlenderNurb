@@ -231,7 +231,7 @@ TEST_F(NurbsObjectEvaluationTest, TranslationPreviewHandoffAndFinalSourceEvaluat
   this->refresh();
   const auto during = this->evaluated()->runtime->nurbs_evaluation;
   ASSERT_TRUE(during && during->result);
-  EXPECT_TRUE(during->result->is_translation_preview);
+  EXPECT_TRUE(during->result->is_transform_preview);
   EXPECT_TRUE(during->result->reused_evaluation);
   EXPECT_EQ(during->result->source, edit.read_snapshot());
   const auto current = edit.read_snapshot();
@@ -239,7 +239,7 @@ TEST_F(NurbsObjectEvaluationTest, TranslationPreviewHandoffAndFinalSourceEvaluat
   this->refresh();
   const auto final = this->evaluated()->runtime->nurbs_evaluation;
   ASSERT_TRUE(final && final->result);
-  EXPECT_FALSE(final->result->is_translation_preview);
+  EXPECT_FALSE(final->result->is_transform_preview);
   EXPECT_EQ(edit.prepared_evaluation(edit.read_snapshot()), nullptr);
   const auto fresh = evaluate_mesh(edit.read_snapshot(), original->options);
   ASSERT_TRUE(fresh);

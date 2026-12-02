@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
 
-#include "SOL_geometry.hh"
+#include "SOL_parametric.hh"
 
 #include <set>
 
@@ -24,10 +24,35 @@ bool have_same_spline_ruling_profile(const Surface &first, const Surface &second
  * world axis. U follows the profile and V spans the sweep on [0, 1]. */
 std::optional<AxisAlignedSplineSweep> axis_aligned_spline_sweep(const Surface &surface);
 
+/** Recognize the exact linear sweep direction and stations of a spline.
+ * The profile can curve back on itself. Prove finite chart contact separately. */
+std::optional<AxisAlignedSplineSweep> uniform_axis_aligned_spline_sweep(const Surface &surface);
+
+struct AffineTrimRectangle {
+  SurfaceDomain domain;
+  /** Indices of U-constant and V-constant coedges, in increasing coordinate order. */
+  std::array<std::array<std::vector<size_t>, 2>, 2> sides;
+};
+
+std::optional<AffineTrimRectangle> affine_trim_rectangle(const Model &model,
+                                                        const Face &face,
+                                                        size_t &work);
+
 bool have_same_spline_sweep_profile(const Surface &first,
                                     const AxisAlignedSplineSweep &a,
                                     const Surface &second,
                                     const AxisAlignedSplineSweep &b);
+
+/** Compare two native affine rim maps in the common swept coordinates. */
+bool same_swept_parameter_map(const Curve &first,
+                              const Curve &second,
+                              const std::array<AxisAlignedSplineSweep, 2> &sweeps);
+
+/** Prove that a shared rim lies across, rather than along, the same sweep. */
+bool same_spline_sweep_station(const Surface &first,
+                               const Curve &first_map,
+                               const Surface &second,
+                               const Curve &second_map);
 
 /** Prove that contacts between Bézier patches are isolated boundary points
  * or lie entirely along already shared straight native borders. */

@@ -19,6 +19,7 @@
 #include "spline_chart_boundary.hh"
 #include "spline_plane_face.hh"
 #include "spline_plane_internal.hh"
+#include "spline_sweep.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -2804,6 +2805,151 @@ std::optional<PointClassification> classify_face_point(const Model &model,
   }
 }
 
+/** Classify a complete linear sweep by its bounded planar cross-section.
+ * A regular half-circle wall cannot have an invertible fixed-axis UV
+ * projection including both ends. Its independently verified cap and
+ * sweep interval still define every cross-section of the closed body. */
+static std::optional<std::vector<State>> classify_capped_spline_sweep(
+    const Model &model,
+    const std::vector<const Face *> &faces,
+    std::span<const Vec3> points,
+    ClassificationTolerance tolerance)
+{
+  if (faces.size() < 4 || faces.size() > 66) {
+    return {};
+  }
+  std::array<const Face *, 2> caps{};
+  std::vector<const Face *> walls;
+  std::optional<int> axis;
+  for (const Face *face : faces) {
+    const auto *support = surface(model, face->surface);
+    if (!support) {
+      return {};
+    }
+    if (support->kind == SurfaceKind::Plane && !caps[1]) {
+      caps[bool(caps[0])] = face;
+      continue;
+    }
+    const auto sweep = detail::uniform_axis_aligned_spline_sweep(*support);
+    if (!sweep || (axis && sweep->world_axis != *axis)) {
+      return {};
+    }
+    axis = sweep->world_axis;
+    walls.push_back(face);
+  }
+  if (!axis || !caps[1]) {
+    return {};
+  }
+  const int vertical = *axis;
+  std::array<double, 2> height;
+  std::array<std::set<Id>, 2> rims;
+  size_t work = 8192;
+  for (int i = 0; i < 2; ++i) {
+    const Surface &plane = *surface(model, caps[i]->surface);
+    if (plane.u[vertical] != 0 || plane.v[vertical] != 0) {
+      return {};
+    }
+    height[i] = plane.origin[vertical];
+    const auto add = [&](const std::vector<Coedge> &loop) {
+      if (loop.size() > work) {
+        return false;
+      }
+      work -= loop.size();
+      return std::ranges::all_of(loop, [&](const Coedge &use) {
+        return rims[i].insert(use.edge).second;
+      });
+    };
+    if (!add(caps[i]->outer) || !std::ranges::all_of(caps[i]->holes, add)) {
+      return {};
+    }
+  }
+  if (height[0] == height[1]) {
+    return {};
+  }
+  const auto [low, high] = std::minmax(height[0], height[1]);
+  struct StationRim {
+    const Surface *support;
+    const Curve *map;
+    bool upper;
+  };
+  std::map<Id, StationRim> interior_rims;
+  const IdIndex<Edge> edges(model.edges);
+  const IdIndex<Vertex> vertices(model.vertices);
+  double map_error = 0;
+  for (const Face *wall : walls) {
+    const auto &support = *surface(model, wall->surface);
+    const auto sweep = detail::uniform_axis_aligned_spline_sweep(support);
+    const auto rectangle = detail::affine_trim_rectangle(model, *wall, work);
+    if (!sweep || !rectangle || rectangle->domain.min[1] < 0 || rectangle->domain.max[1] > 1) {
+      return {};
+    }
+    for (int station = 0; station < 2; ++station) {
+      const double uv = station ? rectangle->domain.max[1] : rectangle->domain.min[1];
+      const auto [sweep_low, sweep_high] = sweep->interval;
+      const bool upper = bool(station) == (sweep_low < sweep_high);
+      for (size_t i : rectangle->sides[1][station]) {
+        const Coedge &rim = wall->outer[i];
+        const Edge &edge = *edges.at(rim.edge);
+        const double z = vertices.at(edge.vertices[0])->position[vertical];
+        if (z < low || z > high || z != vertices.at(edge.vertices[1])->position[vertical] ||
+            detail::exact::product_sum_sign(
+                {{sweep_low}, {-sweep_low, uv}, {sweep_high, uv}, {-z}}) != 0)
+        {
+          return {};
+        }
+        map_error = std::max(map_error, rim.parameter_tolerance);
+        if (z == height[0] || z == height[1]) {
+          if (upper != (z == high) || !rims[z == height[1]].erase(rim.edge)) {
+            return {};
+          }
+          continue;
+        }
+        const auto [other, first_use] = interior_rims.emplace(
+            rim.edge, StationRim{&support, rim.parameter_curve.get(), upper});
+        if (!first_use) {
+          const StationRim &neighbor = other->second;
+          if (upper == neighbor.upper ||
+              !detail::same_spline_sweep_station(
+                  support, *rim.parameter_curve, *neighbor.support, *neighbor.map))
+          {
+            return {};
+          }
+          interior_rims.erase(other);
+        }
+      }
+    }
+  }
+  if (!rims[0].empty() || !rims[1].empty() || !interior_rims.empty() || !validate_source(model)) {
+    return {};
+  }
+  bool source_validated = true;
+  const auto cap = support_for(model, *caps[0], &source_validated);
+  if (cap.ill_conditioned) {
+    return {};
+  }
+  const ClassificationTolerance trim_tolerance{tolerance.distance + map_error, tolerance.angle};
+  const double band = trim_tolerance.distance + roundoff * std::max(std::abs(low), std::abs(high));
+  std::vector<State> states;
+  states.reserve(points.size());
+  for (Vec3 point : points) {
+    const double z = point[vertical];
+    if (z < low - band || z > high + band) {
+      states.push_back(State::Outside);
+      continue;
+    }
+    point[vertical] = height[0];
+    State state = trim_inside(model, *caps[0], cap, point, trim_tolerance);
+    if (state == State::Inside && (z <= low + band || z >= high - band)) {
+      state = z == low || z == high ? State::Boundary : State::Uncertain;
+    }
+    else if (state == State::Boundary && z != height[0]) {
+      state = State::Uncertain;
+    }
+    states.push_back(state);
+  }
+  return states;
+}
+
 std::optional<std::vector<PointClassification>> classify_body_points(
     const Model &model, const std::vector<Id> &face_ids, std::span<const Vec3> points,
     ClassificationTolerance tolerance, std::string *error)
@@ -2855,6 +3001,11 @@ std::optional<std::vector<PointClassification>> classify_body_points(
       // The face charts can each be regular even when they admit no common
       // fixed-axis graph. Use the full line/surface root proof in that case.
       interval_splines = !spline_ray;
+    }
+    if (interval_splines) {
+      if (auto states = classify_capped_spline_sweep(model, faces, points, tolerance)) {
+        return states;
+      }
     }
     bool source_validated = false;
     supports.reserve(faces.size());

@@ -5,6 +5,7 @@
 
 #include "SOL_boolean.hh"
 #include "SOL_classify.hh"
+#include "SOL_parameter_curves.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <numbers>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace blender::solid {
@@ -35,6 +37,25 @@ std::vector<const std::vector<Coedge> *> loops(const Face &face)
     result.push_back(&hole);
   }
   return result;
+}
+
+/** A tangent contact can have separate edges on the same carrier. Removing
+ * the faces between them would put a doubled-back slit in one planar trim. */
+bool overlapping_boundary_trims(const Model &model,
+                                const std::vector<std::vector<Coedge>> &boundaries)
+{
+  std::vector<std::tuple<Id, double, double>> trims;
+  for (const auto &loop : boundaries) {
+    for (const Coedge &use : loop) {
+      const Edge &rim = *edge(model, use.edge);
+      const auto [low, high] = std::minmax(rim.start, rim.end);
+      trims.emplace_back(rim.curve, low, high);
+    }
+  }
+  std::sort(trims.begin(), trims.end());
+  return std::adjacent_find(trims.begin(), trims.end(), [](const auto &a, const auto &b) {
+           return std::get<0>(a) == std::get<0>(b) && std::get<1>(b) < std::get<2>(a);
+         }) != trims.end();
 }
 
 using WideVector = std::array<long double, 3>;
@@ -329,7 +350,7 @@ std::optional<Edge> joined_edge(const Model &model, const Edge &a, const Edge &b
   return result;
 }
 
-void simplify_boundary_edges(Model &model)
+void simplify_boundary_edges(Model &model, bool preserve_maps = false)
 {
   for (;;) {
     std::map<Id, std::vector<Id>> incidence, faces;
@@ -356,12 +377,40 @@ void simplify_boundary_edges(Model &model)
       if (!merged) {
         continue;
       }
+      if (preserve_maps &&
+          !std::ranges::all_of(faces[a.id], [&](Id id) {
+            return surface(model, face(model, id)->surface)->kind == SurfaceKind::Plane;
+          }))
+      {
+        continue;
+      }
       Model trial = model;
       bool compatible = true;
       for (Face &face : trial.faces) {
-        compatible &= replace_pair(model, face.outer, a.id, b.id, junction);
-        for (auto &hole : face.holes) {
-          compatible &= replace_pair(model, hole, a.id, b.id, junction);
+        const auto replace = [&](std::vector<Coedge> &loop) {
+          if (!replace_pair(model, loop, a.id, b.id, junction)) {
+            return false;
+          }
+          if (preserve_maps) {
+            for (Coedge &use : loop) {
+              if (use.edge != a.id || !use.parameter_curve) {
+                continue;
+              }
+              auto map = planar_parameter_curve(*curve(model, merged->curve),
+                                                *merged,
+                                                *surface(model, face.surface),
+                                                use.parameter_tolerance);
+              if (!map) {
+                return false;
+              }
+              use.parameter_curve = std::make_shared<const Curve>(std::move(*map));
+            }
+          }
+          return true;
+        };
+        if (!replace(face.outer) || !std::ranges::all_of(face.holes, replace)) {
+          compatible = false;
+          break;
         }
       }
       if (!compatible) {
@@ -372,7 +421,7 @@ void simplify_boundary_edges(Model &model)
       std::erase_if(trial.edges, [&](const Edge &boundary) { return boundary.id == b.id; });
       /* Structured nonplanar patches may require a particular edge template.
        * A merge is optional and must preserve that native representation. */
-      if (!validate(trial)) {
+      if (!(preserve_maps ? validate_source(trial) : validate(trial))) {
         continue;
       }
       model = std::move(trial);
@@ -394,26 +443,44 @@ bool boolean_same_planar_support(const Surface &first, const Surface &second)
          same_plane(first, second);
 }
 
-std::optional<Model> boolean_unify_coplanar_faces(const Model &source, std::string *error)
+std::optional<Model> boolean_unify_coplanar_faces(const Model &source,
+                                                  std::string *error,
+                                                  std::map<Id, Id> *merged_sources)
 {
   try {
+    const detail::ScopedParameterCurveProofs parameter_proofs;
     std::string message;
-    if (!validate(source, &message)) {
+    const bool general = merged_sources || !validate(source, &message);
+    if (general && !validate_source(source, &message)) {
       throw std::runtime_error(message);
     }
     std::map<Id, std::vector<size_t>> adjacent;
     std::vector<size_t> parent(source.faces.size());
+    std::vector<Id> source_ids;
+    std::vector<bool> eligible(source.faces.size(), false);
     for (size_t i = 0; i < source.faces.size(); ++i) {
       parent[i] = i;
       const Face &face = source.faces[i];
-      if (!validate_body(source, face.id, &message)) {
+      source_ids.push_back(face.id);
+      if (!general && !validate_body(source, face.id, &message)) {
         throw std::runtime_error("Coplanar unification needs a closed native boundary: " + message);
       }
+      eligible[i] = surface(source, face.surface)->kind == SurfaceKind::Plane &&
+                    (!general || !face.group);
       for (const auto *loop : loops(face)) {
         for (const Coedge use : *loop) {
           adjacent[use.edge].push_back(i);
+          const CurveKind kind = curve(source, edge(source, use.edge)->curve)->kind;
+          if (kind != CurveKind::Line && kind != CurveKind::Conic &&
+              kind != CurveKind::RationalQuadratic)
+          {
+            eligible[i] = false;
+          }
         }
       }
+    }
+    if (general && !assemble_native_faces(source, source_ids, true, &message)) {
+      throw std::runtime_error("Coplanar unification needs a closed native boundary: " + message);
     }
     auto root = [&](size_t node) {
       while (parent[node] != node) {
@@ -422,12 +489,12 @@ std::optional<Model> boolean_unify_coplanar_faces(const Model &source, std::stri
       return node;
     };
     for (const auto &[id, uses] : adjacent) {
-      if (uses.size() != 2 || uses[0] == uses[1]) {
+      if (uses.size() != 2 || uses[0] == uses[1] || !eligible[uses[0]] || !eligible[uses[1]]) {
         continue;
       }
       const Face &a = source.faces[uses[0]], &b = source.faces[uses[1]];
       const Surface &as = *surface(source, a.surface), &bs = *surface(source, b.surface);
-      if (as.kind != SurfaceKind::Plane || bs.kind != SurfaceKind::Plane || !same_plane(as, bs)) {
+      if (!same_plane(as, bs)) {
         continue;
       }
       const Vec3 normal = plane_normal(as);
@@ -443,12 +510,15 @@ std::optional<Model> boolean_unify_coplanar_faces(const Model &source, std::stri
       components[root(i)].push_back(i);
     }
     Model result = source;
+    std::map<Id, Id> ancestry;
     result.faces.clear();
     for (const auto &[representative, members] : components) {
       const Face &original = source.faces[representative];
       if (members.size() == 1) {
         Face copy = original;
-        copy.group = 0;
+        if (!general) {
+          copy.group = 0;
+        }
         result.faces.push_back(std::move(copy));
         continue;
       }
@@ -460,13 +530,32 @@ std::optional<Model> boolean_unify_coplanar_faces(const Model &source, std::stri
         for (const auto *loop : loops(face)) {
           for (Coedge use : *loop) {
             use.reversed ^= face.orientation != original.orientation;
+            if (use.parameter_curve && face.surface != original.surface) {
+              const Edge &trim = *edge(source, use.edge);
+              auto map = planar_parameter_curve(*curve(source, trim.curve),
+                                                trim,
+                                                *surface(source, original.surface),
+                                                use.parameter_tolerance,
+                                                &message);
+              if (!map) {
+                throw std::runtime_error("Coplanar unification could not reproject a trim: " + message);
+              }
+              use.parameter_curve = std::make_shared<const Curve>(std::move(*map));
+            }
             uses[use.edge].push_back(use);
           }
         }
       }
+      auto boundaries = close_loops(source, uses);
+      if (general && overlapping_boundary_trims(source, boundaries)) {
+        for (const size_t member : members) {
+          result.faces.push_back(source.faces[member]);
+        }
+        continue;
+      }
       std::vector<Face> outer_faces;
       std::vector<std::vector<Coedge>> holes;
-      for (auto &loop : close_loops(source, uses)) {
+      for (auto &loop : boundaries) {
         if ((loop_area(source, loop, normal) > 0) != positive_outer) {
           holes.push_back(std::move(loop));
           continue;
@@ -474,6 +563,7 @@ std::optional<Model> boolean_unify_coplanar_faces(const Model &source, std::stri
         if (result.next_id == std::numeric_limits<Id>::max()) {
           throw std::runtime_error("Coplanar unification exhausted native identities");
         }
+        ancestry.emplace(result.next_id, original.id);
         outer_faces.push_back(
             {result.next_id++, original.surface, std::move(loop), {}, original.orientation});
       }
@@ -504,6 +594,31 @@ std::optional<Model> boolean_unify_coplanar_faces(const Model &source, std::stri
       }
       result.faces.insert(result.faces.end(), outer_faces.begin(), outer_faces.end());
     }
+    if (general) {
+      if (ancestry.empty()) {
+        if (merged_sources) {
+          merged_sources->clear();
+        }
+        return source;
+      }
+      std::vector<Id> retained;
+      for (const Face &face : result.faces) {
+        retained.push_back(face.id);
+      }
+      auto boundary = assemble_native_faces(result, retained, true, &message);
+      if (!boundary) {
+        throw std::runtime_error(message);
+      }
+      simplify_boundary_edges(boundary->model, true);
+      boundary = assemble_native_faces(boundary->model, retained, true, &message);
+      if (!boundary) {
+        throw std::runtime_error(message);
+      }
+      if (merged_sources) {
+        *merged_sources = std::move(ancestry);
+      }
+      return std::move(boundary->model);
+    }
     auto pruned = boolean_sew_faces(std::span<const Model>(&result, 1), 0, true, &message);
     if (!pruned) {
       throw std::runtime_error(message);
@@ -513,6 +628,9 @@ std::optional<Model> boolean_unify_coplanar_faces(const Model &source, std::stri
     if (!boundary) {
       throw std::runtime_error(message);
     }
+    if (merged_sources) {
+      *merged_sources = std::move(ancestry);
+    }
     return boundary;
   }
   catch (const std::exception &exception) {
@@ -521,6 +639,11 @@ std::optional<Model> boolean_unify_coplanar_faces(const Model &source, std::stri
     }
     return {};
   }
+}
+
+std::optional<Model> boolean_unify_coplanar_faces(const Model &source, std::string *error)
+{
+  return boolean_unify_coplanar_faces(source, error, nullptr);
 }
 
 }  // namespace blender::solid

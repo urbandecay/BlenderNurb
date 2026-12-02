@@ -2720,6 +2720,8 @@ std::vector<std::optional<IndependentSplinePair>> collect_independent_spline_pai
         const PlanarQuadricFacePair &pair = pairs[index];
         size_t work = chart_limit;
         try {
+          // Each speculative pair has its own budget, independent of worker order.
+          const detail::ScopedSplineFaceTrims face_trims(source);
           auto section = detail::collect_spline_spline_face_cuts(
               source, {pair.plane_face, pair.quadric_face}, pair.charts, discovery,
               map_limit, cut_limit, work, segment_limit, &plane_cache);
@@ -2781,12 +2783,25 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
   auto key = [&](const auto &pair) { return std::pair{pair.plane_face,curved_face(pair)}; };
   std::set<std::pair<Id, Id>> coplanar;
   std::set<std::pair<Id, Id>> plane_sweeps;
+  std::set<std::pair<Id, Id>> matching_sweeps;
   if (allow_analytic) {
     for (const auto &pair : ordered) {
       const Face *a = face(source, pair.plane_face), *b = face(source, curved_face(pair));
       const Surface *first = a ? surface(source, a->surface) : nullptr;
       const Surface *second = b ? surface(source, b->surface) : nullptr;
-      if (!first || !second || first->kind != SurfaceKind::Plane) {
+      if (!first || !second) {
+        continue;
+      }
+      if (first->kind == SurfaceKind::BSpline && second->kind == SurfaceKind::BSpline &&
+          first->spline->u_count > size_t(first->spline->u_degree + 1))
+      {
+        const auto a = detail::uniform_axis_aligned_spline_sweep(*first);
+        const auto b = detail::uniform_axis_aligned_spline_sweep(*second);
+        if (a && b && detail::have_same_spline_sweep_profile(*first, *a, *second, *b)) {
+          matching_sweeps.insert(key(pair));
+        }
+      }
+      if (first->kind != SurfaceKind::Plane) {
         continue;
       }
       if (second->kind != SurfaceKind::Plane) {
@@ -2805,12 +2820,14 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
       }
     }
   }
-  // Discover coplanar interfaces first. Within a plane's remaining pairs,
-  // regular sweeps can establish native rims for adjoining curved patches.
+  // Discover coplanar interfaces first. Plane cuts can establish native
+  // rims for adjoining curves, including caps between identical sweeps.
   std::sort(ordered.begin(), ordered.end(), [&](const auto &a, const auto &b) {
     const auto left = key(a), right = key(b);
-    return std::tuple{!coplanar.contains(left), left.first, !plane_sweeps.contains(left), left.second} <
-           std::tuple{!coplanar.contains(right), right.first, !plane_sweeps.contains(right), right.second};
+    return std::tuple{!coplanar.contains(left), matching_sweeps.contains(left), left.first,
+                      !plane_sweeps.contains(left), left.second} <
+           std::tuple{!coplanar.contains(right), matching_sweeps.contains(right), right.first,
+                      !plane_sweeps.contains(right), right.second};
   });
   for (size_t i = 0; i < ordered.size(); ++i)
     if (!ordered[i].plane_face || !curved_face(ordered[i]) ||
@@ -2827,6 +2844,7 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
   std::map<Id, std::set<Id>> coplanar_edges;
   std::map<Id, std::set<Id>> resolved_plane_rims;
   detail::SplinePlanePairCache plane_cache;
+  const detail::ScopedSplineFaceTrims face_trims(source);
   // Keep the cap pair that actually resolved each retained native rim.
   struct CoplanarRim {
     Id cap, other_cap, edge;

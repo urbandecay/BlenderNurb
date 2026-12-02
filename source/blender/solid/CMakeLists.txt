@@ -125,7 +125,7 @@ add_library(bf_solid_analytic STATIC
 target_include_directories(bf_solid_analytic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(bf_solid_analytic PUBLIC cxx_std_20)
 find_package(Threads REQUIRED)
-target_link_libraries(bf_solid_analytic PRIVATE Threads::Threads)
+target_link_libraries(bf_solid_analytic PRIVATE Threads::Threads bf::blenlib)
 
 # Diagnostic request replay works without loading Blender or the user's scene.
 add_executable(solid_boolean_replay tools/boolean_replay_main.cc)

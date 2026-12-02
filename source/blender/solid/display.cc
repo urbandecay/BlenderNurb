@@ -10,6 +10,9 @@
 #include "exact_predicates.hh"
 #include "id_index.hh"
 #include "planar_projection.hh"
+#include "straight_trim_crossing.hh"
+
+#include "BLI_delaunay_2d.hh"
 
 #include <algorithm>
 #include <array>
@@ -190,6 +193,340 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_display_loops(
 using DisplayPaths = std::unordered_map<Id, std::vector<int>>;
 using EdgeParameters = std::unordered_map<Id, std::vector<double>>;
 
+struct SplineDisplayRectangle {
+  // Bottom, right, top, left, each running in increasing chart coordinates.
+  std::array<const Coedge *, 4> sides{};
+  std::array<bool, 4> reversed{};
+};
+
+static int spline_ruling_segments(const RationalBSplineSurface &surface, int axis)
+{
+  const size_t stride = axis == 0 ? 1 : surface.u_count;
+  const size_t step = axis == 0 ? surface.u_count : 1;
+  const size_t profile_size = axis == 0 ? surface.v_count : surface.u_count;
+  for (size_t i = 0; i < profile_size; ++i) {
+    const size_t first = i * step, last = first + stride;
+    if (surface.weights[first] != surface.weights[last]) {
+      return 4;
+    }
+    for (int coordinate = 0; coordinate < 3; ++coordinate) {
+      const auto difference = detail::exact::product_sum_sign({
+          {surface.poles[last][coordinate]}, {-surface.poles[first][coordinate]},
+          {-surface.poles[stride][coordinate]}, {surface.poles[0][coordinate]}});
+      if (difference != 0) {
+        return 4;
+      }
+    }
+  }
+  return 1;
+}
+
+static std::optional<SplineDisplayRectangle> spline_display_rectangle(
+    const Face &face, const IdIndex<Edge> &edges)
+{
+  if (face.outer.size() != 4 || !face.holes.empty()) {
+    return {};
+  }
+  std::array<Vec3, 4> starts, ends;
+  std::array<int, 4> varying;
+  Vec3 low{INFINITY, INFINITY, 0}, high{-INFINITY, -INFINITY, 0};
+  for (int i = 0; i < 4; ++i) {
+    const Coedge &use = face.outer[i];
+    const Edge &edge = *edges.at(use.edge);
+    if (!use.parameter_curve) {
+      return {};
+    }
+    const Curve &map = *use.parameter_curve;
+    const Vec3 a = starts[i] = evaluate(map, edge.start);
+    const Vec3 b = ends[i] = evaluate(map, edge.end);
+    if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y) ||
+        (a.x == b.x) == (a.y == b.y))
+    {
+      return {};
+    }
+    const int axis = varying[i] = a.x == b.x ? 1 : 0;
+    const int fixed = 1 - axis;
+    if (map.kind == CurveKind::Line) {
+      if (map.u[fixed] != 0) {
+        return {};
+      }
+    }
+    else if (map.kind == CurveKind::BSpline) {
+      const auto &poles = map.spline->poles;
+      const bool increasing = (a[axis] < b[axis]) == (edge.start < edge.end);
+      if (!std::ranges::all_of(poles, [&](Vec3 p) { return p[fixed] == a[fixed]; }) ||
+          !std::is_sorted(poles.begin(), poles.end(), [&](Vec3 left, Vec3 right) {
+            return increasing ? left[axis] < right[axis] : left[axis] > right[axis];
+          }))
+      {
+        return {};
+      }
+    }
+    else {
+      return {};
+    }
+    for (int coordinate = 0; coordinate < 2; ++coordinate) {
+      low[coordinate] = std::min({low[coordinate], a[coordinate], b[coordinate]});
+      high[coordinate] = std::max({high[coordinate], a[coordinate], b[coordinate]});
+    }
+  }
+  SplineDisplayRectangle rectangle;
+  for (int i = 0; i < 4; ++i) {
+    const int axis = varying[i], fixed = 1 - axis;
+    const Vec3 a = starts[i], b = ends[i];
+    if (std::min(a[axis], b[axis]) != low[axis] || std::max(a[axis], b[axis]) != high[axis] ||
+        (a[fixed] != low[fixed] && a[fixed] != high[fixed]))
+    {
+      return {};
+    }
+    const int side = axis == 0 ? (a.y == low.y ? 0 : 2) : (a.x == high.x ? 1 : 3);
+    if (rectangle.sides[side]) {
+      return {};
+    }
+    rectangle.sides[side] = &face.outer[i];
+    rectangle.reversed[side] = a[axis] > b[axis];
+  }
+  return rectangle;
+}
+
+static bool tessellate_spline_rectangle(const Face &face,
+                                        const SplineDisplayRectangle &rectangle,
+                                        const RationalBSplineSurface &surface,
+                                        const IdIndex<Edge> &edges,
+                                        const DisplayPaths &paths,
+                                        const EdgeParameters &edge_parameters,
+                                        bool calculate_normals,
+                                        const auto &point,
+                                        const auto &polygon)
+{
+  struct Sample {
+    int index;
+    SurfaceUV uv;
+    Vec3 position, normal;
+  };
+  std::array<std::vector<Sample>, 4> boundary;
+  for (int side = 0; side < 4; ++side) {
+    const Coedge &use = *rectangle.sides[side];
+    const Edge &edge = *edges.at(use.edge);
+    const auto &path = paths.at(use.edge);
+    const auto parameters = edge_parameters.find(use.edge);
+    auto &samples = boundary[side];
+    samples.reserve(path.size());
+    for (size_t i = 0; i < path.size(); ++i) {
+      const size_t index = rectangle.reversed[side] ? path.size() - 1 - i : i;
+      const double t = parameters != edge_parameters.end() ? parameters->second[index] :
+          std::lerp(edge.start, edge.end, double(index) / (path.size() - 1));
+      const Vec3 uv = evaluate(*use.parameter_curve, t);
+      samples.push_back({path[index], {uv.x, uv.y}, {}, {}});
+    }
+  }
+  const auto matched = [&](int first, int second, int axis) {
+    const auto &a = boundary[first], &b = boundary[second];
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+      const double u = a[i].uv[axis], v = b[i].uv[axis];
+      const double roundoff = 32 * std::numeric_limits<double>::epsilon() *
+                              std::max({1., std::abs(u), std::abs(v)});
+      if (!std::isfinite(u) || !std::isfinite(v) || std::abs(u - v) > roundoff ||
+          (i && (!(a[i - 1].uv[axis] < u) || !(b[i - 1].uv[axis] < v))))
+      {
+        return false;
+      }
+    }
+    return true;
+  };
+  const size_t columns = boundary[0].size(), rows = boundary[1].size();
+  if (columns < 2 || rows < 2 || columns * rows > 65536 || !matched(0, 2, 0) ||
+      !matched(1, 3, 1) || boundary[0].front().index != boundary[3].front().index ||
+      boundary[0].back().index != boundary[1].front().index ||
+      boundary[2].front().index != boundary[3].back().index ||
+      boundary[2].back().index != boundary[1].back().index)
+  {
+    return false;
+  }
+  const std::set<int> corner_ids{boundary[0].front().index, boundary[0].back().index,
+                                 boundary[2].front().index, boundary[2].back().index};
+  if (corner_ids.size() != 4) {
+    return false;
+  }
+  std::vector<Sample> grid;
+  grid.reserve(columns * rows);
+  for (size_t j = 0; j < rows; ++j) {
+    for (size_t i = 0; i < columns; ++i) {
+      Sample sample;
+      if (j == 0 || j + 1 == rows) {
+        sample = boundary[j == 0 ? 0 : 2][i];
+      }
+      else if (i == 0 || i + 1 == columns) {
+        sample = boundary[i == 0 ? 3 : 1][j];
+      }
+      else {
+        sample = {-1, {boundary[0][i].uv[0], boundary[3][j].uv[1]}, {}, {}};
+      }
+      if (sample.index < 0 || calculate_normals) {
+        const auto surface_point = evaluate_spline(surface, sample.uv[0], sample.uv[1]);
+        if (!surface_point) {
+          return false;
+        }
+        sample.position = surface_point->position;
+        if (calculate_normals) {
+          const Vec3 normal = cross(surface_point->u_derivative, surface_point->v_derivative);
+          const double magnitude = length(normal);
+          if (!(magnitude > 0) || !std::isfinite(magnitude)) {
+            return false;
+          }
+          sample.normal = normal / magnitude;
+        }
+      }
+      grid.push_back(sample);
+    }
+  }
+  for (Sample &sample : grid) {
+    if (sample.index < 0) {
+      sample.index = point(sample.position, 0);
+    }
+  }
+  for (size_t j = 0; j + 1 < rows; ++j) {
+    for (size_t i = 0; i + 1 < columns; ++i) {
+      const size_t corner = j * columns + i;
+      const Sample &a = grid[corner], &b = grid[corner + 1];
+      const Sample &c = grid[corner + columns + 1], &d = grid[corner + columns];
+      polygon({a.index, b.index, c.index, d.index},
+              calculate_normals ? std::vector<Vec3>{a.normal, b.normal, c.normal, d.normal} :
+                                  std::vector<Vec3>{},
+              face,
+              {a.uv, b.uv, c.uv, d.uv});
+    }
+  }
+  return true;
+}
+
+/** Seed the trim with evenly spaced interior samples before refining its triangulation.
+ * Starting with only boundary ears can produce hundreds of narrow diagonals spanning the
+ * trim. Splitting each diagonal independently creates far more vertices than the resolution
+ * requires. The constrained triangulation keeps the shared edge intervals intact. */
+static std::optional<std::vector<std::array<int, 3>>> triangulate_spline_display_grid(
+    const std::vector<std::vector<int>> &rings,
+    const std::set<std::pair<int, int>> &boundary,
+    std::vector<Vec3> &chart,
+    const Vec3 minimum,
+    const Vec3 extent,
+    const double step)
+{
+  if (!(step > 0) || !std::isfinite(step) || !(extent.x > 0) || !(extent.y > 0)) {
+    return {};
+  }
+  const int columns = int(std::ceil(extent.x / step));
+  const int rows = int(std::ceil(extent.y / step));
+  if (columns < 2 || rows < 2) {
+    return {};
+  }
+  const double scale = std::max(extent.x, extent.y);
+  const auto normalize = [&](const Vec3 p) {
+    return double2((p.x - minimum.x) / scale, (p.y - minimum.y) / scale);
+  };
+  std::vector<Vec3> samples;
+  meshintersect::CDT_input<double> input;
+  input.epsilon = 32 * std::numeric_limits<double>::epsilon();
+  input.face = Array<Vector<int>>(rings.size());
+  for (const size_t i : IndexRange(rings.size())) {
+    input.face[i].extend(Span<int>(rings[i]));
+  }
+  std::vector<std::pair<Vec3, Vec3>> segments;
+  segments.reserve(boundary.size());
+  for (const auto &[a, b] : boundary) {
+    segments.emplace_back(chart[a], chart[b]);
+  }
+  const double clearance_squared = (step / 8) * (step / 8);
+  for (int row = 0; row < rows; ++row) {
+    for (int column = 0; column < columns; ++column) {
+      const Vec3 p{minimum.x + (column + .5) * extent.x / columns,
+                   minimum.y + (row + .5) * extent.y / rows, 0};
+      bool inside = false, clear = true;
+      for (const auto &[a, b] : segments) {
+        if ((a.y > p.y) != (b.y > p.y) &&
+            p.x < std::lerp(a.x, b.x, (p.y - a.y) / (b.y - a.y)))
+        {
+          inside = !inside;
+        }
+        const Vec3 direction = b - a;
+        const double length_squared = dot(direction, direction);
+        if (!(length_squared > 0)) {
+          return {};
+        }
+        const double t = std::clamp(dot(p - a, direction) / length_squared, 0., 1.);
+        const Vec3 distance = p - (a + direction * t);
+        if (dot(distance, distance) <= clearance_squared) {
+          clear = false;
+          break;
+        }
+      }
+      if (inside && clear) {
+        samples.push_back(p);
+      }
+    }
+  }
+  if (samples.empty()) {
+    return {};
+  }
+  input.vert = Array<double2>(chart.size() + samples.size());
+  for (const size_t i : IndexRange(chart.size())) {
+    input.vert[i] = normalize(chart[i]);
+  }
+  for (const size_t i : IndexRange(samples.size())) {
+    input.vert[chart.size() + i] = normalize(samples[i]);
+  }
+  const auto cdt = meshintersect::delaunay_2d_calc(input, CDT_INSIDE_WITH_HOLES);
+  Array<int> indices(cdt.vert.size());
+  for (const int i : cdt.vert.index_range()) {
+    const auto &original = cdt.vert_orig[i];
+    if (original.size() != 1 || original[0] >= input.vert.size() ||
+        cdt.vert[i] != input.vert[original[0]])
+    {
+      return {};
+    }
+    indices[i] = original[0];
+  }
+  std::map<std::pair<int, int>, int> incidence;
+  std::vector<bool> used(input.vert.size(), false);
+  std::vector<std::array<int, 3>> triangles;
+  triangles.reserve(cdt.face.size());
+  for (const Vector<int> &face : cdt.face) {
+    if (face.size() != 3) {
+      return {};
+    }
+    const std::array<int, 3> tri{indices[face[0]], indices[face[1]], indices[face[2]]};
+    const auto a = input.vert[tri[1]] - input.vert[tri[0]];
+    const auto b = input.vert[tri[2]] - input.vert[tri[0]];
+    if (!(a.x * b.y - a.y * b.x > 0)) {
+      return {};
+    }
+    for (int i = 0; i < 3; ++i) {
+      used[tri[i]] = true;
+      ++incidence[std::minmax(tri[i], tri[(i + 1) % 3])];
+    }
+    triangles.push_back(tri);
+  }
+  for (const auto &edge : boundary) {
+    const auto found = incidence.find(edge);
+    if (found == incidence.end() || found->second != 1) {
+      return {};
+    }
+  }
+  for (const auto &[edge, count] : incidence) {
+    if (count != (boundary.contains(edge) ? 1 : 2)) {
+      return {};
+    }
+  }
+  if (std::find(used.begin(), used.end(), false) != used.end()) {
+    return {};
+  }
+  chart.insert(chart.end(), samples.begin(), samples.end());
+  return triangles;
+}
+
 /* Both sides of a shared edge use the same spatial vertices and parameter samples.
  * Build only the interior of the display face in its own surface chart. */
 static bool tessellate_mapped_face(const Face &face,
@@ -203,7 +540,8 @@ static bool tessellate_mapped_face(const Face &face,
                                    const auto &point,
                                    const auto &polygon,
                                    std::string *error,
-                                   double cone_angle_step = 0)
+                                   double cone_angle_step = 0,
+                                   bool prefer_grid = false)
 {
   const Vec3 origin{domain.min[0], domain.min[1], 0};
   const Vec3 extent{domain.max[0] - origin.x, domain.max[1] - origin.y, 0};
@@ -281,7 +619,21 @@ static bool tessellate_mapped_face(const Face &face,
     }
   }
   const Vec3 trim_extent = chart_max - chart_min;
-  auto triangles = triangulate_display_loops(rings, chart, {0, 0, 1}, DisplayEarOrder::Spaced);
+  const size_t boundary_vertex_count = chart.size();
+  // Use the longest shared boundary span as a lower bound on the refinement step.
+  // Interior splits cannot shorten a shared span.
+  double step = std::max(trim_extent.x, trim_extent.y) / resolution;
+  for (const auto &[a, b] : boundary) {
+    step = std::max(step, length(chart[a] - chart[b]));
+  }
+  auto triangles = prefer_grid ?
+                       triangulate_spline_display_grid(rings, boundary, chart, chart_min,
+                                                       trim_extent, step) :
+                       std::nullopt;
+  if (!triangles) {
+    // Keep the boundary-only path for narrow charts and trims with coincident samples.
+    triangles = triangulate_display_loops(rings, chart, {0, 0, 1}, DisplayEarOrder::Spaced);
+  }
   if (!triangles) {
     // A cut can leave a narrow face on a wide support chart. Scale the
     // finite trim for the triangulator and keep the original chart samples
@@ -306,21 +658,13 @@ static bool tessellate_mapped_face(const Face &face,
     return SurfaceUV{std::lerp(domain.min[0], domain.max[0], uv.x),
                      std::lerp(domain.min[1], domain.max[1], uv.y)};
   };
-  const size_t boundary_vertex_count = chart.size();
+  const size_t seed_vertex_count = chart.size();
   constexpr size_t max_triangles = 65536;
-  // Apply the display resolution to the visible trim's footprint in this chart.
-  double step = std::max(trim_extent.x, trim_extent.y) / resolution;
-  // Boundary samples are shared with neighboring faces. Use at least the
-  // longest fixed boundary span to keep interior refinement from repeatedly
-  // splitting thin triangles against an edge it cannot shorten.
-  for (const auto &[a, b] : boundary) {
-    step = std::max(step, length(chart[a] - chart[b]));
-  }
   std::vector<std::array<int, 3>> refined;
   bool complete = false;
   double angular_step = cone_angle_step / extent.x;
   for (int attempt = 0; attempt < 7 && !complete; ++attempt, step *= 2, angular_step *= 2) {
-    chart.resize(boundary_vertex_count);
+    chart.resize(seed_vertex_count);
     refined = *triangles;
     std::map<std::pair<int, int>, int> midpoints;
     size_t i = 0;
@@ -701,6 +1045,9 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
   std::unordered_map<Id, bool> oversample_lines;
   std::unordered_map<Id, std::vector<Id>> edge_groups;
   std::unordered_map<Id, int> ruled_rails;
+  std::unordered_map<Id, SplineDisplayRectangle> spline_rectangles;
+  std::unordered_map<Id, int> spline_rails;
+  std::unordered_set<Id> full_spline_sampling;
   std::unordered_map<Id, int> minimum_segments;
   /* Build the index before inspecting faces: the generic ID helpers scan the model. */
   vertices.reserve(model.vertices.size());
@@ -720,11 +1067,40 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
     if (log_breakdown) {
       source_faces_by_kind[size_t(face_surface.kind)]++;
     }
+    std::array<Id, 2> compact_rails{};
+    if (face_surface.kind == SurfaceKind::BSpline) {
+      const auto &spline = *face_surface.spline;
+      const int ruling = spline.v_degree == 1 && spline.v_count == 2 ? 1 :
+                         spline.u_degree == 1 && spline.u_count == 2 ? 0 : -1;
+      if (ruling >= 0) {
+        if (const auto rectangle = spline_display_rectangle(f, edges)) {
+          spline_rectangles.emplace(f.id, *rectangle);
+          const std::array<Id, 2> rails{rectangle->sides[ruling]->edge,
+                                        rectangle->sides[ruling + 2]->edge};
+          const auto straight = [&](Id id) {
+            const Curve &curve = *curves.at(edges.at(id)->curve);
+            return curve.kind == CurveKind::Line || detail::affine_spline_carrier(curve).has_value();
+          };
+          if (std::ranges::all_of(rails, straight)) {
+            compact_rails = rails;
+            const int segments = spline_ruling_segments(spline, ruling);
+            for (Id edge : rails) {
+              spline_rails[edge] = std::max(spline_rails[edge], segments);
+            }
+          }
+        }
+      }
+    }
     bool has_conic_border = false;
     auto record_edges = [&](const std::vector<Coedge> &loop) {
       for (const Coedge &use : loop) {
         edge_groups[use.edge].push_back(f.group ? f.group : f.id);
         const CurveKind kind = curves.at(edges.at(use.edge)->curve)->kind;
+        if (has_spline && face_surface.kind != SurfaceKind::Plane && use.edge != compact_rails[0] &&
+            use.edge != compact_rails[1])
+        {
+          full_spline_sampling.insert(use.edge);
+        }
         has_conic_border |= kind == CurveKind::Conic;
         if (face_surface.kind == SurfaceKind::Cone && kind == CurveKind::BSpline &&
             use.parameter_curve)
@@ -832,8 +1208,11 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
                           std::max(1, int(std::ceil(std::abs(e.end - e.start) /
                                                    (2 * std::numbers::pi) * segments)));
     const auto minimum = minimum_segments.find(e.id);
-    const int count = minimum == minimum_segments.end() ? samples :
-                                                           std::max(samples, minimum->second);
+    const auto compact = spline_rails.find(e.id);
+    const int edge_samples = compact != spline_rails.end() && !full_spline_sampling.contains(e.id) ?
+                                 std::min(samples, compact->second) : samples;
+    const int count = minimum == minimum_segments.end() ? edge_samples :
+                                                           std::max(edge_samples, minimum->second);
     auto &path = paths[e.id];
     path.reserve(count + 1);
     path.push_back(vertices.at(e.vertices[0]));
@@ -952,13 +1331,21 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
     }
     if (s.kind == SurfaceKind::BSpline) {
       const auto &spline = *s.spline;
+      const auto rectangle = spline_rectangles.find(f.id);
+      if (rectangle != spline_rectangles.end() &&
+          tessellate_spline_rectangle(f, rectangle->second, spline, edges, paths,
+                                      edge_parameters, calculate_normals, point, polygon))
+      {
+        continue;
+      }
       const SurfaceDomain domain{{spline.u_knots[spline.u_degree], spline.v_knots[spline.v_degree]},
                                  {spline.u_knots[spline.u_count], spline.v_knots[spline.v_count]}};
       const auto sample = [&](SurfaceUV uv) {
         return evaluate_spline(spline, uv[0], uv[1], error);
       };
       if (!tessellate_mapped_face(f, domain, sample, edges, paths, edge_parameters,
-                                  spline_resolution, calculate_normals, point, polygon, error))
+                                  spline_resolution, calculate_normals, point, polygon, error,
+                                  /*cone_angle_step=*/0, /*prefer_grid=*/true))
       {
         return {};
       }
@@ -1767,6 +2154,132 @@ std::optional<DisplayMesh> tessellate(const ValidatedModel &model, int segments,
   return tessellate_checked(model.model(), segments, error, calculate_normals);
 }
 
+static void order_display_points(DisplayMesh &result)
+{
+  // Match a full tessellation's vertex order so saved UVs and materials can
+  // be reapplied when Blender rebuilds the display on file load.
+  std::vector<int> remap(result.positions.size(), -1);
+  std::vector<Vec3> positions;
+  std::vector<Id> vertex_sources;
+  positions.reserve(result.positions.size());
+  vertex_sources.reserve(result.vertex_source.size());
+  const auto order_point = [&](int index) {
+    if (remap[index] == -1) {
+      remap[index] = int(positions.size());
+      positions.push_back(result.positions[index]);
+      vertex_sources.push_back(result.vertex_source[index]);
+    }
+  };
+  for (size_t i = 0; i < result.vertex_source.size(); ++i) {
+    if (result.vertex_source[i]) {
+      order_point(int(i));
+    }
+  }
+  for (const auto &edge : result.edges) {
+    order_point(edge[0]);
+    order_point(edge[1]);
+  }
+  for (size_t i = 0; i < result.positions.size(); ++i) {
+    order_point(int(i));
+  }
+  result.positions = std::move(positions);
+  result.vertex_source = std::move(vertex_sources);
+  for (auto &edge : result.edges) {
+    edge = {remap[edge[0]], remap[edge[1]]};
+  }
+  for (auto &polygon : result.polygons) {
+    for (int &vertex : polygon) {
+      vertex = remap[vertex];
+    }
+  }
+}
+
+std::optional<DisplayMesh> copy_display_components(const Model &source,
+                                                    const DisplayMesh &display,
+                                                    const DuplicateIds &ids)
+{
+  if (display.positions.size() > size_t(std::numeric_limits<int>::max() / 2)) {
+    return {};
+  }
+  const std::unordered_map<Id, Id> copied(ids.begin(), ids.end());
+  // A partly copied face changes boundary incidence and can require a different sampling layout.
+  for (const Face &face : source.faces) {
+    const bool copy_face = copied.contains(face.id);
+    const auto changes_incidence = [&](const std::vector<Coedge> &loop) {
+      return std::any_of(loop.begin(), loop.end(), [&](const Coedge &use) {
+        return copied.contains(use.edge) != copy_face;
+      });
+    };
+    if (changes_incidence(face.outer) || std::ranges::any_of(face.holes, changes_incidence)) {
+      return {};
+    }
+  }
+  DisplayMesh result = display;
+  std::vector<int> points(display.positions.size(), -1);
+  const auto copy_point = [&](int i) {
+    if (points[i] < 0) {
+      const Id id = display.vertex_source[i];
+      const auto found = copied.find(id);
+      if (id && found == copied.end()) {
+        return -1;
+      }
+      points[i] = int(result.positions.size());
+      result.positions.push_back(display.positions[i]);
+      result.vertex_source.push_back(id ? found->second : 0);
+    }
+    return points[i];
+  };
+  for (size_t i = 0; i < display.vertex_source.size(); ++i) {
+    if (copied.contains(display.vertex_source[i])) {
+      copy_point(int(i));
+    }
+  }
+  std::vector<bool> on_copied_face(display.positions.size(), false);
+  for (size_t i = 0; i < display.polygons.size(); ++i) {
+    const auto patch = copied.find(display.face_patch[i]);
+    if (patch == copied.end()) {
+      continue;
+    }
+    const auto group = copied.find(display.face_source[i]);
+    if (group == copied.end()) {
+      return {};
+    }
+    std::vector<int> polygon;
+    polygon.reserve(display.polygons[i].size());
+    for (const int point : display.polygons[i]) {
+      on_copied_face[point] = true;
+      const int copy = copy_point(point);
+      if (copy < 0) {
+        return {};
+      }
+      polygon.push_back(copy);
+    }
+    result.polygons.push_back(std::move(polygon));
+    result.face_source.push_back(group->second);
+    result.face_patch.push_back(patch->second);
+    result.corner_normals.push_back(display.corner_normals[i]);
+    if (!display.corner_parameters.empty()) {
+      result.corner_parameters.push_back(display.corner_parameters[i]);
+    }
+  }
+  for (size_t i = 0; i < display.edges.size(); ++i) {
+    const Id edge_id = display.edge_source[i];
+    const auto found = copied.find(edge_id);
+    const auto [first, last] = display.edges[i];
+    // Hidden boundaries between two display patches have no selection ID.
+    if (found != copied.end() || (!edge_id && on_copied_face[first] && on_copied_face[last])) {
+      const int a = copy_point(first), b = copy_point(last);
+      if (a < 0 || b < 0) {
+        return {};
+      }
+      result.edges.push_back({a, b});
+      result.edge_source.push_back(edge_id ? found->second : 0);
+    }
+  }
+  order_display_points(result);
+  return result;
+}
+
 std::optional<DisplayMesh> tessellate_appended(const Model &source,
                                                const Model &appended,
                                                const DisplayMesh &samples)
@@ -1907,43 +2420,7 @@ std::optional<DisplayMesh> tessellate_appended(const Model &source,
     }
   }
 
-  // Match a full tessellation's vertex order so saved UVs and materials can
-  // be reapplied when Blender rebuilds the display on file load.
-  std::fill(remap.begin(), remap.end(), -1);
-  remap.resize(result.positions.size(), -1);
-  std::vector<Vec3> positions;
-  std::vector<Id> vertex_sources;
-  positions.reserve(result.positions.size());
-  vertex_sources.reserve(result.vertex_source.size());
-  const auto order_point = [&](int index) {
-    if (remap[index] == -1) {
-      remap[index] = int(positions.size());
-      positions.push_back(result.positions[index]);
-      vertex_sources.push_back(result.vertex_source[index]);
-    }
-  };
-  for (size_t i = 0; i < result.vertex_source.size(); ++i) {
-    if (result.vertex_source[i]) {
-      order_point(int(i));
-    }
-  }
-  for (const auto &edge : result.edges) {
-    order_point(edge[0]);
-    order_point(edge[1]);
-  }
-  for (size_t i = 0; i < result.positions.size(); ++i) {
-    order_point(int(i));
-  }
-  result.positions = std::move(positions);
-  result.vertex_source = std::move(vertex_sources);
-  for (auto &edge : result.edges) {
-    edge = {remap[edge[0]], remap[edge[1]]};
-  }
-  for (auto &polygon : result.polygons) {
-    for (int &vertex : polygon) {
-      vertex = remap[vertex];
-    }
-  }
+  order_display_points(result);
   return result;
 }
 

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "SOL_geometry.hh"
+#include "SOL_parameter_curves.hh"
 #include "SOL_spline.hh"
 #include "affine_source_internal.hh"
 
@@ -273,7 +274,10 @@ catch (const std::exception &) {
   return {};
 }
 
-std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *error)
+static std::optional<EditResult> decode_impl(const uint8_t *data,
+                                             size_t size,
+                                             std::string *error,
+                                             std::vector<double> *spline_bounds)
 {
   try {
     if (!data || size < 32 || size > max_bytes)
@@ -425,7 +429,9 @@ std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *
       m.affine_source = detail::restore_affine_source(m,std::move(original),std::move(transforms));
       if (!m.affine_source) throw std::runtime_error("Stored affine source does not reproduce current geometry");
     }
-    if (in.cursor != in.size || !validate_source(m, error))
+    if (in.cursor != in.size ||
+        !(spline_bounds ? detail::validate_source_spline_bounds(m, *spline_bounds, error) :
+                           validate_source(m, error)))
       return {};
     for (Id value : s.vertices)
       if (!vertex(m, value))
@@ -445,6 +451,29 @@ std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *
       *error = exception.what();
     return {};
   }
+}
+
+std::optional<EditResult> decode(const uint8_t *data, size_t size, std::string *error)
+{
+  return decode_impl(data, size, error, nullptr);
+}
+
+std::optional<ValidatedModel> ValidatedModel::decode(const uint8_t *data,
+                                                     size_t size,
+                                                     Selection &r_selection,
+                                                     std::string *error)
+{
+  std::vector<double> bounds;
+  auto decoded = decode_impl(data, size, error, &bounds);
+  if (!decoded) {
+    return {};
+  }
+  r_selection = std::move(decoded->selection);
+  ValidatedModel result(std::make_shared<const Model>(std::move(decoded->model)));
+  if (!bounds.empty()) {
+    result.spline_bounds_ = std::make_shared<const std::vector<double>>(std::move(bounds));
+  }
+  return result;
 }
 
 }  // namespace blender::solid

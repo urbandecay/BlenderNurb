@@ -22,6 +22,7 @@
 #include "id_index.hh"
 #include "nurbs_solid_geometry.hh"
 #include "nurbs_topology_edit.hh"
+#include "spline_sweep.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -425,6 +426,34 @@ void export_faces(const solid::Model &model,
   for (const solid::BooleanFaceSource &entry : face_sources) {
     origins.emplace(entry.face, entry.source);
   }
+  /* Preserve a boundary between adjoining input faces that was already part of the model. */
+  std::map<int64_t, Vector<int64_t, 2>> authored_edge_uses;
+  for (const NurbsTopologyFace &face : source.faces) {
+    if (origins.empty() || !original_faces.contains(solid::Id(face.id))) {
+      continue;
+    }
+    for (const NurbsTopologyLoop &loop : face.loops) {
+      for (const NurbsTopologyEdgeUse &use : loop.edge_uses) {
+        if (!(use.flag & NURBS_EDGE_USE_BOOLEAN_PATCH_SEAM)) {
+          authored_edge_uses[use.edge_id].append(face.id);
+        }
+      }
+    }
+  }
+  std::set<std::pair<solid::Id, solid::Id>> authored_neighbors;
+  for (const auto &[edge_id, uses] : authored_edge_uses) {
+    if (uses.size() == 2 && uses[0] != uses[1]) {
+      authored_neighbors.insert(std::minmax(solid::Id(uses[0]), solid::Id(uses[1])));
+    }
+  }
+  struct ExportedUse {
+    const solid::Surface *support;
+    const solid::Curve *map;
+    const NurbsTopologyFace *face;
+    NurbsTopologyEdgeUse *use;
+    solid::Id origin;
+  };
+  std::map<solid::Id, Vector<ExportedUse, 2>> output_uses;
   const auto texture_support = [&](const solid::Surface &surface, const solid::Id face_id)
       -> const NurbsSurfaceGeometry * {
     if (const auto origin = origins.find(face_id);
@@ -509,6 +538,12 @@ void export_faces(const solid::Model &model,
         mapped->pcurve_id = exported_map->id;
         mapped->reversed = use.reversed != reversed_parameter;
         mapped->tolerance = use.parameter_tolerance;
+        const auto origin = origins.find(face.id);
+        if (!origins.empty()) {
+          output_uses[edge.id].append(
+              {&surface, use.parameter_curve.get(), output, mapped,
+               origin == origins.end() ? 0 : origin->second});
+        }
         output->tolerance = std::max(output->tolerance, mapped->tolerance);
         const double2 range(std::min(edge.start, edge.end), std::max(edge.start, edge.end));
         trim_vertices[edge.vertices[reversed_parameter ? 1 : 0]].push_back(
@@ -552,6 +587,32 @@ void export_faces(const solid::Model &model,
       output->surface_id = entry->second;
     }
     result.faces.append(id);
+  }
+  /* The patches retain their own supports and texture coordinates. Record
+   * exact planar and swept joins with shared, consistently oriented topology. */
+  for (const auto &[edge_id, uses] : output_uses) {
+    if (uses.size() != 2) {
+      continue;
+    }
+    const auto &a = uses[0];
+    const auto &b = uses[1];
+    if (a.face == b.face || a.face->material_index != b.face->material_index ||
+        authored_neighbors.contains(std::minmax(a.origin, b.origin)) ||
+        a.face->orientation * (a.use->reversed ? -1 : 1) ==
+            b.face->orientation * (b.use->reversed ? -1 : 1))
+    {
+      continue;
+    }
+    const bool planar = solid::boolean_same_planar_support(*a.support, *b.support) &&
+                        dot(cross(a.support->u, a.support->v) * a.face->orientation,
+                            cross(b.support->u, b.support->v) * b.face->orientation) > 0;
+    const bool swept = a.map && b.map && a.face->orientation == b.face->orientation &&
+                       solid::detail::same_spline_sweep_station(
+                           *a.support, *a.map, *b.support, *b.map);
+    if (planar || swept) {
+      a.use->flag |= NURBS_EDGE_USE_BOOLEAN_PATCH_SEAM;
+      b.use->flag |= NURBS_EDGE_USE_BOOLEAN_PATCH_SEAM;
+    }
   }
   if (exported_edges) {
     *exported_edges = std::move(ids.edges);
@@ -976,6 +1037,25 @@ catch (const std::exception &error) {
   if (r_error) {
     *r_error = error.what();
   }
+  return {};
+}
+
+std::optional<double> detail::planar_hole_bevel_clearance(const NurbsGeometry &source,
+                                                        Span<int64_t> edges)
+try {
+  const auto component = find_linked_components(
+      source, {{}, edges, {}}, LinkedConnectivity::FaceBoundaries);
+  if (!component || component->faces.is_empty()) {
+    return {};
+  }
+  const auto closure = component_closure(source, {{}, {}, component->faces});
+  if (!closure) {
+    return {};
+  }
+  const std::vector<solid::Id> selected(edges.begin(), edges.end());
+  return solid::planar_hole_bevel_clearance(import_faces(source, *closure), selected);
+}
+catch (const std::exception &) {
   return {};
 }
 

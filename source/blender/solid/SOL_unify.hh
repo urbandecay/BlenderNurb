@@ -4,6 +4,8 @@
 
 #include "SOL_geometry.hh"
 
+#include <map>
+
 namespace blender::solid {
 
 /** Conservative arithmetic certificate; false includes unresolved equivalence. */
@@ -21,5 +23,12 @@ bool boolean_same_planar_support(const Surface &first, const Surface &second);
  * The source remains unchanged, including on failure. */
 std::optional<Model> boolean_unify_coplanar_faces(const Model &source,
                                                   std::string *error = nullptr);
+
+/** Preserve native trim maps and untouched face identities, including face partitions that
+ * keep overlapping tangent-contact trims in separate regions. `merged_sources` maps new
+ * planar faces to their original representative and changes only on success. */
+std::optional<Model> boolean_unify_coplanar_faces(const Model &source,
+                                                  std::string *error,
+                                                  std::map<Id, Id> *merged_sources);
 
 }  // namespace blender::solid

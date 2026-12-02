@@ -509,6 +509,7 @@ struct LoopSegment {
   int64_t edge;
   std::array<double2, 2> uv;
   bool reversed;
+  int flag = 0;
 };
 
 static NurbsCurveGeometry *install_curve(detail::TopologyBuilder &builder, OwnedCurve curve)
@@ -911,7 +912,7 @@ std::optional<TopologyCutResult> partition_components(const NurbsGeometry &sourc
                                        uv_error, std::max(derivative_bound.x, derivative_bound.y));
           result.edit.geometry_error_bound = std::max(result.edit.geometry_error_bound, error);
         }
-        output.append({edge.id, uv, reversed});
+        output.append({edge.id, uv, reversed, rect->uses[side]->flag});
       }
       return true;
     };
@@ -1018,6 +1019,7 @@ std::optional<TopologyCutResult> partition_components(const NurbsGeometry &sourc
           use->id = builder.id();
           use->edge_id = edge.id;
           use->reversed = segment.reversed;
+          use->flag = segment.flag;
           use->pcurve_id = parameter_line(builder,
                                           segment.uv,
                                           {edge.parameter_range[0], edge.parameter_range[1]})

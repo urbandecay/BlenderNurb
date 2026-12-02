@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "SOL_geometry.hh"
+#include "SOL_spline.hh"
 #include "fillet_intern.hh"
 
 #include <algorithm>
@@ -525,7 +526,187 @@ std::optional<EditResult> bevel_circular_cap(const Model &model,
   return result;
 }
 
-std::optional<EditResult> fillet(
+/** Material normal from the oriented outer loop. Local bevels only need
+ * straight sides at their endpoints, so use the chords elsewhere. */
+static std::optional<Vec3> planar_loop_normal(const Model &model, const Face &f, double eps)
+{
+  const auto point = [&](const Coedge &use) {
+    return vertex(model, edge(model, use.edge)->vertices[use.reversed ? 1 : 0])->position;
+  };
+  const Vec3 origin = point(f.outer.front());
+  Vec3 area;
+  for (size_t i = 1; i + 1 < f.outer.size(); ++i) {
+    area = area + cross(point(f.outer[i]) - origin, point(f.outer[i + 1]) - origin);
+  }
+  const double magnitude = length(area);
+  if (!(magnitude > eps * eps)) {
+    return {};
+  }
+  return area * (double(f.orientation) / magnitude);
+}
+
+static std::map<Id, std::vector<Id>> bevel_edge_uses(const Model &model)
+{
+  std::map<Id, std::vector<Id>> uses;
+  for (const Face &f : model.faces) {
+    for (const Coedge &use : f.outer) {
+      uses[use.edge].push_back(f.id);
+    }
+    for (const auto &hole : f.holes) {
+      for (const Coedge &use : hole) {
+        uses[use.edge].push_back(f.id);
+      }
+    }
+  }
+  return uses;
+}
+
+/** A straight, convex opening with perpendicular walls has material on the
+ * bevel side of every rim edge. The other faces must all clear a neighborhood
+ * of this loop. The station builder uses its radius to bound the entire bevel,
+ * including the extended rails of a partially selected rim. */
+static std::optional<double> planar_hole_bevel_clearance(
+    const Model &model,
+    const std::set<Id> &selected,
+    const std::set<Id> &body_faces,
+    const std::map<Id, std::vector<Id>> &uses,
+    double eps)
+{
+  const Face *cap = nullptr;
+  const std::vector<Coedge> *rim = nullptr;
+  for (Id id : uses.at(*selected.begin())) {
+    const Face &f = *face(model, id);
+    for (const auto &hole : f.holes) {
+      if (std::ranges::all_of(selected, [&](Id edge_id) {
+            return std::ranges::find(hole, edge_id, &Coedge::edge) != hole.end();
+          }))
+      {
+        if (cap) {
+          return {};
+        }
+        cap = &f;
+        rim = &hole;
+      }
+    }
+  }
+  if (!cap || surface(model, cap->surface)->kind != SurfaceKind::Plane || rim->size() < 3) {
+    return {};
+  }
+  const auto normal = planar_loop_normal(model, *cap, eps);
+  if (!normal) {
+    return {};
+  }
+  std::map<Id, Vec3> points;
+  for (const Coedge &use : *rim) {
+    const Edge &e = *edge(model, use.edge);
+    const Id from = e.vertices[use.reversed ? 1 : 0];
+    if (curve(model, e.curve)->kind != CurveKind::Line ||
+        !points.emplace(from, vertex(model, from)->position).second)
+    {
+      return {};
+    }
+  }
+  double clearance = std::numeric_limits<double>::infinity();
+  std::set<Id> opening_faces{cap->id};
+  for (const Coedge &use : *rim) {
+    const Edge &e = *edge(model, use.edge);
+    const bool reversed = use.reversed != (cap->orientation < 0);
+    const Id from = e.vertices[reversed ? 1 : 0], to = e.vertices[reversed ? 0 : 1];
+    const Vec3 origin = points.at(from), delta = points.at(to) - origin;
+    const double length_delta = length(delta);
+    if (length_delta <= eps || uses.at(e.id).size() != 2) {
+      return {};
+    }
+    const Vec3 cavity = cross(delta / length_delta, *normal);
+    for (const auto &[id, point] : points) {
+      if (id != from && id != to && dot(point - origin, cavity) <= eps) {
+        return {};
+      }
+    }
+    const auto &incident = uses.at(e.id);
+    const Face &wall = *face(model, incident[incident[0] == cap->id ? 1 : 0]);
+    if (!opening_faces.insert(wall.id).second || wall.outer.size() != 4 || !wall.holes.empty() ||
+        surface(model, wall.surface)->kind != SurfaceKind::Plane)
+    {
+      return {};
+    }
+    const auto wall_normal = planar_loop_normal(model, wall, eps);
+    if (!wall_normal || dot(*wall_normal, cavity) <= 0) {
+      return {};
+    }
+    int legs = 0;
+    for (const Coedge &wall_use : wall.outer) {
+      const Edge &side = *edge(model, wall_use.edge);
+      if (curve(model, side.curve)->kind != CurveKind::Line) {
+        return {};
+      }
+      if (side.id == e.id) {
+        continue;
+      }
+      for (int end = 0; end < 2; ++end) {
+        const Id id = side.vertices[end];
+        if (id != from && id != to) {
+          continue;
+        }
+        const Vec3 leg = vertex(model, side.vertices[1 - end])->position - points.at(id);
+        const double depth = -dot(leg, *normal);
+        if (depth <= eps || length(leg + *normal * depth) > eps) {
+          return {};
+        }
+        clearance = std::min(clearance, depth);
+        ++legs;
+      }
+    }
+    if (legs != 2) {
+      return {};
+    }
+  }
+  for (Id id : body_faces) {
+    if (opening_faces.contains(id)) {
+      continue;
+    }
+    const Surface &plane = *surface(model, face(model, id)->surface);
+    if (plane.kind != SurfaceKind::Plane) {
+      return {};
+    }
+    const Vec3 cross_plane = cross(plane.u, plane.v);
+    const Vec3 n = cross_plane / length(cross_plane);
+    double low = std::numeric_limits<double>::infinity(), high = -low;
+    for (const auto &[vertex_id, point] : points) {
+      const double distance = dot(point - plane.origin, n);
+      low = std::min(low, distance);
+      high = std::max(high, distance);
+    }
+    clearance = std::min(clearance, std::max(low, -high));
+  }
+  return clearance > 8 * eps ? std::optional(clearance - 8 * eps) : std::nullopt;
+}
+
+std::optional<double> planar_hole_bevel_clearance(const Model &model,
+                                                  std::span<const Id> edges)
+{
+  if (model.faces.empty() || edges.empty()) {
+    return {};
+  }
+  const auto uses = bevel_edge_uses(model);
+  if (!uses.contains(edges.front()) ||
+      !validate_source_body(model, uses.at(edges.front()).front()))
+  {
+    return {};
+  }
+  std::set<Id> faces;
+  for (const Face &f : model.faces) {
+    faces.insert(f.id);
+  }
+  double scale = 1;
+  for (const Vertex &v : model.vertices) {
+    scale = std::max(scale, length(v.position));
+  }
+  return planar_hole_bevel_clearance(
+      model, std::set<Id>(edges.begin(), edges.end()), faces, uses, 1e-9 * scale);
+}
+
+static std::optional<EditResult> bevel_with_local_trims(
     const Model &model,
     Selection selection,
     double width,
@@ -540,33 +721,40 @@ std::optional<EditResult> fillet(
       *error = message;
     return {};
   };
-  if (!validate(model, error))
+  std::string legacy_error;
+  const bool legacy = validate(model, &legacy_error);
+  if (!legacy && !validate_source(model, error)) {
     return {};
-  if (!std::isfinite(width) || width <= 0 || subdivisions < 1 || subdivisions > 32)
-    return reject("Fillet needs a positive width and 1 to 32 subdivisions");
+  }
   selection = normalize_selection(model, std::move(selection));
-  if (model.faces.empty())
-    return fillet_wire_vertices(model, std::move(selection), width, subdivisions, error);
+  if (subdivisions == 0 && (vertices_only || selection.mode != 2 || selection.edges.size() != 1 ||
+                            model.faces.empty()))
   {
+    return reject("Select one straight edge between planar faces for a local chamfer");
+  }
+  if (model.faces.empty()) {
+    if (!legacy) {
+      return reject(legacy_error.c_str());
+    }
+    return fillet_wire_vertices(model, std::move(selection), width, subdivisions, error);
+  }
+  if (legacy && subdivisions > 0) {
     bool handled = false;
     auto circular_cap = bevel_circular_cap(
         model, selection, width, subdivisions, error, handled);
     if (handled)
       return circular_cap;
   }
-  if (vertices_only || selection.mode == 1)
+  if (vertices_only || selection.mode == 1) {
+    if (!legacy) {
+      return reject(legacy_error.c_str());
+    }
     return fillet_vertices(
         model, std::move(selection), width, subdivisions, error, warning, corner_topology);
+  }
   if (selection.edges.empty())
     return reject("Select the edges of a closed convex planar body to fillet");
-  std::map<Id, std::vector<Id>> uses;
-  for (const Face &f : model.faces) {
-    for (const Coedge &use : f.outer)
-      uses[use.edge].push_back(f.id);
-    for (const auto &hole : f.holes)
-      for (const Coedge &use : hole)
-        uses[use.edge].push_back(f.id);
-  }
+  const auto uses = bevel_edge_uses(model);
   std::map<Id, std::vector<Id>> incident_edges;
   for (const Edge &e : model.edges) {
     incident_edges[e.vertices[0]].push_back(e.id);
@@ -589,7 +777,7 @@ std::optional<EditResult> fillet(
         const Edge &e = *edge(model, use.edge);
         body_edges.insert(e.id);
         body_vertices.insert(e.vertices.begin(), e.vertices.end());
-        for (Id adjacent : uses[e.id])
+        for (Id adjacent : uses.at(e.id))
           if (body_faces.insert(adjacent).second)
             pending.push_back(adjacent);
       }
@@ -602,12 +790,13 @@ std::optional<EditResult> fillet(
   if (body_faces.empty() ||
       !std::includes(body_edges.begin(), body_edges.end(), selected.begin(), selected.end()))
     return reject("Fillet one connected body at a time");
-  if (!validate_body(model, *body_faces.begin(), error))
+  if (!validate_source_body(model, *body_faces.begin(), error))
     return {};
   double scale = 1;
   for (const Vertex &v : model.vertices)
     scale = std::max(scale, length(v.position));
   const double eps = 1e-9 * scale;
+  const auto hole_clearance = planar_hole_bevel_clearance(model, selected, body_faces, uses, eps);
   std::set<Id> affected, local_faces;
   for (Id id : selected) {
     const Edge &e = *edge(model, id);
@@ -627,35 +816,57 @@ std::optional<EditResult> fillet(
   for (Id v : affected) {
     std::set<Id> adjacent_faces;
     for (Id incident : incident_edges[v])
-      for (Id f : uses[incident])
+      for (Id f : uses.at(incident))
         adjacent_faces.insert(f);
     vertex_faces[v].assign(adjacent_faces.begin(), adjacent_faces.end());
   }
   for (Id id : local_faces) {
     const Face &f = *face(model, id);
-    if (surface(model, f.surface)->kind != SurfaceKind::Plane || !f.holes.empty())
-      return reject("Fillet needs planar, hole-free faces around the selected edge endpoints");
-    std::vector<Id> points;
-    for (const Coedge &use : f.outer) {
-      const Edge &e = *edge(model, use.edge);
-      if ((affected.contains(e.vertices[0]) || affected.contains(e.vertices[1])) &&
-          curve(model, e.curve)->kind != CurveKind::Line)
-        return reject("Fillet needs straight edges meeting each selected edge endpoint");
-      points.push_back(e.vertices[use.reversed ? 1 : 0]);
+    if (surface(model, f.surface)->kind != SurfaceKind::Plane) {
+      return reject("Fillet needs planar faces around the selected edge endpoints");
     }
-    if (f.orientation < 0)
-      std::reverse(points.begin(), points.end());
-    Vec3 n;
-    const Vec3 origin = vertex(model, points.front())->position;
-    for (size_t i = 1; i + 1 < points.size(); ++i)
-      n = n + cross(vertex(model, points[i])->position - origin,
-                    vertex(model, points[i + 1])->position - origin);
-    if (length(n) < eps * eps)
+    if (!f.holes.empty() && !hole_clearance) {
+      return reject("Fillet could not certify clearance around the selected opening");
+    }
+    const auto has_curved_corner = [&](const std::vector<Coedge> &loop) {
+      return std::ranges::any_of(loop, [&](const Coedge &use) {
+        const Edge &e = *edge(model, use.edge);
+        return (affected.contains(e.vertices[0]) || affected.contains(e.vertices[1])) &&
+               curve(model, e.curve)->kind != CurveKind::Line;
+      });
+    };
+    if (has_curved_corner(f.outer) || std::ranges::any_of(f.holes, has_curved_corner)) {
+      return reject("Fillet needs straight edges meeting each selected edge endpoint");
+    }
+    const auto n = planar_loop_normal(model, f, eps);
+    if (!n) {
       return reject("Fillet cannot use a degenerate face");
-    normals[id] = n / length(n);
-    for (Id v : body_vertices)
-      if (dot(vertex(model, v)->position - origin, normals[id]) > eps)
-        return reject("Fillet currently supports convex bodies at the selected edge");
+    }
+    normals[id] = *n;
+    if (hole_clearance) {
+      continue;
+    }
+    const Vec3 origin = vertex(model, edge(model, f.outer.front().edge)->vertices[0])->position;
+    const auto outside = [&](Vec3 point) { return dot(point - origin, *n) > eps; };
+    if (std::ranges::any_of(body_vertices, [&](Id v) { return outside(vertex(model, v)->position); })) {
+      return reject("Fillet currently supports convex bodies at the selected edge");
+    }
+    if (!legacy) {
+      // Positive spline weights keep each original curve and patch in its
+      // control hull. The remote geometry must stay behind the local planes.
+      for (Id body_face : body_faces) {
+        const Surface &support = *surface(model, face(model, body_face)->surface);
+        if (support.spline && std::ranges::any_of(support.spline->poles, outside)) {
+          return reject("A stored spline surface extends past a supporting bevel plane");
+        }
+      }
+      for (Id body_edge : body_edges) {
+        const Curve &support = *curve(model, edge(model, body_edge)->curve);
+        if (support.spline && std::ranges::any_of(support.spline->poles, outside)) {
+          return reject("A stored spline curve extends past a supporting bevel plane");
+        }
+      }
+    }
   }
   return fillet_trimmed_edges(model,
                               selection,
@@ -666,6 +877,47 @@ std::optional<EditResult> fillet(
                               subdivisions,
                               corner_topology,
                               eps,
+                              hole_clearance,
                               error);
+}
+
+std::optional<EditResult> fillet(const Model &model,
+                                 Selection selection,
+                                 double width,
+                                 int subdivisions,
+                                 std::string *error,
+                                 bool vertices_only,
+                                 std::string *warning,
+                                 CornerTopology corner_topology)
+{
+  if (!std::isfinite(width) || width <= 0 || subdivisions < 1 || subdivisions > 32) {
+    if (error) {
+      *error = "Fillet needs a positive width and 1 to 32 subdivisions";
+    }
+    return {};
+  }
+  return bevel_with_local_trims(model,
+                            std::move(selection),
+                            width,
+                            subdivisions,
+                            error,
+                            vertices_only,
+                            warning,
+                            corner_topology);
+}
+
+std::optional<EditResult> chamfer_single_planar_edge(const Model &model,
+                                                    Selection selection,
+                                                    double width,
+                                                    std::string *error)
+{
+  if (!std::isfinite(width) || width <= 0) {
+    if (error) {
+      *error = "Bevel width must be finite and positive";
+    }
+    return {};
+  }
+  return bevel_with_local_trims(
+      model, std::move(selection), width, 0, error, false, nullptr, CornerTopology::Quads);
 }
 }  // namespace blender::solid

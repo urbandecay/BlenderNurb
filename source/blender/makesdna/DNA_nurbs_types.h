@@ -77,6 +77,13 @@ struct NurbsTopologyEdge {
   double tolerance = 0.0;
 };
 
+enum NurbsTopologyEdgeUseFlag : int {
+  /** Adjacent source patches that arose from Boolean partitioning. */
+  NURBS_EDGE_USE_BOOLEAN_PATCH_SEAM = 1 << 0,
+  /** Profile between bevel strips along a corner subdivided by a Boolean. */
+  NURBS_EDGE_USE_BOOLEAN_BEVEL_SEAM = 1 << 1,
+};
+
 /**
  * One face's use of an edge. The p-curve uses the edge's parameter interval;
  * reversing a use changes loop traversal, not the stored curve parameterization.
@@ -88,7 +95,7 @@ struct NurbsTopologyEdgeUse {
   int64_t pcurve_id = 0;
   double tolerance = 0.0;
   int reversed = 0;
-  int _pad = 0;
+  int flag = 0;
 };
 
 struct NurbsTopologyLoop {

@@ -40,13 +40,14 @@ Runtime &ensure(const SolidStorage &storage)
   auto &mutable_storage = const_cast<SolidStorage &>(storage);
   if (!mutable_storage.runtime) {
     auto *runtime = new Runtime;
-    const auto decoded = storage.bytes_num > 0 ? solid::decode(storage.bytes,
-                                                               size_t(storage.bytes_num),
-                                                               &runtime->error) :
-                                                 std::nullopt;
-    if (decoded) {
-      runtime->model = std::make_shared<const solid::Model>(std::move(decoded->model));
-      runtime->selection = std::move(decoded->selection);
+    if (storage.bytes_num > 0) {
+      runtime->validation = solid::ValidatedModel::decode(storage.bytes,
+                                                        size_t(storage.bytes_num),
+                                                        runtime->selection,
+                                                        &runtime->error);
+    }
+    if (runtime->validation) {
+      runtime->model = runtime->validation->shared_model();
     }
     else if (runtime->error.empty()) {
       runtime->error = "Analytic source storage is missing or invalid";
@@ -64,11 +65,14 @@ int2 split_id(solid::Id id)
 
 SolidStorage *storage_create(solid::Model model, solid::Selection selection, std::string *error)
 {
-  if (!solid::validate_source(model, error))
+  auto validated = solid::ValidatedModel::create(
+      std::make_shared<const solid::Model>(std::move(model)), error);
+  if (!validated)
     return nullptr;
   auto *storage = MEM_new<SolidStorage>(__func__);
   auto *runtime = new Runtime;
-  runtime->model = std::make_shared<const solid::Model>(std::move(model));
+  runtime->model = validated->shared_model();
+  runtime->validation = std::move(validated);
   runtime->selection = solid::normalize_selection(*runtime->model, std::move(selection));
   storage->runtime = runtime;
   return storage;

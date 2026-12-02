@@ -574,8 +574,9 @@ std::optional<Model> normalize_affine_planar_rims(
 }
 
 /** Rebind longitudinal borders to the swept face's coordinates at the
- * shared vertices. Interpolating the old stored trim at a rounded edge
- * parameter can give a different chart coordinate for the same vertex. */
+ * shared vertices. Preserve the endpoint of a neighboring trim that keeps its
+ * map. Its stored chart coordinate can differ from the rounded inverse of the
+ * shared spatial vertex. */
 bool rebind_linear_sweep_rim_maps(Model &model, double tolerance, size_t &work)
 {
   const IdIndex<Edge> edges(model.edges);
@@ -609,11 +610,13 @@ bool rebind_linear_sweep_rim_maps(Model &model, double tolerance, size_t &work)
       return {};
     };
     const auto convert = [&](std::vector<Coedge> &loop) {
-      for (Coedge &use : loop) {
+      std::vector<std::optional<std::array<Vec3, 2>>> replacements(loop.size());
+      for (size_t i = 0; i < loop.size(); ++i) {
         if (!work) {
           return false;
         }
         --work;
+        const Coedge &use = loop[i];
         const Edge &edge = *edges.at(use.edge);
         const Curve &curve = *curves.at(edge.curve);
         if (curve.kind != CurveKind::Line || !use.parameter_curve ||
@@ -626,10 +629,38 @@ bool rebind_linear_sweep_rim_maps(Model &model, double tolerance, size_t &work)
         if (!start || !end || start->x != end->x || start->y == end->y) {
           continue;
         }
+        replacements[i] = std::array{*start, *end};
+      }
+      for (size_t i = 0; i < loop.size(); ++i) {
+        if (!replacements[i]) {
+          continue;
+        }
+        Coedge &use = loop[i];
+        const Edge &edge = *edges.at(use.edge);
+        const Curve &curve = *curves.at(edge.curve);
+        auto ends = *replacements[i];
+        const auto retain_join = [&](int endpoint, size_t neighbor, bool neighbor_end) {
+          if (replacements[neighbor]) {
+            return;
+          }
+          const Coedge &adjacent = loop[neighbor];
+          const Edge &adjacent_edge = *edges.at(adjacent.edge);
+          const bool at_end = neighbor_end != adjacent.reversed;
+          if (!adjacent.parameter_curve || adjacent_edge.vertices[at_end] != edge.vertices[endpoint]) {
+            return;
+          }
+          const Vec3 uv = evaluate(*adjacent.parameter_curve,
+                                   at_end ? adjacent_edge.end : adjacent_edge.start);
+          if (uv.x == ends[endpoint].x && 0 <= uv.y && uv.y <= 1 && uv.z == 0) {
+            ends[endpoint] = uv;
+          }
+        };
+        retain_join(use.reversed ? 1 : 0, (i + loop.size() - 1) % loop.size(), true);
+        retain_join(use.reversed ? 0 : 1, (i + 1) % loop.size(), false);
         const bool reverse = edge.end < edge.start;
         const auto [low, high] = std::minmax(edge.start, edge.end);
         auto map = bspline_curve(
-            {1, {low, low, high, high}, {reverse ? *end : *start, reverse ? *start : *end}, {1, 1}});
+            {1, {low, low, high, high}, {ends[reverse ? 1 : 0], ends[reverse ? 0 : 1]}, {1, 1}});
         if (!map || !work) {
           return false;
         }
@@ -2112,7 +2143,7 @@ std::vector<detail::SharedPlanarRegionPair> match_shared_native_regions(
         }
         --shared_work;
         const auto same_sense = detail::shared_mapped_region(
-            f, s, *other, *surface(model, other->surface), shared_work);
+            f, s, *other, *surface(model, other->surface), shared_work, &model);
         if (same_sense) {
           matches.pairs.push_back({id, other->id, *same_sense});
         }

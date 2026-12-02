@@ -95,12 +95,36 @@ class ScopedSplineCurveBounds {
   friend std::optional<SurfaceBounds> blender::solid::bound_curve(const Curve &, double, double);
 };
 
-/** Let repeated source validation reuse completed coedge proofs within one
- * synchronous operation. Nested calls on the same thread share the scope. */
+/** Completed proofs can outlive a synchronous validation when an edit preview
+ * keeps using the same native geometry. Access the cache within a proof scope. */
+class ParameterCurveProofCache {
+ public:
+  ParameterCurveProofCache();
+  ~ParameterCurveProofCache();
+
+ private:
+  struct Storage;
+  std::unique_ptr<Storage> storage_;
+  friend class ScopedParameterCurveProofs;
+};
+
+/** Reuse completed coedge proofs within one synchronous operation. Nested
+ * calls on the same thread share the outer scope. */
 class ScopedParameterCurveProofs {
  public:
   ScopedParameterCurveProofs();
+  explicit ScopedParameterCurveProofs(ParameterCurveProofCache *saved);
   ~ScopedParameterCurveProofs();
+
+  /** Seed this operation with the immutable model's completed spline trim proofs. */
+  void reuse_verified_spline_trims(const ValidatedModel &source);
+  /** Carry proofs through a translation if the bounded pole roundoff fits the old tolerance. */
+  void reuse_translated_spline_trims(const ValidatedModel &source,
+                                     const Model &translated,
+                                     Vec3 offset);
+
+  /** Move and Rotate can check independent transformed trim maps on worker threads. */
+  void enable_parallel_spline_validation();
 
   ScopedParameterCurveProofs(const ScopedParameterCurveProofs &) = delete;
   ScopedParameterCurveProofs &operator=(const ScopedParameterCurveProofs &) = delete;
@@ -110,9 +134,13 @@ class ScopedParameterCurveProofs {
   static thread_local Cache *current_;
   std::unique_ptr<Cache> owned_;
 
+  friend void precheck_source_spline_trims(const Model &);
   friend bool verify_source_parameter_curve(
-      const Curve &, const Curve &, const Surface &, const Edge &, double, const Curve *, const Curve *);
+      const Curve &, const Curve &, const Surface &, const Edge &, double, const Curve *, const Curve *, double *);
 };
+
+/** Populate an opted-in scope's proof cache after checking spatial curve and surface records. */
+void precheck_source_spline_trims(const Model &model);
 
 bool verify_source_parameter_curve(const Curve &spatial,
                                    const Curve &parameter,
@@ -121,6 +149,17 @@ bool verify_source_parameter_curve(const Curve &spatial,
                                    double tolerance,
                                    const Curve *profile,
                                    const Curve *other_profile);
+bool verify_source_parameter_curve(const Curve &spatial,
+                                   const Curve &parameter,
+                                   const Surface &surface,
+                                   const Edge &edge,
+                                   double tolerance,
+                                   const Curve *profile,
+                                   const Curve *other_profile,
+                                   double *r_bound);
+bool validate_source_spline_bounds(const Model &model,
+                                   std::vector<double> &bounds,
+                                   std::string *error);
 }  // namespace detail
 
 /** Check native 2D support data, edge parameter coverage and a conservative

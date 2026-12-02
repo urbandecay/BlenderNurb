@@ -190,7 +190,7 @@ TEST_F(NurbsMeshEvaluationTest, TranslationPreviewMovesDuplicatedFaceAndKeepsOri
   auto preview = translate_mesh_preview(
       moved_edit->read_snapshot(), original, *renderer_mesh, offset);
   ASSERT_TRUE(preview);
-  EXPECT_TRUE(preview->is_translation_preview);
+  EXPECT_TRUE(preview->is_transform_preview);
   EXPECT_TRUE(preview->reused_tessellation);
   EXPECT_TRUE(preview->reused_normals);
   EXPECT_EQ(preview->mesh_to_preview_triangle, original.result->mesh_to_preview_triangle);
@@ -212,7 +212,7 @@ TEST_F(NurbsMeshEvaluationTest, TranslationPreviewMovesDuplicatedFaceAndKeepsOri
   ASSERT_TRUE(moved_edit->commit(final_source.copy_for_edit(), final_source));
   const auto final = evaluate_mesh(moved_edit->read_snapshot(), original.options);
   ASSERT_TRUE(final);
-  EXPECT_FALSE(final->is_translation_preview);
+  EXPECT_FALSE(final->is_transform_preview);
   ASSERT_EQ(final->preview->points_num(), preview->preview->points_num());
   for (const int i : IndexRange(final->preview->points_num())) {
     EXPECT_EQ(final->preview->position(i), preview->preview->position(i));
@@ -306,7 +306,7 @@ TEST_F(NurbsMeshEvaluationTest, TranslationPreviewTransportsOriginalDisplayAndOw
       auto preview = translate_mesh_preview(
           edit->read_snapshot(), original, *renderer_mesh, offset);
       ASSERT_TRUE(preview);
-      EXPECT_TRUE(preview->is_translation_preview);
+      EXPECT_TRUE(preview->is_transform_preview);
       EXPECT_TRUE(preview->reused_tessellation);
       EXPECT_TRUE(preview->reused_normals);
       EXPECT_EQ(preview->source, edit->read_snapshot());
@@ -327,7 +327,7 @@ TEST_F(NurbsMeshEvaluationTest, TranslationPreviewTransportsOriginalDisplayAndOw
       temporary.result = std::move(preview);
       auto handoff = evaluate_mesh(edit->read_snapshot(), original.options, nullptr, &temporary);
       ASSERT_TRUE(handoff);
-      EXPECT_TRUE(handoff->is_translation_preview);
+      EXPECT_TRUE(handoff->is_transform_preview);
       EXPECT_TRUE(handoff->reused_evaluation);
       EXPECT_FALSE(
           translate_mesh_preview(edit->read_snapshot(), temporary, *renderer_mesh, offset));
@@ -338,7 +338,7 @@ TEST_F(NurbsMeshEvaluationTest, TranslationPreviewTransportsOriginalDisplayAndOw
       auto final = evaluate_mesh(edit->read_snapshot(), original.options, nullptr, &temporary);
       auto fresh = evaluate_mesh(edit->read_snapshot(), original.options);
       ASSERT_TRUE(final && fresh);
-      EXPECT_FALSE(final->is_translation_preview);
+      EXPECT_FALSE(final->is_transform_preview);
       EXPECT_FALSE(final->reused_evaluation);
       for (const int i : IndexRange(final->preview->points_num())) {
         EXPECT_EQ(final->preview->position(i), fresh->preview->position(i));
@@ -370,7 +370,7 @@ TEST_F(NurbsMeshEvaluationTest, TranslationPreviewRebuildsFloatConnectivityFromO
   const auto state = edit->read_snapshot();
   const auto preview = translate_mesh_preview(state, original, *original.result->mesh, offset);
   ASSERT_TRUE(preview);
-  EXPECT_TRUE(preview->is_translation_preview);
+  EXPECT_TRUE(preview->is_transform_preview);
   EXPECT_TRUE(preview->reused_tessellation);
   EXPECT_EQ(preview->source, state);
   EXPECT_FALSE(preview->display_edge_sample_aliases.is_empty());

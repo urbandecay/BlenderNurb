@@ -159,11 +159,13 @@ inline SharedPlanarRegionMatches match_shared_planar_regions(const Model &model,
                 visit();
               }
             }
-            double map_tolerance = tolerance / 16;
-            if (incident && !identical_chart) {
-              // Different charts may round the projection of an exact rim.
-              // A displaced map must not acquire shared-region ownership
-              // just because it fits the larger modeling tolerance.
+            const double map_tolerance = tolerance / 16;
+            double projection_tolerance = map_tolerance;
+            const bool check_shared_projection = incident && identical_chart && projected &&
+                                                 c.kind == CurveKind::BSpline;
+            if (incident && (!identical_chart || check_shared_projection)) {
+              // Independent projections of the same exact rim may round
+              // differently. Keep that allowance below the modeling tolerance.
               double scale = std::max({1., length(plane.origin), length(plane.u), length(plane.v),
                                        length(evaluate(c, e.start)), length(evaluate(c, e.end))});
               if (c.spline) {
@@ -175,12 +177,24 @@ inline SharedPlanarRegionMatches match_shared_planar_regions(const Model &model,
               if (!std::isfinite(scale)) {
                 return false;
               }
-              map_tolerance = std::min(
-                  map_tolerance, 128 * std::numeric_limits<double>::epsilon() * scale);
+              projection_tolerance = std::min(
+                  projection_tolerance, 128 * std::numeric_limits<double>::epsilon() * scale);
+            }
+            if (check_shared_projection) {
+              // The common source curve is exactly on this plane. Both UV
+              // versions must use its native basis and lift within roundoff
+              // on the entire interval. The spline control bound checks both.
+              if (validate_planar_parameter_curve(c, *projected, plane, e, projection_tolerance) &&
+                  validate_planar_parameter_curve(
+                      c, *use.parameter_curve, plane, e, projection_tolerance))
+              {
+                continue;
+              }
             }
             const size_t allowance = std::min(max_visits - result.visits, size_t(8192));
             const auto proof = check_parameter_curve(
-                c, *use.parameter_curve, plane, e, map_tolerance, nullptr, nullptr, allowance);
+                c, *use.parameter_curve, plane, e,
+                identical_chart ? map_tolerance : projection_tolerance, nullptr, nullptr, allowance);
             result.visits += proof.visited;
             if (proof.status != ParameterCurveStatus::Verified) {
               return false;

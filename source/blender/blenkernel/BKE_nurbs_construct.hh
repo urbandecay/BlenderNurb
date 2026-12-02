@@ -137,6 +137,14 @@ struct PlanarCurveProjection {
   double geometry_error_bound = 0;
 };
 
+/** Enlarge a polynomial affine surface to cover the given points, preserving its existing
+ * parameter coordinates. A successful result with no surface means the original is sufficient. */
+std::optional<SurfaceConstruction> extend_affine_surface_domain(
+    const NurbsSurfaceGeometry &source,
+    Span<double3> points,
+    double max_error,
+    std::string *r_error = nullptr);
+
 /** Construct the parameter curve of a positive-rational spatial curve on a clamped polynomial
  * bilinear support. Preserve its basis/weights. Bound the full curve/support deviation, including
  * bilinear twist, and snap parameter overshoots only when their mapped geometric error fits

@@ -45,7 +45,10 @@ class PreparedFaceRegionExtrusion {
   ~PreparedFaceRegionExtrusion();
 
   static std::optional<PreparedFaceRegionExtrusion> create(
-      std::shared_ptr<const Model> model, Selection selection, std::string *error = nullptr);
+      std::shared_ptr<const Model> model,
+      Selection selection,
+      std::string *error = nullptr,
+      const ValidatedModel *validation = nullptr);
   std::optional<Preview> preview(Vec3 offset, bool analytic, std::string *error = nullptr);
 };
 }  // namespace blender::solid

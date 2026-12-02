@@ -7,6 +7,7 @@
 #include "SOL_uv_arrangement.hh"
 
 #include <map>
+#include <memory>
 #include <set>
 
 namespace blender::solid::detail {
@@ -23,6 +24,22 @@ bool prove_shared_spline_plane_crossing(const Curve &spatial,
 struct NativeProjectedPlaneTrim {
   std::array<int, 2> axes;
   UVTrimClassifier classifier;
+};
+
+struct SplineFaceTrimCache;
+
+/** Reuse verified trim preparation for one immutable source model on this thread. */
+class ScopedSplineFaceTrims {
+ public:
+  explicit ScopedSplineFaceTrims(const Model &source);
+  ~ScopedSplineFaceTrims();
+
+  ScopedSplineFaceTrims(const ScopedSplineFaceTrims &) = delete;
+  ScopedSplineFaceTrims &operator=(const ScopedSplineFaceTrims &) = delete;
+
+ private:
+  std::unique_ptr<SplineFaceTrimCache> cache_;
+  SplineFaceTrimCache *previous_;
 };
 
 /** Prepare the finite plane boundary in two original world coordinates.

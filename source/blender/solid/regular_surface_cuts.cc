@@ -1040,9 +1040,14 @@ std::optional<CurveSurfaceRootBounds> certify_rounded_neighbor_contact(
   }
   const bool spline_rim = carrier.kind == CurveKind::BSpline;
   if (carrier.kind == CurveKind::Line) {
-    if (!hit.rounded_line_point ||
-        rounded_line_point_parameter(carrier, rim, event.position, tolerance) != hit.parameter)
-    {
+    /* The UV representative can differ from the isolated root even when discovery stored
+     * the ordinary line evaluation. Keep either native representation only after proving
+     * the common crossing below. */
+    const bool on_carrier = hit.rounded_line_point ?
+                                rounded_line_point_parameter(carrier, rim, event.position,
+                                                             tolerance) == hit.parameter :
+                                evaluate(carrier, hit.parameter) == event.position;
+    if (!on_carrier) {
       return {};
     }
   }

@@ -270,11 +270,75 @@ struct FaceTrim {
   UVTrimClassifier classifier;
   std::optional<PlaneProjection> projection;
 };
+}  // namespace
+
+struct detail::SplineFaceTrimCache {
+  struct Key {
+    Id face, support;
+    double tolerance;
+    std::optional<std::array<SurfaceUV, 2>> chart;
+    bool allow_rounded_borders;
+
+    auto operator<=>(const Key &) const = default;
+  };
+
+  struct Entry {
+    const Face *face;
+    const Surface *support;
+    FaceTrim trim;
+  };
+
+  const Model &source;
+  std::map<Key, Entry> entries;
+  size_t remaining_storage = 65536;
+};
+
+namespace {
+thread_local detail::SplineFaceTrimCache *active_trim_cache = nullptr;
+}  // namespace
+
+detail::ScopedSplineFaceTrims::ScopedSplineFaceTrims(const Model &source)
+    : cache_(new SplineFaceTrimCache{source, {}}), previous_(active_trim_cache)
+{
+  active_trim_cache = cache_.get();
+}
+
+detail::ScopedSplineFaceTrims::~ScopedSplineFaceTrims()
+{
+  active_trim_cache = previous_;
+}
+
+namespace {
 
 FaceTrim prepare_trim(const Model &source, const Face &f, const Surface &support,
                       const SurfaceDomain *chart, size_t &edges_left, double tolerance,
                       ClipWork &work, bool allow_rounded_borders = false)
 {
+  auto *cache = active_trim_cache;
+  const bool finite_chart = !chart || (std::isfinite(chart->min[0]) &&
+                                      std::isfinite(chart->min[1]) &&
+                                      std::isfinite(chart->max[0]) &&
+                                      std::isfinite(chart->max[1]));
+  const detail::SplineFaceTrimCache::Key key{
+      f.id, support.id, tolerance,
+      chart ? std::optional(std::array{chart->min, chart->max}) : std::nullopt,
+      allow_rounded_borders};
+  if (cache && &cache->source == &source && finite_chart && std::isfinite(tolerance)) {
+    if (const auto found = cache->entries.find(key); found != cache->entries.end()) {
+      const auto &entry = found->second;
+      if (entry.face == &f && entry.support == &support) {
+        require(edges_left >= entry.trim.borders.size(),
+                "Spline face pair exhausted its border budget");
+        edges_left -= entry.trim.borders.size();
+        return entry.trim;
+      }
+      cache = nullptr;
+    }
+  }
+  else {
+    cache = nullptr;
+  }
+
   FaceTrim result;
   const Curve *profile = support.kind == SurfaceKind::Cone ? curve(source, support.curve) :
                                                             nullptr;
@@ -410,6 +474,22 @@ FaceTrim prepare_trim(const Model &source, const Face &f, const Surface &support
     throw std::runtime_error(message);
   }
   result.classifier = *classifier;
+  if (cache && cache->entries.size() < 4096 && face(source, f.id) == &f &&
+      surface(source, support.id) == &support)
+  {
+    size_t storage = arcs.size();
+    if (result.projection) {
+      for (const TrimBorder &border : result.borders) {
+        if (border.map.spline) {
+          storage += border.map.spline->poles.size();
+        }
+      }
+    }
+    if (storage <= cache->remaining_storage) {
+      cache->entries.emplace(key, detail::SplineFaceTrimCache::Entry{&f, &support, result});
+      cache->remaining_storage -= storage;
+    }
+  }
   return result;
 }
 
@@ -492,11 +572,13 @@ bool curve_interval_near_vertex(const Curve &curve,
 
 std::optional<SurfaceBounds> bound_trim_curve(
     const Curve &curve, double start, double end, ClipWork &work);
-bool section_clears_planar_outline(const SplinePlaneSectionCurve &section,
-                                   const SurfaceBounds &bounds,
-                                   const FaceTrim &trim,
-                                   double tolerance,
-                                   ClipWork &work);
+bool section_matches_planar_trim(const Curve &section,
+                                 const std::array<double, 2> &interval,
+                                 const SurfaceBounds &bounds,
+                                 const FaceTrim &trim,
+                                 double tolerance,
+                                 bool inside,
+                                 ClipWork &work);
 
 void cut_spline_border(const Model &source, const Surface &support, const TrimBorder &border,
                        const SplinePlaneSectionCurve &section, const Curve &cut,
@@ -532,10 +614,8 @@ void cut_spline_border(const Model &source, const Surface &support, const TrimBo
       // A crossing outside the opposing face cannot bound a retained
       // interval. Exclude it using the support's verified spatial error.
       const auto bounds = bound_trim_curve(section.spatial, cut_t, cut_t, work);
-      auto point_section = section;
-      point_section.interval = {cut_t, cut_t};
-      if (bounds && section_clears_planar_outline(
-                        point_section, *bounds, *opposing_trim, tolerance, work))
+      if (bounds && section_matches_planar_trim(section.spatial, {cut_t, cut_t}, *bounds,
+                                               *opposing_trim, tolerance, /*inside=*/false, work))
       {
         return;
       }
@@ -1536,23 +1616,24 @@ std::optional<SurfaceBounds> bound_trim_outline(std::span<const TrimBorder> oute
   return extent;
 }
 
-bool section_clears_planar_outline(const SplinePlaneSectionCurve &section,
-                                   const SurfaceBounds &bounds,
-                                   const FaceTrim &trim,
-                                   double tolerance,
-                                   ClipWork &work)
+bool section_matches_planar_trim(const Curve &section,
+                                 const std::array<double, 2> &interval,
+                                 const SurfaceBounds &bounds,
+                                 const FaceTrim &trim,
+                                 double tolerance,
+                                 bool inside,
+                                 ClipWork &work)
 {
   struct Interval {
     double start, end;
     int depth;
   };
-  std::vector<Interval> pending{{section.interval[0], section.interval[1], 0}};
+  std::vector<Interval> pending{{interval[0], interval[1], 0}};
   const auto &projection = *trim.projection;
   while (!pending.empty()) {
     const auto [start, end, depth] = pending.back();
     pending.pop_back();
-    const auto box = depth == 0 ? std::optional(bounds) :
-                                  bound_trim_curve(section.spatial, start, end, work);
+    const auto box = depth == 0 ? std::optional(bounds) : bound_trim_curve(section, start, end, work);
     if (!box || !work.predicates) return false;
     SurfaceUV low, high;
     for (int axis = 0; axis < 2; ++axis) {
@@ -1564,7 +1645,7 @@ bool section_clears_planar_outline(const SplinePlaneSectionCurve &section,
     const auto location = trim.classifier.classify_rectangle(
         low, high, std::max(uv_tolerance, tolerance), work.predicates);
     work.predicates -= location.visited;
-    if (location.status == UVArrangementStatus::Success && !location.inside) continue;
+    if (location.status == UVArrangementStatus::Success && location.inside == inside) continue;
     const double middle = std::midpoint(start, end);
     if (location.status != UVArrangementStatus::Uncertain || depth == 16 ||
         middle == start || middle == end)
@@ -4327,14 +4408,15 @@ struct VerifiedSectionTrims {
   Id proved_native_rim = 0;
 };
 
-/** Only the identified finite edge can lie on this section. The rest of a
+/** Only the identified finite edges can lie on this chart line. The rest of a
  * connected bounded trim must stay on one side, with any contact at one of
  * the identified edge's original vertices. */
-bool trim_has_only_isoline_borders(const FaceTrim &trim,
-                                   std::span<const TrimBorder *const> native,
-                                   const SplinePlaneIsoline &isoline,
-                                   ClipWork &work,
-                                   bool allow_rounded_ends = false)
+bool trim_has_only_axis_borders(const FaceTrim &trim,
+                                std::span<const TrimBorder *const> native,
+                                int axis,
+                                double value,
+                                ClipWork &work,
+                                bool allow_rounded_ends)
 {
   if (native.empty()) {
     return false;
@@ -4357,8 +4439,6 @@ bool trim_has_only_isoline_borders(const FaceTrim &trim,
       }
     }
   }
-  const int axis = isoline.fixed_axis;
-  const double value = isoline.root.parameter;
   int side = 0;
   const auto same_side = [&](int sign) {
     if (!sign || (side && side != sign)) {
@@ -4509,6 +4589,16 @@ bool trim_has_only_isoline_borders(const FaceTrim &trim,
   return side != 0;
 }
 
+bool trim_has_only_isoline_borders(const FaceTrim &trim,
+                                   std::span<const TrimBorder *const> native,
+                                   const SplinePlaneIsoline &isoline,
+                                   ClipWork &work,
+                                   bool allow_rounded_ends = false)
+{
+  return trim_has_only_axis_borders(
+      trim, native, isoline.fixed_axis, isoline.root.parameter, work, allow_rounded_ends);
+}
+
 bool trim_has_only_isoline_border(const FaceTrim &trim,
                                   const TrimBorder &native,
                                   const SplinePlaneIsoline &isoline,
@@ -4516,6 +4606,48 @@ bool trim_has_only_isoline_border(const FaceTrim &trim,
 {
   const std::array border{&native};
   return trim_has_only_isoline_borders(trim, border, isoline, work);
+}
+
+/** A spline rim can extend beyond the shared edge if the finite plane's only
+ * contact with its exact section line is already on the shared edges. */
+bool planar_trim_has_only_shared_line(const FaceTrim &trim,
+                                      std::span<const TrimBorder *const> common,
+                                      const RationalBSplineCurve &section,
+                                      ClipWork &work)
+{
+  if (common.empty() || std::ranges::any_of(trim.borders, [&](const TrimBorder &border) {
+        work.visit();
+        return border.rounded_plane_projection;
+      }))
+  {
+    return false;
+  }
+  for (int axis = 0; axis < 2; ++axis) {
+    const double value = section.poles.front()[axis];
+    if (section.poles.back()[axis] != value) {
+      continue;
+    }
+    std::vector<const TrimBorder *> on_line;
+    for (const TrimBorder *border : common) {
+      work.visit();
+      const Curve &map = border->map;
+      if ((map.kind == CurveKind::Line && map.origin[axis] == value && map.u[axis] == 0) ||
+          (map.kind == CurveKind::BSpline && map.spline &&
+           std::ranges::all_of(map.spline->poles, [&](Vec3 pole) {
+             work.visit();
+             return pole[axis] == value;
+           })))
+      {
+        on_line.push_back(border);
+      }
+    }
+    if (trim_has_only_axis_borders(trim, on_line, axis, value, work,
+                                   /*allow_rounded_ends=*/true))
+    {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** A straight section can already be represented by several shared native
@@ -4552,6 +4684,55 @@ bool shared_rims_cover_section(const std::array<FaceTrim, 2> &trims,
   if (reference.origin[along] != 0 || reference.u[along] != 1) {
     return false;
   }
+  if (trims[1].projection && section.spline_uv_error == 0) {
+    // The complete roof contact can already be a shared rim even when
+    // its stored world endpoints use a different rounded parameter.
+    std::vector<const TrimBorder *> common, planar_common;
+    for (const TrimBorder &border : trims[0].borders) {
+      work.visit();
+      if (border.map.kind != CurveKind::Line ||
+          border.map.origin[isoline.fixed_axis] != isoline.root.parameter ||
+          border.map.u[isoline.fixed_axis] != 0)
+      {
+        continue;
+      }
+      const auto other = std::ranges::find_if(trims[1].borders, [&](const TrimBorder &candidate) {
+        work.visit();
+        return candidate.edge.id == border.edge.id;
+      });
+      if (other == trims[1].borders.end()) {
+        continue;
+      }
+      const bool in_plane = border.spatial.kind == CurveKind::Line ?
+                                detail::exact::line_plane_sign(
+                                    second_support, border.spatial, border.edge.start) == 0 &&
+                                    detail::exact::line_plane_sign(
+                                        second_support, border.spatial, border.edge.end) == 0 :
+                                border.spatial.spline &&
+                                    spline_has_exact_plane_incidence(
+                                        *border.spatial.spline, second_support, work);
+      if (in_plane) {
+        common.push_back(&border);
+        planar_common.push_back(&*other);
+      }
+    }
+    const size_t allowance = std::min(work.predicates, size_t(16384));
+    ClipWork proof{0, 0, allowance};
+    bool complete = false;
+    try {
+      complete = trim_has_only_isoline_borders(trims[0], common, isoline, proof,
+                                               /*allow_rounded_ends=*/true) ||
+                 planar_trim_has_only_shared_line(trims[1], planar_common, *maps[1].spline, proof);
+    }
+    catch (const std::runtime_error &) {
+      // Keep the range proof below when this trim needs more work.
+    }
+    work.visit(allowance - proof.predicates);
+    if (complete) {
+      return true;
+    }
+  }
+
   // A support section can extend beyond a previously trimmed face. Bound
   // both outlines in the varying coordinate before looking for shared rims.
   // Use exact endpoint extrema for affine maps, so adjacent saved ranges
@@ -4904,6 +5085,127 @@ std::optional<Curve> refit_planar_section_span(const Curve &section,
                                                double tolerance,
                                                ClipWork &work,
                                                bool allow_rounded_controls = false);
+
+/** A planar cap can retain the exact section as part of its original rim.
+ * Reuse that edge when the cap is bounded by the section's full carrier and
+ * the spline face uses exactly the same finite interval at the cut station. */
+std::optional<detail::SplinePlaneFaceCuts> collect_spline_cap_rim(
+    const Model &source,
+    const std::array<const Face *, 2> &faces,
+    const std::array<const Surface *, 2> &supports,
+    const std::array<FaceTrim, 2> &trims,
+    const SplinePlaneSectionCurves &sections,
+    const BoundaryPlaneOptions &options,
+    size_t max_cuts,
+    ClipWork &work)
+{
+  if (!max_cuts || options.max_events < 2 || !trims[1].projection ||
+      sections.discovery.state != SplinePlaneSectionState::Isolines ||
+      sections.curves.size() != 1 || sections.discovery.isolines.size() != 1 ||
+      !faces[1]->holes.empty() || trims[1].borders.size() < 2 ||
+      trims[1].borders.front().spatial.kind != CurveKind::BSpline ||
+      trims[0].borders.size() != 4)
+  {
+    return {};
+  }
+  const auto &isoline = sections.discovery.isolines.front();
+  const auto &section = sections.curves.front();
+  const auto &map = section.parameter_curves[0];
+  const int fixed = isoline.fixed_axis, varying = 1 - fixed;
+  const double station = isoline.root.parameter;
+  if (isoline.root.tangent || isoline.root.lower != isoline.root.upper ||
+      section.spline_uv_error != 0 || map.kind != CurveKind::Line ||
+      map.origin[fixed] != station || map.u[fixed] != 0 ||
+      map.origin[varying] != 0 || map.u[varying] != 1)
+  {
+    return {};
+  }
+  const auto rectangle = detail::affine_trim_rectangle(source, *faces[0], work.predicates);
+  if (!rectangle) {
+    return {};
+  }
+  const std::array profile{rectangle->domain.min[varying], rectangle->domain.max[varying]};
+  const std::array sweep{rectangle->domain.min[fixed], rectangle->domain.max[fixed]};
+  if (profile[0] < section.interval[0] || profile[1] > section.interval[1] ||
+      station < sweep[0] || station > sweep[1])
+  {
+    return {};
+  }
+  const TrimBorder *rim = nullptr;
+  std::vector<std::array<double, 2>> cap_intervals;
+  for (const TrimBorder &border : trims[1].borders) {
+    work.visit();
+    if (border.rounded_plane_projection ||
+        !detail::same_curve_coefficients(section.spatial, border.spatial, work.predicates))
+    {
+      return {};
+    }
+    const auto [lo, hi] = std::minmax(border.edge.start, border.edge.end);
+    cap_intervals.push_back({lo, hi});
+    if (lo == profile[0] && hi == profile[1] && !rim) {
+      rim = &border;
+    }
+    else if (lo < profile[1] && profile[0] < hi) {
+      return {};
+    }
+  }
+  if (!rim) {
+    return {};
+  }
+  const auto &carrier = *rim->spatial.spline;
+  std::sort(cap_intervals.begin(), cap_intervals.end());
+  double covered = carrier.knots[carrier.degree];
+  for (const auto &[low, high] : cap_intervals) {
+    work.visit();
+    if (low != covered || !(low < high)) {
+      return {};
+    }
+    covered = high;
+  }
+  if (covered != carrier.knots[carrier.poles.size()]) {
+    return {};
+  }
+  detail::SplinePlaneFaceCuts result;
+  if (station == sweep[0] || station == sweep[1]) {
+    return trims[0].borders[rectangle->sides[fixed][station == sweep[1]].front()].edge.id == rim->edge.id ?
+               std::optional(std::move(result)) : std::nullopt;
+  }
+  const double tolerance = options.tolerance.distance;
+  const Edge &edge = rim->edge;
+  for (int end = 0; end < 2; ++end) {
+    const double t = end_parameter(edge, end);
+    const auto &rail = trims[0].borders[rectangle->sides[varying][t == profile[1]].front()];
+    const Vec3 position = vertex(source, edge.vertices[end])->position;
+    if (rail.spatial.kind != CurveKind::Line) {
+      return {};
+    }
+    const auto split = detail::exact_line_point_parameter(rail.spatial, rail.edge, position, tolerance);
+    if (!split || !exact_point(rim->spatial, t, position, work) ||
+        !exact_point(rail.map, split->parameter, evaluate(map, t), work))
+    {
+      return {};
+    }
+    result.events.push_back({Id(end + 1), position,
+                             {{edge.id, t}, {rail.edge.id, split->parameter, split->rounded}},
+                             edge.vertices[end]});
+  }
+  auto plane_map = rim->original->parameter_curve;
+  if (!plane_map) {
+    const auto projected = planar_parameter_curve(rim->spatial, edge, *supports[1], tolerance);
+    if (!projected) {
+      return {};
+    }
+    plane_map = std::make_shared<const Curve>(*projected);
+  }
+  const double plane_tolerance = rim->original->parameter_curve ?
+                                     rim->original->parameter_tolerance : tolerance;
+  result.cuts.push_back({1, rim->spatial, edge.start, edge.end, 1, 2,
+                         {{faces[0]->id, false, std::make_shared<const Curve>(map), tolerance},
+                          {faces[1]->id, rim->original->reversed, std::move(plane_map),
+                           plane_tolerance, true}},
+                         edge.id});
+  return result;
+}
 
 detail::SplinePlaneFaceCuts clip_spline_sections(
     const Model &source,
@@ -5834,11 +6136,15 @@ bool certify_saved_spline_rim(const Model &source,
     }
     section = &original.isolines.front();
   }
+  // Equal weights across each pair of ruling poles make the transverse
+  // curve affine in V, even when the profile in U is curved.
+  const bool affine_ruling = fixed == 0 && straight_spline(spatial) &&
+                             detail::axis_aligned_spline_ruling(*patch);
   if (section->fixed_axis != fixed || section->root.tangent ||
       std::nextafter(section->root.lower, INFINITY) != section->root.upper ||
       chart_map->origin[fixed] != section->root.parameter ||
       !detail::spline_trim_in_chart(*chart_map, edge, chart) ||
-      !affine_rounded_isoline_family(*patch->spline, fixed, chart, work) ||
+      (!affine_ruling && !affine_rounded_isoline_family(*patch->spline, fixed, chart, work)) ||
       !validate_planar_parameter_curve(spatial, *plane_map, *plane, edge, tolerance / 16))
   {
     return false;
@@ -6345,14 +6651,14 @@ bool projected_isoline_is_fixed(const RationalBSplineSurface &surface,
  * A degree-one varying coordinate makes the section straight. Its retained
  * intervals can only end on a trim, so bounds on the outlines cover them. */
 bool shared_rounded_isoline_covers_trims(const Model &source,
-                                           const Surface &support,
+                                         const Surface &support,
                                          const SurfaceDomain &chart,
-                                           const Surface &plane,
-                                           const FaceTrim &roof,
-                                           const FaceTrim &flat,
-                                           const SplinePlaneIsoline &root,
-                                           double tolerance,
-                                           ClipWork &work)
+                                         const Surface &plane,
+                                         const FaceTrim &roof,
+                                         const FaceTrim &flat,
+                                         const SplinePlaneIsoline &root,
+                                         double tolerance,
+                                         ClipWork &work)
 {
   const int fixed = root.fixed_axis, along = 1 - fixed;
   const auto &spline = *support.spline;
@@ -6361,32 +6667,32 @@ bool shared_rounded_isoline_covers_trims(const Model &source,
   {
     return false;
   }
+  const auto border_within = [&](const TrimBorder &border, int axis, double limit, int side) {
+    const Curve &curve = border.spatial;
+    const Edge &edge = border.edge;
+    work.visit();
+    if (curve.kind == CurveKind::Line) {
+      for (double t : {edge.start, edge.end}) {
+        const auto sign = product_sum_sign({{curve.origin[axis]}, {curve.u[axis], t}, {-limit}});
+        if (!sign || *sign * side < 0) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (curve.spline) {
+      work.visit(curve.spline->poles.size());
+      return std::ranges::all_of(curve.spline->poles, [&](Vec3 p) {
+        return side > 0 ? p[axis] >= limit : p[axis] <= limit;
+      });
+    }
+    const auto bounds = bound_trim_curve(curve, edge.start, edge.end, work);
+    return bounds && (side > 0 ? bounds->min[axis] >= limit : bounds->max[axis] <= limit);
+  };
   const auto within = [&](const FaceTrim &trim, Id shared, int axis, double limit, int side) {
     return std::ranges::all_of(trim.borders, [&](const TrimBorder &border) {
-      const Curve &curve = border.spatial;
-      const Edge &edge = border.edge;
-      work.visit();
-      // Its extent is already established by the two original rim vertices.
-      if (edge.id == shared) {
-        return true;
-      }
-      if (curve.kind == CurveKind::Line) {
-        for (double t : {edge.start, edge.end}) {
-          const auto sign = product_sum_sign({{curve.origin[axis]}, {curve.u[axis], t}, {-limit}});
-          if (!sign || *sign * side < 0) {
-            return false;
-          }
-        }
-        return true;
-      }
-      if (curve.spline) {
-        work.visit(curve.spline->poles.size());
-        return std::ranges::all_of(curve.spline->poles, [&](Vec3 p) {
-          return side > 0 ? p[axis] >= limit : p[axis] <= limit;
-        });
-      }
-      const auto bounds = bound_trim_curve(curve, edge.start, edge.end, work);
-      return bounds && (side > 0 ? bounds->min[axis] >= limit : bounds->max[axis] <= limit);
+      // The two original rim vertices establish the extent of the shared edge.
+      return border.edge.id == shared || border_within(border, axis, limit, side);
     });
   };
   for (const TrimBorder &rim : roof.borders) {
@@ -6440,10 +6746,198 @@ bool shared_rounded_isoline_covers_trims(const Model &source,
       if (start && end) {
         return true;
       }
+      const int transverse = axis == projection.axis(0) ? projection.axis(1) : projection.axis(0);
+      if (points[0][transverse] != points[1][transverse]) {
+        continue;
+      }
+      // A stepped planar outline can continue past the shared rim at another
+      // transverse coordinate. Any axial ray confined to the complete root
+      // strip stays outside the bounded face if no border can enter that ray.
+      work.visit(spline.poles.size());
+      const auto strip = bound_surface(spline, spline_root_strip(root, chart));
+      if (!strip) {
+        continue;
+      }
+      const double left = std::nextafter(strip->min[transverse] - tolerance, -INFINITY);
+      const double right = std::nextafter(strip->max[transverse] + tolerance, INFINITY);
+      // In the shared interval, the rim must be the only outline that can
+      // meet the strip. An independent border could introduce a new contact.
+      if (std::ranges::all_of(flat.borders, [&](const TrimBorder &border) {
+            if (border.edge.id == edge.id) {
+              return true;
+            }
+            const bool clear_start = border_within(border, axis, lo, -1) &&
+                                     (start || border_within(border, axis, lo, 1));
+            const bool clear_end = border_within(border, axis, hi, 1) &&
+                                   (end || border_within(border, axis, hi, -1));
+            return clear_start || clear_end || border_within(border, transverse, left, -1) ||
+                   border_within(border, transverse, right, 1);
+          }))
+      {
+        return true;
+      }
     }
   }
   return false;
 }
+
+/** A saved axial rim can start on a planar cap and end on the spline chart
+ * boundary. The complete root strip proves the distance to all other
+ * planar borders. The two limiting faces then account for both ends. */
+bool reuse_saved_ruling_at_planar_cap(const Model &source,
+                                     const Face &spline_face,
+                                     const Surface &support,
+                                     const SurfaceDomain &chart,
+                                     const FaceTrim &roof,
+                                     const Face &plane_face,
+                                     const Surface &plane,
+                                     const FaceTrim &wall,
+                                     const SplinePlaneIsoline &root,
+                                     int axis,
+                                     double tolerance,
+                                     ClipWork &work,
+                                     detail::SplinePlaneFaceCuts &result)
+{
+  if (root.fixed_axis != 0 || root.root.tangent ||
+      std::nextafter(root.root.lower, INFINITY) != root.root.upper ||
+      axis == wall.projection->omitted ||
+      !std::ranges::all_of(wall.borders, [](const TrimBorder &border) {
+        return border.spatial.kind == CurveKind::Line;
+      }))
+  {
+    return false;
+  }
+  const auto &spline = *support.spline;
+  const bool increasing = spline.poles.front()[axis] < spline.poles[spline.u_count][axis];
+  const SurfaceDomain strip = spline_root_strip(root, chart);
+  work.visit(spline.poles.size());
+  const auto full = bound_surface(spline, strip);
+  if (!full) {
+    return false;
+  }
+  const double margin = tolerance / 16;
+  for (const TrimBorder &rim : roof.borders) {
+    work.visit();
+    if (rim.map.kind != CurveKind::Line || rim.map.origin.x != root.root.parameter ||
+        rim.map.u.x != 0 ||
+        (rim.spatial.kind != CurveKind::Line && !straight_spline(rim.spatial)))
+    {
+      continue;
+    }
+    const Edge &edge = rim.edge;
+    std::array<Vec3, 2> positions, uv;
+    bool matches = edge.vertices[0] != edge.vertices[1];
+    for (int end = 0; matches && end < 2; ++end) {
+      const double t = end_parameter(edge, end);
+      uv[end] = evaluate(rim.map, t);
+      positions[end] = vertex(source, edge.vertices[end])->position;
+      SurfaceDomain tip = strip;
+      tip.min[1] = std::max(chart.min[1], std::nextafter(uv[end].y, -INFINITY));
+      tip.max[1] = std::min(chart.max[1], std::nextafter(uv[end].y, INFINITY));
+      work.visit(spline.poles.size());
+      const auto bounds = bound_surface(spline, tip);
+      matches = uv[end].x == root.root.parameter && bounds &&
+                bounds_near_vertex(*bounds, positions[end], margin) &&
+                curve_interval_near_vertex(rim.spatial, t, t, positions[end], margin, work) &&
+                detail::exact::line_plane_sign(plane, {0, CurveKind::Line, positions[end]}, 0) == 0;
+    }
+    if (!matches || std::abs(positions[0][axis] - positions[1][axis]) <= tolerance) {
+      continue;
+    }
+    auto retained = *full;
+    const auto [low, high] = std::minmax(positions[0][axis], positions[1][axis]);
+    retained.min[axis] = std::nextafter(low - margin, -INFINITY);
+    retained.max[axis] = std::nextafter(high + margin, INFINITY);
+    const auto covered = [&](int cap) {
+      const int far = 1 - cap;
+      const double limit = positions[cap][axis];
+      const bool above = limit < positions[far][axis];
+      if (uv[far].y != (above == increasing ? chart.max[1] : chart.min[1])) {
+        return false;
+      }
+      bool anchored = false;
+      for (const TrimBorder &border : wall.borders) {
+        std::array<int, 2> signs;
+        for (int end = 0; end < 2; ++end) {
+          const auto sign = chart_coordinate_side(
+              border.spatial, end_parameter(border.edge, end), axis, limit, work);
+          if (!sign || (above ? *sign < 0 : *sign > 0)) {
+            return false;
+          }
+          signs[end] = *sign;
+        }
+        if (signs[0] == 0 && signs[1] == 0) {
+          anchored |= std::ranges::find(border.edge.vertices, edge.vertices[cap]) !=
+                      border.edge.vertices.end();
+          continue;
+        }
+        const auto bounds = bound_trim_curve(
+            border.spatial, border.edge.start, border.edge.end, work);
+        if (!bounds || !std::ranges::any_of(
+                           std::array{wall.projection->axis(0), wall.projection->axis(1)},
+                           [&](int coordinate) {
+                             const double gap = std::max(bounds->min[coordinate],
+                                                         retained.min[coordinate]) -
+                                                std::min(bounds->max[coordinate],
+                                                         retained.max[coordinate]);
+                             return std::nextafter(gap, -INFINITY) > tolerance;
+                           }))
+        {
+          return false;
+        }
+      }
+      return anchored;
+    };
+    if (!covered(0) && !covered(1)) {
+      continue;
+    }
+    const auto plane_map = planar_parameter_curve(rim.spatial, edge, plane, margin);
+    if (!plane_map || !work.predicates) {
+      continue;
+    }
+    const Vec3 midpoint = wall.projection->project(
+        evaluate(rim.spatial, std::midpoint(edge.start, edge.end)));
+    const auto location = wall.classifier.classify(
+        {midpoint.x, midpoint.y}, tolerance, work.predicates);
+    work.visit(location.visited);
+    if (location.status != UVArrangementStatus::Success || !location.inside) {
+      continue;
+    }
+    for (int end = 0; end < 2; ++end) {
+      result.events.push_back({Id(end + 1), positions[end],
+                               {{edge.id, end_parameter(edge, end)}}, edge.vertices[end]});
+    }
+    const auto &original = *rim.original;
+    result.cuts.push_back({1, rim.spatial, edge.start, edge.end, 1, 2,
+                           {{spline_face.id, original.reversed, original.parameter_curve,
+                             original.parameter_tolerance, true},
+                            {plane_face.id, false, std::make_shared<const Curve>(*plane_map),
+                             tolerance}},
+                           edge.id});
+    return true;
+  }
+  return false;
+}
+
+bool reuse_adjacent_ruling_at_planar_cap(const Model &source,
+                                         const Face &spline_face,
+                                         const Surface &support,
+                                         const SurfaceDomain &chart,
+                                         const FaceTrim &roof,
+                                         const Face &plane_face,
+                                         const Surface &plane,
+                                         const FaceTrim &wall,
+                                         const SplinePlaneIsoline &root,
+                                         int axis,
+                                         double tolerance,
+                                         ClipWork &work,
+                                         detail::SplinePlaneFaceCuts &result);
+
+bool axial_wall_border_within(const TrimBorder &border,
+                              int axis,
+                              double limit,
+                              int side,
+                              ClipWork &work);
 
 /** A support crossing can be correctly isolated without an exactly
  * representable cut parameter. Use the entire source strip to certify a
@@ -6469,11 +6963,50 @@ std::optional<detail::SplinePlaneFaceCuts> recover_spline_plane_root_strips(
   ClipWork work{0, 0, options.max_junction_visits};
   const auto spline_trim = prepare_trim(source, spline_face, support, &chart, edges, tolerance, work);
   const auto trim = prepare_trim(source, plane_face, plane, nullptr, edges, tolerance, work, true);
-  const auto outline = bound_trim_outline(
-      std::span(spline_trim.borders).first(spline_face.outer.size()), work, true);
   const auto wall = bound_trim_outline(
       std::span(trim.borders).first(plane_face.outer.size()), work);
-  if (!outline || !wall) return {};
+  if (!wall) return {};
+  detail::SplinePlaneFaceCuts result;
+  result.spline_visits = visits + roots.visited;
+  result.spline_coefficient_updates = coefficients + roots.coefficient_updates;
+  result.verification_visits = unresolved.verification_visits;
+  const auto ruling_axis = detail::axis_aligned_spline_ruling(support);
+  const auto borders = std::span(spline_trim.borders).first(spline_face.outer.size());
+  if (ruling_axis && *ruling_axis != trim.projection->omitted) {
+    bool separated = false;
+    // The coordinate along a positive-width ruling has no interior
+    // extremum. Bound the actual face using its outer spatial rim and
+    // leave room for its verified chart-to-rim correspondence.
+    const int coordinate = *ruling_axis;
+    const size_t allowance = std::min(work.predicates / 8, size_t(8192));
+    ClipWork rim_work{0, 0, allowance};
+    try {
+      const auto beyond = [&](double limit, int side) {
+        return std::ranges::all_of(borders, [&](const TrimBorder &border) {
+          return axial_wall_border_within(border, coordinate, limit, side, rim_work);
+        });
+      };
+      separated = beyond(std::nextafter(wall->max[coordinate] + 2 * tolerance, INFINITY), 1) ||
+                  beyond(std::nextafter(wall->min[coordinate] - 2 * tolerance, -INFINITY), -1);
+      if (!separated) {
+        if (const auto roof = bound_trim_outline(borders, rim_work)) {
+          const double lower = std::max(roof->min[coordinate], wall->min[coordinate]);
+          const double upper = std::min(roof->max[coordinate], wall->max[coordinate]);
+          separated = std::nextafter(lower - upper, -INFINITY) > 2 * tolerance;
+        }
+      }
+    }
+    catch (const std::runtime_error &) {
+      // Other section proofs may need less work than bounding every rim.
+    }
+    work.visit(allowance - rim_work.predicates);
+    if (separated) {
+      result.junction_visits = options.max_junction_visits - work.predicates;
+      return result;
+    }
+  }
+  const auto outline = bound_trim_outline(borders, work, true);
+  if (!outline) return {};
   const bool rounded_rims = std::ranges::any_of(trim.borders, &TrimBorder::rounded_plane_projection);
   const auto misses_trim = [&](const SplinePlaneIsoline &isoline) {
     // Clipping earlier Booleans may have removed part of the spline chart.
@@ -6484,28 +7017,41 @@ std::optional<detail::SplinePlaneFaceCuts> recover_spline_plane_root_strips(
         std::nextafter(isoline.root.lower - outline->max[axis], -INFINITY) > uv_tolerance)
       return true;
     work.visit(support.spline->poles.size());
-    const auto bounds = bound_surface(*support.spline, spline_root_strip(isoline, chart));
+    const SurfaceDomain strip = spline_root_strip(isoline, chart);
+    const auto bounds = bound_surface(*support.spline, strip);
     if (!bounds) {
       return false;
     }
-    if (!rounded_rims) {
-      return disjoint_bounds(*bounds, *wall, tolerance);
+    if (!rounded_rims && disjoint_bounds(*bounds, *wall, tolerance)) {
+      return true;
     }
-    // The dropped coordinate can differ from the exact plane. The two
-    // retained coordinates still bound the projected rim without movement.
-    for (const int coordinate : {trim.projection->axis(0), trim.projection->axis(1)}) {
-      const double lower = std::max(bounds->min[coordinate], wall->min[coordinate]);
-      const double upper = std::min(bounds->max[coordinate], wall->max[coordinate]);
-      if (std::nextafter(lower - upper, -INFINITY) > tolerance) {
-        return true;
+    if (rounded_rims) {
+      // The dropped coordinate can differ from the exact plane. The two
+      // retained coordinates still bound the projected rim without movement.
+      for (const int coordinate : {trim.projection->axis(0), trim.projection->axis(1)}) {
+        const double lower = std::max(bounds->min[coordinate], wall->min[coordinate]);
+        const double upper = std::min(bounds->max[coordinate], wall->max[coordinate]);
+        if (std::nextafter(lower - upper, -INFINITY) > tolerance) {
+          return true;
+        }
       }
     }
-    return false;
+    if (!ruling_axis) {
+      return false;
+    }
+    // The roof and wall can overlap in their full extents but miss at
+    // this particular ruling. Only the exact root strip needs checking.
+    const int x = trim.projection->axis(0), y = trim.projection->axis(1);
+    const SurfaceDomain footprint{{wall->min[x], wall->min[y]}, {wall->max[x], wall->max[y]}};
+    size_t boxes = 64;
+    const size_t allowance = std::min(work.predicates / 8, size_t(8192));
+    size_t trim_work = allowance;
+    const bool clear = detail::certify_spline_plane_clearance(
+        *support.spline, strip, &spline_trim.classifier, plane,
+        {{x, y}, footprint, &trim.classifier}, boxes, trim_work);
+    work.visit(allowance - trim_work);
+    return clear;
   };
-  detail::SplinePlaneFaceCuts result;
-  result.spline_visits = visits + roots.visited;
-  result.spline_coefficient_updates = coefficients + roots.coefficient_updates;
-  result.verification_visits = unresolved.verification_visits;
   if (std::all_of(roots.isolines.begin(), roots.isolines.end(), [&](const auto &root) {
         return misses_trim(root) || shared_rounded_isoline_covers_trims(
             source, support, chart, plane, spline_trim, trim, root, tolerance, work);
@@ -6535,14 +7081,34 @@ std::optional<detail::SplinePlaneFaceCuts> recover_spline_plane_root_strips(
     return {};
   }
   std::erase_if(nearest.isolines, misses_trim);
-  if (nearest.isolines.size() == 1 && max_cuts && options.max_events >= 2 &&
-      reuse_saved_spline_isoline(source, spline_face, spline_trim, plane_face, plane, trim,
-                                 nearest.isolines.front(), tolerance, work, result))
-  {
-    result.spline_visits += nearest.visited;
-    result.spline_coefficient_updates += nearest.coefficient_updates;
-    result.junction_visits = options.max_junction_visits - work.predicates;
-    return result;
+  if (nearest.isolines.size() == 1 && max_cuts && options.max_events >= 2) {
+    const auto &isoline = nearest.isolines.front();
+    bool reused = reuse_saved_spline_isoline(source, spline_face, spline_trim, plane_face, plane,
+                                            trim, isoline, tolerance, work, result);
+    if (!reused && ruling_axis) {
+      const size_t allowance = std::min(work.predicates / 4, size_t(32768));
+      ClipWork cap_work{0, 0, allowance};
+      try {
+        reused = reuse_saved_ruling_at_planar_cap(source, spline_face, support, chart, spline_trim,
+                                                 plane_face, plane, trim, isoline, *ruling_axis,
+                                                 tolerance, cap_work, result);
+        if (!reused) {
+          reused = reuse_adjacent_ruling_at_planar_cap(
+              source, spline_face, support, chart, spline_trim, plane_face, plane, trim, isoline,
+              *ruling_axis, tolerance, cap_work, result);
+        }
+      }
+      catch (const std::runtime_error &) {
+        // The ordinary clipper can handle other types of planar boundaries.
+      }
+      work.visit(allowance - cap_work.predicates);
+    }
+    if (reused) {
+      result.spline_visits += nearest.visited;
+      result.spline_coefficient_updates += nearest.coefficient_updates;
+      result.junction_visits = options.max_junction_visits - work.predicates;
+      return result;
+    }
   }
   nearest.visited += result.spline_visits;
   nearest.coefficient_updates += result.spline_coefficient_updates;
@@ -7064,15 +7630,23 @@ detail::SplinePlaneFaceCuts clip_spline_sections(
       std::move(spline_trim),
       prepare_trim(source, *faces[1], *supports[1], charts[1], left, tolerance, work,
                    allow_rounded_plane_projection)};
+  if (auto rim = collect_spline_cap_rim(
+          source, faces, supports, trims, sections, options, max_cuts, work))
+  {
+    rim->spline_visits = result.spline_visits;
+    rim->spline_coefficient_updates = result.spline_coefficient_updates;
+    rim->verification_visits = result.verification_visits;
+    rim->junction_visits = options.max_junction_visits - work.predicates;
+    return std::move(*rim);
+  }
   const auto &projection = trims[1].projection;
   const bool saved_affine_trims = projection && has_affine_spline_trims(trims[0]);
   const bool planar_diagonal = projection &&
                                sections.discovery.state == SplinePlaneSectionState::Diagonal;
   const bool planar_isolines = projection &&
                                sections.discovery.state == SplinePlaneSectionState::Isolines;
-  const auto chart_bounds = (planar_diagonal || planar_isolines) ?
-      bound_trim_outline(std::span(trims[0].borders).first(faces[0]->outer.size()), work, true) :
-      std::nullopt;
+  bool chart_bounds_attempted = false;
+  std::optional<SurfaceBounds> chart_bounds;
   std::optional<SurfaceBounds> planar_bounds;
   auto &events = result.events;
   auto &cuts = result.cuts;
@@ -7225,6 +7799,11 @@ detail::SplinePlaneFaceCuts clip_spline_sections(
     if (existing_borders) {
       continue;
     }
+    if (!chart_bounds_attempted && (planar_diagonal || planar_isolines)) {
+      chart_bounds_attempted = true;
+      chart_bounds = bound_trim_outline(
+          std::span(trims[0].borders).first(faces[0]->outer.size()), work, true);
+    }
     const auto &section = reparameterized ? *reparameterized : original;
     const bool exact_chart = section.spline_uv_error == 0 && (!root || root->lower == root->upper);
     const auto rounded_chart = root && root->lower != root->upper && !root->tangent &&
@@ -7257,7 +7836,8 @@ detail::SplinePlaneFaceCuts clip_spline_sections(
         const double clearance = std::nextafter(2 * tolerance, INFINITY);
         if (bounds &&
             ((planar_bounds && disjoint_bounds(*bounds, *planar_bounds, clearance)) ||
-             section_clears_planar_outline(section, *bounds, trims[1], tolerance, work)))
+             section_matches_planar_trim(section.spatial, section.interval, *bounds, trims[1],
+                                         tolerance, /*inside=*/false, work)))
         {
           continue;
         }
@@ -8247,6 +8827,7 @@ struct TranslatedRulingSection {
   Curve spatial, map;
   std::vector<detail::ExactHomogeneousPoint> world_controls, chart_controls;
   int along;
+  double chart_error = 0;
 };
 
 std::optional<Vec3> rounded_homogeneous_point(const detail::ExactHomogeneousPoint &point,
@@ -8858,6 +9439,135 @@ std::optional<detail::SplinePlaneFaceCuts> collect_translated_ruling_cuts(
   return result;
 }
 
+/** Every ruling is parallel to a world axis, with the same weight at both
+ * ends. A plane perpendicular to that axis fixes the projected profile. The
+ * varying ruling widths give the chart coordinate V = N(U) / D(U), where N
+ * is the weighted offset from the lower row and D is its positive width. */
+std::optional<TranslatedRulingSection> axial_ruling_section(const Surface &support,
+                                                           const Surface &plane,
+                                                           ClipWork &work,
+                                                           bool whole_chart = false)
+{
+  const auto axis = detail::axis_aligned_spline_ruling(support);
+  if (!axis || plane.u[*axis] != 0 || plane.v[*axis] != 0) {
+    return {};
+  }
+  using namespace detail::exact;
+  const auto &spline = *support.spline;
+  const int degree = spline.u_degree;
+  if (degree >= detail::max_exact_spline_degree) {
+    return {};
+  }
+  const int order = degree + 1;
+  const double low = spline.u_knots.front(), high = spline.u_knots.back();
+  const size_t count = spline.u_count;
+  const long double sign = spline.poles[count][*axis] > spline.poles[0][*axis] ? 1 : -1;
+  const double height = plane.origin[*axis];
+  RationalBSplineCurve spatial{degree, spline.u_knots, {}, {}};
+  RationalBSplineCurve map{order, {}, {}, {}};
+  map.knots.assign(order + 1, low);
+  map.knots.insert(map.knots.end(), order + 1, high);
+  TranslatedRulingSection result;
+  result.along = 0;
+  const auto visit = [&]() { work.visit(); };
+  std::vector<Expansion> denominator, numerator;
+  for (size_t i = 0; i < count; ++i) {
+    work.visit(3);
+    Vec3 point = spline.poles[i];
+    const double first = point[*axis], last = spline.poles[count + i][*axis];
+    const double weight = spline.weights[i];
+    const auto width = product_sum({{sign, last, weight}, {-sign, first, weight}});
+    const auto offset = product_sum({{sign, height, weight}, {-sign, first, weight}});
+    if (!width || width->back() <= 0 || !offset ||
+        (whole_chart && !(std::min(first, last) < height && height < std::max(first, last))))
+    {
+      return {};
+    }
+    denominator.push_back(*width);
+    numerator.push_back(*offset);
+    point[*axis] = height;
+    spatial.poles.push_back(point);
+    spatial.weights.push_back(weight);
+    result.world_controls.push_back(detail::exact_spline_control(point, weight, visit));
+  }
+  // In homogeneous UV space the three coefficients are U*D, N and D.
+  // Multiplying by U elevates the Bernstein degree once. Apply the same
+  // elevation to N and D, with their common divisor cleared.
+  for (int i = 0; i <= order; ++i) {
+    detail::ExactHomogeneousPoint control{{{0}, {0}, {0}, {0}}};
+    const auto add = [&](int j, long double factor, double u) {
+      if (!factor) {
+        return true;
+      }
+      work.visit(3);
+      const auto scale = product_sum({{factor, u}});
+      if (!scale || !accumulate_scaled(control[1], numerator[j], factor) ||
+          !accumulate_scaled(control[3], denominator[j], factor))
+      {
+        return false;
+      }
+      accumulate_product(control[0], denominator[j], *scale, 1, work);
+      return true;
+    };
+    if (!add(i, order - i, low) || !add(i - 1, i, high)) {
+      return {};
+    }
+    const auto weight = rounded_ratio(control[3], {static_cast<long double>(order)});
+    const auto pole = rounded_homogeneous_point(control, work);
+    if (!weight || *weight <= 0 || !pole) {
+      return {};
+    }
+    map.poles.push_back(*pole);
+    map.weights.push_back(*weight);
+    result.chart_controls.push_back(std::move(control));
+  }
+  if (whole_chart) {
+    // The isolated roots must still be checked on the original spatial
+    // borders. Bound the rounded UV map's departure from the exact ratio
+    // using its smallest positive weight and the chart coordinate ranges.
+    const std::array extent{std::max(std::abs(low), std::abs(high)), 1.0};
+    result.chart_error = 128 * std::numeric_limits<double>::epsilon() *
+                         std::max(extent[0], extent[1]);
+    const double minimum = *std::min_element(map.weights.begin(), map.weights.end());
+    const long double scale = order;
+    const auto budget = product_sum({{scale, minimum, result.chart_error}});
+    if (!budget) {
+      return {};
+    }
+    for (size_t i = 0; i < map.poles.size(); ++i) {
+      work.visit(5);
+      const auto &exact = result.chart_controls[i];
+      auto weight_error = product_sum({{scale, map.weights[i]}});
+      if (!weight_error || !accumulate_scaled(*weight_error, exact[3], -1)) {
+        return {};
+      }
+      const int weight_sign = weight_error->back() < 0 ? -1 : 1;
+      for (int axis = 0; axis < 2; ++axis) {
+        auto numerator_error = product_sum({{scale, map.weights[i], map.poles[i][axis]}});
+        if (!numerator_error || !accumulate_scaled(*numerator_error, exact[axis], -1)) {
+          return {};
+        }
+        const int numerator_sign = numerator_error->back() < 0 ? -1 : 1;
+        auto residual = *budget;
+        if (!accumulate_scaled(residual, *numerator_error, -numerator_sign) ||
+            !accumulate_scaled(residual, *weight_error, -weight_sign * extent[axis]) ||
+            residual.back() < 0)
+        {
+          return {};
+        }
+      }
+    }
+  }
+  const auto spatial_curve = bspline_curve(std::move(spatial));
+  const auto chart_curve = bspline_curve(std::move(map));
+  if (!spatial_curve || !chart_curve) {
+    return {};
+  }
+  result.spatial = *spatial_curve;
+  result.map = *chart_curve;
+  return result;
+}
+
 /** Recover the original section of a saved spline/plane border using its
  * two supports. The generated edge must still use the original independent
  * chart coordinate and map to both supports over its entire native trim. */
@@ -9151,6 +9861,550 @@ std::optional<ReconciledTranslatedRoot> prove_saved_translated_root(
   return ReconciledTranslatedRoot{*point, low, high};
 }
 
+bool axial_wall_border_within(const TrimBorder &border,
+                              int axis,
+                              double limit,
+                              int side,
+                              ClipWork &work)
+{
+  const Curve &curve = border.spatial;
+  const auto [low, high] = std::minmax(border.edge.start, border.edge.end);
+  if (curve.kind == CurveKind::Line) {
+    for (const double parameter : {low, high}) {
+      const auto sign = chart_coordinate_side(curve, parameter, axis, limit, work);
+      if (!sign || *sign * side < 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (!curve.spline || curve.spline->degree > detail::max_exact_spline_degree) {
+    return false;
+  }
+  const auto &spline = *curve.spline;
+  if (std::ranges::all_of(spline.poles, [&](Vec3 point) {
+        work.visit();
+        return side > 0 ? point[axis] >= limit : point[axis] <= limit;
+      }))
+  {
+    return true;
+  }
+  for (double start = low; start < high;) {
+    work.visit();
+    const auto knot = std::upper_bound(spline.knots.begin(), spline.knots.end(), start);
+    if (knot == spline.knots.end()) {
+      return false;
+    }
+    const double end = std::min(high, *knot);
+    auto span = homogeneous_bernstein_span(spline, start, end, work);
+    for (int i = 0; i <= spline.degree; ++i) {
+      work.visit();
+      auto &ordinate = span[i][axis];
+      if (span[i][3].back() <= 0 ||
+          !detail::exact::accumulate_scaled(ordinate, span[i][3], -limit) ||
+          ordinate.back() * side < 0)
+      {
+        return false;
+      }
+    }
+    start = end;
+  }
+  return true;
+}
+
+/** A monotone profile leaves a planar cap at its single isolated root.
+ * Accept its rounded native anchor only when the endpoint enclosure
+ * cannot meet any independent planar border. */
+std::optional<int> axial_tail_planar_cap_axis(const Curve &section,
+                                               const FaceTrim &wall,
+                                               const SurfaceDomain &chart,
+                                               double parameter,
+                                               const Vertex &anchor,
+                                               bool incoming,
+                                               double tolerance,
+                                               ClipWork &work)
+{
+  const auto &poles = section.spline->poles;
+  for (const int axis : {wall.projection->axis(0), wall.projection->axis(1)}) {
+    const double limit = anchor.position[axis];
+    const auto coordinate = [&](Vec3 p) { return p[axis]; };
+    const bool increasing = coordinate(poles.front()) < coordinate(poles.back());
+    work.visit(poles.size());
+    if (coordinate(poles.front()) == coordinate(poles.back()) ||
+        !(increasing ? std::ranges::is_sorted(poles, std::less{}, coordinate) :
+                       std::ranges::is_sorted(poles, std::greater{}, coordinate)))
+    {
+      continue;
+    }
+    const auto incident = [&](const TrimBorder &border) {
+      return std::ranges::find(border.edge.vertices, anchor.id) != border.edge.vertices.end();
+    };
+    const auto cap = [&](const TrimBorder &border) {
+      return incident(border) && border.spatial.kind == CurveKind::Line &&
+             border.spatial.origin[axis] == limit && border.spatial.u[axis] == 0;
+    };
+    if (!std::ranges::any_of(wall.borders, cap)) {
+      continue;
+    }
+    const int side = incoming == increasing ? 1 : -1;
+    if (!std::ranges::all_of(wall.borders, [&](const TrimBorder &border) {
+          return axial_wall_border_within(border, axis, limit, side, work);
+        }) ||
+        !work.visits || !work.coefficients || !work.predicates)
+    {
+      continue;
+    }
+    Surface fence;
+    fence.origin[axis] = limit;
+    fence.u[(axis + 1) % 3] = 1;
+    fence.v[(axis + 2) % 3] = 1;
+    const Edge domain{0, 0, {}, chart.min[0], chart.max[0]};
+    const auto crossing = detail::intersect_spline_plane_with_work(
+        section, domain, fence, {tolerance, work.visits, work.coefficients, true},
+        &work.predicates);
+    work.visits -= crossing.visited;
+    work.coefficients -= crossing.coefficient_updates;
+    if (crossing.status != SplinePlaneStatus::Complete || crossing.roots.size() != 1 ||
+        crossing.roots.front().tangent)
+    {
+      continue;
+    }
+    const auto &root = crossing.roots.front();
+    const auto tip = bound_trim_curve(
+        section, std::min(root.lower, parameter), std::max(root.upper, parameter), work);
+    const double rounding = 1024 * std::numeric_limits<double>::epsilon() *
+                            std::max(1., length(anchor.position));
+    if (!tip || !bounds_near_vertex(*tip, anchor.position, std::min(rounding, tolerance / 16))) {
+      continue;
+    }
+    if (std::ranges::all_of(wall.borders, [&](const TrimBorder &border) {
+          if (incident(border)) {
+            return true;
+          }
+          const auto extent = bound_trim_curve(
+              border.spatial, border.edge.start, border.edge.end, work);
+          return extent && disjoint_bounds(*tip, *extent, tolerance);
+        }))
+    {
+      return axis;
+    }
+  }
+  return {};
+}
+
+/** A monotone ordinate orders every original plane hit along the section.
+ * When an uncovered interval has no other border contact, membership at
+ * one point on its exact chart lift classifies that whole interval. */
+bool axial_tail_misses_spline_trim(const TranslatedRulingSection &section,
+                                   const BoundaryPlaneIntersections &boundary,
+                                   const FaceTrim &trim,
+                                   const Edge &rim,
+                                   const Vertex &anchor,
+                                   const std::array<int, 2> &projection,
+                                   double start,
+                                   double end,
+                                   double tolerance,
+                                   ClipWork &work)
+{
+  if (boundary.status != BoundaryPlaneStatus::Resolved || boundary.coincident_edges.size() != 1 ||
+      boundary.coincident_edges.front() != rim.id ||
+      std::ranges::find(boundary.events, anchor.id, &IntersectionEvent::vertex) ==
+          boundary.events.end())
+  {
+    return false;
+  }
+  const auto &poles = section.spatial.spline->poles;
+  const bool clear = std::ranges::any_of(projection, [&](int axis) {
+    const auto coordinate = [axis](Vec3 p) { return p[axis]; };
+    const double first = coordinate(poles.front()), last = coordinate(poles.back());
+    work.visit(poles.size());
+    if (first == last ||
+        !(first < last ? std::ranges::is_sorted(poles, std::less{}, coordinate) :
+                         std::ranges::is_sorted(poles, std::greater{}, coordinate)))
+    {
+      return false;
+    }
+    const int away = ((first < last) == (start < end)) ? 1 : -1;
+    return std::ranges::all_of(boundary.events, [&](const IntersectionEvent &event) {
+      work.visit();
+      return event.vertex == anchor.id ||
+             away * ((long double)coordinate(anchor.position) - coordinate(event.position)) > tolerance;
+    });
+  });
+  if (!clear) {
+    return false;
+  }
+  const double sample = std::midpoint(start, end);
+  const auto original = restrict_section_controls(*section.map.spline, section.chart_controls,
+                                                  sample, sample, work);
+  const auto uv = rounded_homogeneous_point(original.front(), work);
+  if (!uv) {
+    return false;
+  }
+  const auto location = trim.classifier.classify_enclosure(
+      {std::nextafter(uv->x, -INFINITY), std::nextafter(uv->y, -INFINITY)},
+      {std::nextafter(uv->x, INFINITY), std::nextafter(uv->y, INFINITY)}, work.predicates);
+  work.visit(location.visited);
+  return location.status == UVArrangementStatus::Success && !location.inside;
+}
+
+/** A coincident native coedge needs no new cut if both continuations of the
+ * exact axial section stay outside the finite faces. */
+bool shared_axial_rim_covers_plane(const Model &source,
+                                   const Face &spline_face,
+                                   const Surface &support,
+                                   const SurfaceDomain &chart,
+                                   const Face &plane_face,
+                                   const Surface &plane,
+                                   const BoundaryPlaneOptions &options,
+                                   size_t edges_left,
+                                   size_t &verification_left,
+                                   ClipWork &work)
+{
+  const auto saved = std::ranges::find_if(spline_face.outer, [&](const Coedge &use) {
+    work.visit();
+    return std::ranges::find(plane_face.outer, use.edge, &Coedge::edge) != plane_face.outer.end();
+  });
+  if (saved == spline_face.outer.end() || !saved->parameter_curve ||
+      !saved->parameter_curve->spline || !verification_left)
+  {
+    return false;
+  }
+  const Edge &rim = *edge(source, saved->edge);
+  const Curve &spatial = *curve(source, rim.curve), &map = *saved->parameter_curve;
+  if (!spatial.spline || !spline_has_exact_plane_incidence(*spatial.spline, plane, work)) {
+    return false;
+  }
+  const auto section = axial_ruling_section(support, plane, work);
+  if (!section) {
+    return false;
+  }
+  std::array ends{0, 1};
+  std::array u{evaluate(map, rim.start).x, evaluate(map, rim.end).x};
+  if (u[1] < u[0]) {
+    std::swap(ends[0], ends[1]);
+    std::swap(u[0], u[1]);
+  }
+  const auto &poles = map.spline->poles;
+  work.visit(poles.size());
+  const bool increasing = poles.front().x < poles.back().x;
+  if (!(chart.min[0] <= u[0] && u[0] < u[1] && u[1] <= chart.max[0]) ||
+      std::adjacent_find(poles.begin(), poles.end(), [&](Vec3 a, Vec3 b) {
+        return increasing ? a.x >= b.x : a.x <= b.x;
+      }) != poles.end())
+  {
+    return false;
+  }
+  const double tolerance = options.tolerance.distance;
+  const auto fit = check_parameter_curve(spatial, map, support, rim, tolerance / 4,
+                                         nullptr, nullptr, verification_left);
+  verification_left -= fit.visited;
+  if (fit.status != ParameterCurveStatus::Verified) {
+    return false;
+  }
+  const auto wall = prepare_trim(source, plane_face, plane, nullptr, edges_left, tolerance, work,
+                                 true);
+  Curve projected;
+  size_t visits = 0;
+  if (!detail::project_planar_arc(section->spatial, plane,
+                                  {wall.projection->axis(0), wall.projection->axis(1)},
+                                  projected, visits, work.predicates))
+  {
+    return false;
+  }
+  work.visit(visits);
+  std::array<double, 2> interior;
+  std::array<std::optional<int>, 2> cap_axes;
+  std::optional<BoundaryPlaneIntersections> roof_boundary;
+  std::optional<FaceTrim> roof;
+  const auto misses_roof = [&](const Vertex &anchor, double start, double end) {
+    if (!roof_boundary) {
+      auto policy = options;
+      policy.max_spline_visits = work.visits;
+      policy.max_spline_coefficient_updates = work.coefficients;
+      // The plain boundary query reports its spline work. It does not run
+      // mapped planar rim predicates or consume their attachment budget.
+      roof_boundary = intersect_face_boundaries_plane(
+          source, std::span(&spline_face.id, 1), plane, policy);
+      work.visits -= roof_boundary->spline_visits;
+      work.coefficients -= roof_boundary->spline_coefficient_updates;
+      roof = prepare_trim(source, spline_face, support, &chart, edges_left, tolerance, work);
+    }
+    return axial_tail_misses_spline_trim(
+        *section, *roof_boundary, *roof, rim, anchor,
+        {wall.projection->axis(0), wall.projection->axis(1)}, start, end, tolerance, work);
+  };
+  const double center = std::midpoint(u[0], u[1]);
+  for (int end = 0; end < 2; ++end) {
+    const Vertex &anchor = *vertex(source, rim.vertices[ends[end]]);
+    if (!curve_interval_near_vertex(section->spatial, u[end], u[end], anchor.position,
+                                    tolerance, work))
+    {
+      return false;
+    }
+    interior[end] = center;
+    while (!curve_interval_near_vertex(section->spatial, u[end], interior[end], anchor.position,
+                                        tolerance, work))
+    {
+      const double next = std::midpoint(u[end], interior[end]);
+      if (next == u[end] || next == interior[end]) {
+        return false;
+      }
+      interior[end] = next;
+    }
+    const double far = end == 0 ? chart.min[0] : chart.max[0];
+    if (u[end] == far) {
+      continue;
+    }
+    cap_axes[end] = axial_tail_planar_cap_axis(
+        section->spatial, wall, chart, u[end], anchor, end == 0, tolerance, work);
+    if (cap_axes[end])
+    {
+      continue;
+    }
+    const auto has_coincident_neighbor = [&](const std::vector<Coedge> &loop) {
+      return std::ranges::any_of(loop, [&](const Coedge &use) {
+        work.visit();
+        if (use.edge == rim.id) {
+          return false;
+        }
+        const Edge &border = *edge(source, use.edge);
+        if (std::ranges::find(border.vertices, anchor.id) == border.vertices.end()) {
+          return false;
+        }
+        const Curve &carrier = *curve(source, border.curve);
+        return carrier.spline ? spline_has_exact_plane_incidence(*carrier.spline, plane, work) :
+                               carrier.kind == CurveKind::Line &&
+                                   detail::exact::line_plane_sign(plane, carrier, border.start) == 0 &&
+                                   detail::exact::line_plane_sign(plane, carrier, border.end) == 0;
+      });
+    };
+    const bool adjoining_roof_rim = has_coincident_neighbor(spline_face.outer) ||
+                                    std::ranges::any_of(spline_face.holes, has_coincident_neighbor);
+    // A second coincident coedge already rules out the single-rim roof
+    // proof. Otherwise the complete boundary query can settle this tail
+    // before comparing two nearly coincident planar curves.
+    if (!adjoining_roof_rim && misses_roof(anchor, u[end], far)) {
+      continue;
+    }
+    const Edge tail{0, 0, {anchor.id, 0}, u[end], far};
+    bool outside_wall = false;
+    if (std::ranges::all_of(wall.borders, [&](const TrimBorder &border) {
+          return detail::fitted_uv_interiors_separate(projected, tail, border.map, border.edge,
+                                                       work.predicates, true);
+        }))
+    {
+      const Vec3 midpoint = evaluate(projected, std::midpoint(u[end], far));
+      const auto outside = wall.classifier.classify({midpoint.x, midpoint.y}, uv_tolerance,
+                                                     work.predicates);
+      work.visit(outside.visited);
+      outside_wall = outside.status == UVArrangementStatus::Success && !outside.inside;
+    }
+    if (!outside_wall) {
+      return false;
+    }
+  }
+  // On the shared interval, allow contact with neighboring borders only
+  // inside their existing endpoint enclosures. Other borders must clear
+  // the entire section, including both ends.
+  return interior[0] < interior[1] &&
+         std::ranges::all_of(wall.borders, [&](const TrimBorder &border) {
+           if (border.edge.id == rim.id) {
+             return true;
+           }
+           Edge trace{0, 0, {}, u[0], u[1]};
+           for (int end = 0; end < 2; ++end) {
+             const Id anchor = rim.vertices[ends[end]];
+             if (std::ranges::find(border.edge.vertices, anchor) == border.edge.vertices.end()) {
+               continue;
+             }
+             if (cap_axes[end] && border.spatial.kind == CurveKind::Line &&
+                 border.spatial.u[*cap_axes[end]] == 0)
+             {
+               // The unique crossing of this cap is the saved endpoint.
+               return true;
+             }
+             (end == 0 ? trace.start : trace.end) = interior[end];
+           }
+           return detail::fitted_uv_interiors_separate(
+               projected, trace, border.map, border.edge, work.predicates, true);
+         });
+}
+
+/** Reuse a plane-incident spline rim when it spans the entire projection of
+ * the trimmed axial surface. Each positive-width ruling has at most one
+ * point on the plane, so the same section cannot make another cut on this
+ * face. The finite planar outline must contain the complete section. */
+std::optional<detail::SplinePlaneFaceCuts> collect_contained_axial_rim(
+    const Model &source,
+    const Face &spline_face,
+    const Surface &support,
+    const SurfaceDomain &chart,
+    const Face &plane_face,
+    const Surface &plane,
+    BoundaryPlaneOptions options,
+    size_t edges_left,
+    size_t &verification_left,
+    ClipWork &work)
+{
+  Id rim_id = 0;
+  for (const Coedge &use : spline_face.outer) {
+    work.visit();
+    const Curve &carrier = *curve(source, edge(source, use.edge)->curve);
+    if (carrier.spline && use.parameter_curve && use.parameter_curve->spline &&
+        spline_has_exact_plane_incidence(*carrier.spline, plane, work))
+    {
+      if (rim_id) {
+        return {};
+      }
+      rim_id = use.edge;
+    }
+  }
+  if (!rim_id || !verification_left) {
+    return {};
+  }
+  const auto section = axial_ruling_section(support, plane, work);
+  if (!section) {
+    return {};
+  }
+  const double tolerance = options.tolerance.distance;
+  const auto spline_trim = prepare_trim(source, spline_face, support, &chart, edges_left, tolerance,
+                                        work);
+  const auto rim = std::ranges::find_if(spline_trim.borders, [&](const TrimBorder &border) {
+    return border.edge.id == rim_id;
+  });
+  if (rim == spline_trim.borders.end() || !rim->map.spline) {
+    return {};
+  }
+  const Edge &edge = rim->edge;
+  const Vec3 first = evaluate(rim->map, edge.start), last = evaluate(rim->map, edge.end);
+  const auto [low, high] = std::minmax(first.x, last.x);
+  const auto &map = *rim->map.spline;
+  const auto map_domain = spline_domain(map);
+  if (!(chart.min[0] <= low && low < high && high <= chart.max[0]) || !map_domain ||
+      std::minmax(edge.start, edge.end) != std::minmax(map_domain->min, map_domain->max))
+  {
+    return {};
+  }
+  // Positive weights and strictly ordered chart controls cover the U
+  // interval once. The endpoints of every other affine border bound its
+  // whole contribution, including when the native carrier has been split.
+  const bool increasing = map.poles.front().x < map.poles.back().x;
+  work.visit(map.poles.size());
+  if (std::adjacent_find(map.poles.begin(), map.poles.end(), [&](Vec3 a, Vec3 b) {
+        return increasing ? a.x >= b.x : a.x <= b.x;
+      }) != map.poles.end() ||
+      !std::ranges::all_of(spline_trim.borders, [&](const TrimBorder &border) {
+        if (border.edge.id == rim_id) {
+          return true;
+        }
+        if (border.map.kind != CurveKind::Line && !straight_spline(border.map)) {
+          return false;
+        }
+        for (double t : {border.edge.start, border.edge.end}) {
+          const auto lower = chart_coordinate_side(border.map, t, 0, low, work);
+          const auto upper = chart_coordinate_side(border.map, t, 0, high, work);
+          if (!lower || !upper || *lower < 0 || *upper > 0) {
+            return false;
+          }
+        }
+        return true;
+      }))
+  {
+    return {};
+  }
+  std::array<Vec3, 2> positions;
+  for (int end = 0; end < 2; ++end) {
+    const double t = end_parameter(edge, end);
+    const Vec3 uv = end == 0 ? first : last;
+    positions[end] = vertex(source, edge.vertices[end])->position;
+    if (chart_coordinate_side(rim->map, t, 0, uv.x, work) != 0 ||
+        !curve_interval_near_vertex(section->spatial, uv.x, uv.x, positions[end],
+                                    tolerance / 16, work) ||
+        !curve_interval_near_vertex(section->map, uv.x, uv.x, uv, uv_tolerance, work))
+    {
+      return {};
+    }
+  }
+  const auto fit = check_parameter_curve(rim->spatial, rim->map, support, edge, tolerance / 4,
+                                         nullptr, nullptr, verification_left);
+  verification_left -= fit.visited;
+  if (fit.status != ParameterCurveStatus::Verified) {
+    return {};
+  }
+  const auto wall = prepare_trim(source, plane_face, plane, nullptr, edges_left, tolerance, work,
+                                 true);
+  const auto inside_wall = [&](const Curve &curve, double start, double end) {
+    const auto bounds = bound_trim_curve(curve, start, end, work);
+    return bounds && section_matches_planar_trim(curve, {start, end}, *bounds, wall, tolerance,
+                                                  /*inside=*/true, work);
+  };
+  if (!inside_wall(section->spatial, low, high) ||
+      !inside_wall(rim->spatial, std::min(edge.start, edge.end), std::max(edge.start, edge.end)))
+  {
+    return {};
+  }
+  options.max_spline_visits = work.visits;
+  options.max_spline_coefficient_updates = work.coefficients;
+  const auto boundary = intersect_face_boundaries_plane(
+      source, std::span(&spline_face.id, 1), plane, options);
+  work.visits -= boundary.spline_visits;
+  work.coefficients -= boundary.spline_coefficient_updates;
+  if (boundary.status != BoundaryPlaneStatus::Resolved ||
+      boundary.coincident_edges != std::vector<Id>{edge.id} ||
+      std::ranges::any_of(boundary.events, [&](const IntersectionEvent &event) {
+        return event.vertex != edge.vertices[0] && event.vertex != edge.vertices[1];
+      }) ||
+      !std::ranges::all_of(edge.vertices, [&](Id vertex) {
+        return std::ranges::find(boundary.events, vertex, &IntersectionEvent::vertex) !=
+               boundary.events.end();
+      }))
+  {
+    return {};
+  }
+  const auto plane_map = planar_parameter_curve(rim->spatial, edge, plane, tolerance / 4);
+  if (!plane_map) {
+    return {};
+  }
+  detail::SplinePlaneFaceCuts result;
+  for (int end = 0; end < 2; ++end) {
+    result.events.push_back(
+        {Id(end + 1), positions[end], {{edge.id, end_parameter(edge, end)}}, edge.vertices[end]});
+  }
+  result.cuts.push_back({1, rim->spatial, edge.start, edge.end, 1, 2,
+                         {{spline_face.id, rim->original->reversed,
+                           rim->original->parameter_curve, tolerance, true},
+                          {plane_face.id, false, std::make_shared<const Curve>(*plane_map),
+                           tolerance, false}},
+                         edge.id});
+  return result;
+}
+
+std::optional<detail::SplinePlaneFaceCuts> collect_axial_rim_in_planar_triangle(
+    const Model &source,
+    const Face &spline_face,
+    const Surface &support,
+    const SurfaceDomain &chart,
+    const Face &plane_face,
+    const Surface &plane,
+    int axis,
+    size_t edges_left,
+    size_t &verification_left,
+    double tolerance,
+    ClipWork &work);
+
+std::optional<detail::SplinePlaneFaceCuts> collect_axial_rim_with_planar_endpoint(
+    const Model &source,
+    const Face &spline_face,
+    const Surface &support,
+    const SurfaceDomain &chart,
+    const Face &plane_face,
+    const Surface &plane,
+    BoundaryPlaneOptions options,
+    size_t edges_left,
+    size_t &verification_left,
+    ClipWork &work);
+
 std::optional<detail::SplinePlaneFaceCuts> recover_ruled_plane_section(
     const Model &source,
     const Face &spline_face,
@@ -9190,6 +10444,119 @@ std::optional<detail::SplinePlaneFaceCuts> recover_ruled_plane_section(
     return bounds;
   };
   const auto &spline = *support.spline;
+  if (chart.min == SurfaceUV{spline.u_knots.front(), spline.v_knots.front()} &&
+      chart.max == SurfaceUV{spline.u_knots.back(), spline.v_knots.back()})
+  {
+    const auto axis = detail::axis_aligned_spline_ruling(support);
+    if (axis && plane.u[*axis] == 0 && plane.v[*axis] == 0)
+    {
+      const bool shares_spline_rim = std::ranges::any_of(spline_face.outer, [&](const Coedge &use) {
+        work.visit();
+        return use.parameter_curve && use.parameter_curve->spline &&
+               std::ranges::find(plane_face.outer, use.edge, &Coedge::edge) != plane_face.outer.end();
+      });
+      // Leave the existing section discovery budget available if the saved
+      // rim cannot account for the entire trim. With the same native rim on
+      // both faces, prioritize checking its two continuations.
+      size_t attachment_allowance = std::min(work.predicates / 8, size_t(131072));
+      if (shares_spline_rim) {
+        attachment_allowance = std::max(
+            attachment_allowance, std::min(work.predicates - work.predicates / 8, size_t(32768)));
+      }
+      const ClipWork allowance{work.visits / 4, work.coefficients / 4,
+                               attachment_allowance};
+      ClipWork rim_work = allowance;
+      const size_t fit_allowance = std::min(verification_left / 4, size_t(8192));
+      size_t fit_left = fit_allowance;
+      std::optional<detail::SplinePlaneFaceCuts> saved;
+      try {
+        if (shared_axial_rim_covers_plane(source, spline_face, support, chart, plane_face, plane,
+                                           options, edges, fit_left, rim_work))
+        {
+          saved.emplace();
+        }
+        else if (max_cuts && options.max_events >= 2) {
+          saved = collect_contained_axial_rim(source, spline_face, support, chart, plane_face, plane,
+                                              options, edges, fit_left, rim_work);
+          if (!saved && plane_face.outer.size() == 3 && plane_face.holes.empty()) {
+            saved = collect_axial_rim_in_planar_triangle(
+                source, spline_face, support, chart, plane_face, plane, *axis, edges, fit_left,
+                tolerance, rim_work);
+          }
+          if (!saved) {
+            saved = collect_axial_rim_with_planar_endpoint(
+                source, spline_face, support, chart, plane_face, plane, options, edges, fit_left,
+                rim_work);
+          }
+        }
+      }
+      catch (const std::runtime_error &) {
+        // The regular section clipper can still resolve other trim layouts.
+      }
+      work.visits -= allowance.visits - rim_work.visits;
+      work.coefficients -= allowance.coefficients - rim_work.coefficients;
+      work.visit(allowance.predicates - rim_work.predicates);
+      verification_left -= fit_allowance - fit_left;
+      if (saved) {
+        saved->spline_visits = options.max_spline_visits - work.visits;
+        saved->spline_coefficient_updates = options.max_spline_coefficient_updates - work.coefficients;
+        saved->junction_visits = options.max_junction_visits - work.predicates;
+        saved->verification_visits = max_verification_visits - verification_left;
+        return saved;
+      }
+    }
+    if (const auto axial = axial_ruling_section(support, plane, work, true)) {
+      const std::array interval{chart.min[0], chart.max[0]};
+      const Edge trim{0, 0, {}, interval[0], interval[1]};
+      const auto map = planar_parameter_curve(axial->spatial, trim, plane, tolerance / 4);
+      if (map && verification_left) {
+        const auto proof = check_parameter_curve(axial->spatial,
+                                                 axial->map,
+                                                 support,
+                                                 trim,
+                                                 tolerance / 4,
+                                                 nullptr,
+                                                 nullptr,
+                                                 verification_left);
+        verification_left -= std::min(verification_left, std::max(size_t(1), proof.visited));
+        if (proof.status == ParameterCurveStatus::Verified) {
+          SplinePlaneSectionCurves sections;
+          sections.discovery.status = SplinePlaneStatus::Complete;
+          sections.discovery.state = SplinePlaneSectionState::Curved;
+          sections.verification_visits = max_verification_visits - verification_left;
+          sections.curves.push_back(
+              {interval, false, axial->spatial, {axial->map, *map}, axial->chart_error});
+          auto remaining = options;
+          remaining.max_spline_visits = work.visits;
+          remaining.max_spline_coefficient_updates = work.coefficients;
+          remaining.max_junction_visits = work.predicates / 4;
+          if (remaining.max_junction_visits) {
+            try {
+              auto clipped = clip_spline_sections(source,
+                                                  {&spline_face, &plane_face},
+                                                  {&support, &plane},
+                                                  {&chart, nullptr},
+                                                  sections,
+                                                  remaining,
+                                                  max_cuts,
+                                                  false,
+                                                  {},
+                                                  verification_left);
+              clipped.spline_visits += options.max_spline_visits - work.visits;
+              clipped.spline_coefficient_updates +=
+                  options.max_spline_coefficient_updates - work.coefficients;
+              clipped.junction_visits += options.max_junction_visits - work.predicates;
+              return clipped;
+            }
+            catch (const std::runtime_error &) {
+              // A fitted section still needs a complete decision on both trims.
+              work.visit(remaining.max_junction_visits);
+            }
+          }
+        }
+      }
+    }
+  }
   const std::array degrees{spline.u_degree, spline.v_degree};
   const std::array counts{spline.u_count, spline.v_count};
   for (int axis = 0; axis < 2; ++axis) {
@@ -9675,6 +11042,9 @@ std::optional<detail::RegularSurfaceCuts> fit_translated_section_from_contacts(
                                        tolerance, work, true, true);
   }
   if (!section) {
+    section = axial_ruling_section(*supports[1], *supports[0], work);
+  }
+  if (!section) {
     return {};
   }
   const int along = section->along;
@@ -10024,6 +11394,713 @@ std::optional<SharedSplinePlaneContact> shared_spline_plane_contact(
                                   evaluate(border.spatial, anchor.parameter),
                                   junction->position,
                                   junction->enclosure[side]};
+}
+
+/** Bound the only possible contact of two spline arcs to their shared native
+ * endpoint. Away from it their projections separate. In a small enclosure
+ * of the endpoint, a second monotone projection rules out another crossing. */
+bool spline_arcs_clear_at_shared_vertex(const Edge &first,
+                                        const Curve &first_curve,
+                                        const Edge &second,
+                                        const Curve &second_curve,
+                                        double tolerance,
+                                        ClipWork &work,
+                                        const auto &anchor_position)
+{
+  if (!first_curve.spline || !second_curve.spline) {
+    return false;
+  }
+  const std::array curves{&first_curve, &second_curve};
+  std::array<double, 2> start, end;
+  Id shared = 0;
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 2; ++j) {
+      if (first.vertices[i] && first.vertices[i] == second.vertices[j]) {
+        if (shared) {
+          return false;
+        }
+        shared = first.vertices[i];
+        start = {end_parameter(first, i), end_parameter(second, j)};
+        end = {end_parameter(first, 1 - i), end_parameter(second, 1 - j)};
+      }
+    }
+  }
+  if (!shared) {
+    return false;
+  }
+
+  std::array<Vec3, 2> rays;
+  for (int i = 0; i < 2; ++i) {
+    const Vec3 derivative = tangent(*curves[i], start[i]);
+    const double speed = length(derivative);
+    if (!(speed > 0) || !std::isfinite(speed)) {
+      return false;
+    }
+    rays[i] = derivative * ((start[i] < end[i] ? 1. : -1.) / speed);
+  }
+  const Vec3 separation = rays[0] - rays[1];
+  const Vec3 progress = rays[0] + rays[1];
+  const auto compare = [&](const HomogeneousSplinePoint &a,
+                           const HomogeneousSplinePoint &b,
+                           Vec3 direction) {
+    const auto project = [&](const HomogeneousSplinePoint &point) {
+      Expansion projection{0};
+      for (int axis = 0; axis < 3; ++axis) {
+        work.visit();
+        require(detail::exact::accumulate_scaled(projection, point[axis], direction[axis]),
+                "Spline endpoint projection exceeded exact arithmetic");
+      }
+      return projection;
+    };
+    Expansion difference{0};
+    accumulate_product(difference, project(b), a[3], 1, work);
+    accumulate_product(difference, project(a), b[3], -1, work);
+    return difference.back();
+  };
+  const auto increases = [&](int i, double limit, Vec3 direction) {
+    const auto &spline = *curves[i]->spline;
+    if (spline.degree > detail::max_exact_spline_degree) {
+      return false;
+    }
+    if (start[i] > limit) {
+      direction = direction * -1;
+    }
+    const auto [low, high] = std::minmax(start[i], limit);
+    for (double left = low; left < high;) {
+      const auto knot = std::upper_bound(spline.knots.begin(), spline.knots.end(), left);
+      if (knot == spline.knots.end()) {
+        return false;
+      }
+      const double right = std::min(high, *knot);
+      const auto controls = homogeneous_bernstein_span(spline, left, right, work);
+      for (int j = 0; j < spline.degree; ++j) {
+        if (controls[j][3].back() <= 0 || controls[j + 1][3].back() <= 0 ||
+            compare(controls[j], controls[j + 1], direction) <= 0)
+        {
+          return false;
+        }
+      }
+      left = right;
+    }
+    return true;
+  };
+  if (!increases(0, end[0], separation) || !increases(1, end[1], separation * -1)) {
+    return false;
+  }
+  const std::array starts{exact_spline_position(*first_curve.spline, start[0], work),
+                          exact_spline_position(*second_curve.spline, start[1], work)};
+  if (compare(starts[1], starts[0], separation) >= 0) {
+    return true;
+  }
+  const Vec3 position = anchor_position(shared, start[0]);
+  for (int i = 0; i < 2; ++i) {
+    double limit = end[i];
+    int subdivisions = 0;
+    while (!curve_interval_near_vertex(*curves[i], start[i], limit, position, tolerance / 16, work)) {
+      const double middle = std::midpoint(start[i], limit);
+      if (start[i] == middle || limit == middle || subdivisions++ == 64) {
+        return false;
+      }
+      limit = middle;
+    }
+    const Vec3 outward = separation * (i == 0 ? 1 : -1);
+    if (compare(starts[1 - i], exact_spline_position(*curves[i]->spline, limit, work), outward) <= 0 ||
+        !increases(i, limit, progress))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct SavedSplineCoedge {
+  Id face;
+  const Coedge *use;
+};
+
+std::optional<SavedSplineCoedge> find_adjacent_spline_coedge(const Model &source,
+                                                            Id edge,
+                                                            const Surface &receiving,
+                                                            std::array<Id, 2> excluded,
+                                                            ClipWork &work)
+{
+  std::optional<SavedSplineCoedge> neighbor;
+  const auto find_use = [&](const std::vector<Coedge> &loop) -> const Coedge * {
+    work.visit(loop.size());
+    const auto use = std::ranges::find(loop, edge, &Coedge::edge);
+    return use == loop.end() ? nullptr : &*use;
+  };
+  for (const Face &face : source.faces) {
+    work.visit();
+    if (face.id == excluded[0] || face.id == excluded[1]) {
+      continue;
+    }
+    const Surface &owner = *surface(source, face.surface);
+    if (owner.kind != SurfaceKind::BSpline) {
+      continue;
+    }
+    const Coedge *use = find_use(face.outer);
+    for (const auto &hole : face.holes) {
+      if (!use) {
+        use = find_use(hole);
+      }
+    }
+    if (!use || !use->parameter_curve ||
+        !detail::same_spline_chart_coefficients(receiving, owner, work.predicates))
+    {
+      continue;
+    }
+    if (neighbor) {
+      return {};
+    }
+    neighbor = SavedSplineCoedge{face.id, use};
+  }
+  return neighbor;
+}
+
+/** Reuse the curve already on the spline boundary when it enters the
+ * bounded plane at one of the plane's original vertices. */
+std::optional<detail::SplinePlaneFaceCuts> collect_axial_rim_with_planar_endpoint(
+    const Model &source,
+    const Face &spline_face,
+    const Surface &support,
+    const SurfaceDomain &chart,
+    const Face &plane_face,
+    const Surface &plane,
+    BoundaryPlaneOptions options,
+    size_t edges_left,
+    size_t &verification_left,
+    ClipWork &work)
+{
+  Id candidate = 0;
+  const auto shares = [&](const Edge &rim, const std::vector<Coedge> &loop) {
+    return std::ranges::any_of(loop, [&](const Coedge &use) {
+      work.visit();
+      const auto &corners = edge(source, use.edge)->vertices;
+      return std::find_first_of(rim.vertices.begin(), rim.vertices.end(),
+                                corners.begin(), corners.end()) != rim.vertices.end();
+    });
+  };
+  for (const Coedge &use : spline_face.outer) {
+    work.visit();
+    const Edge &rim = *edge(source, use.edge);
+    const Curve &carrier = *curve(source, rim.curve);
+    if (carrier.spline && use.parameter_curve && use.parameter_curve->spline &&
+        (shares(rim, plane_face.outer) || std::ranges::any_of(plane_face.holes, [&](const auto &loop) {
+           return shares(rim, loop);
+         })) && spline_has_exact_plane_incidence(*carrier.spline, plane, work))
+    {
+      if (candidate) {
+        return {};
+      }
+      candidate = use.edge;
+    }
+  }
+  if (!candidate || !verification_left) {
+    return {};
+  }
+  const double tolerance = options.tolerance.distance;
+  const auto section = axial_ruling_section(support, plane, work);
+  if (!section) {
+    return {};
+  }
+  const auto roof = prepare_trim(source, spline_face, support, &chart, edges_left, tolerance, work);
+  const auto wall = prepare_trim(source, plane_face, plane, nullptr, edges_left, tolerance, work, true);
+  if (std::ranges::find(wall.borders, candidate, [](const TrimBorder &b) { return b.edge.id; }) !=
+      wall.borders.end())
+  {
+    return {};
+  }
+  const auto rim = std::ranges::find(
+      roof.borders, candidate, [](const TrimBorder &border) { return border.edge.id; });
+  if (rim == roof.borders.end() || !rim->map.spline) {
+    return {};
+  }
+  const Edge &edge = rim->edge;
+  const Curve &map = rim->map;
+  const auto fit = check_parameter_curve(rim->spatial, map, support, edge, tolerance / 4,
+                                         nullptr, nullptr, verification_left);
+  verification_left -= std::min(verification_left, std::max(size_t(1), fit.visited));
+  if (fit.status != ParameterCurveStatus::Verified) {
+    return {};
+  }
+  const std::array uv{evaluate(map, edge.start), evaluate(map, edge.end)};
+  const bool increasing = (uv[0].x < uv[1].x) == (edge.start < edge.end);
+  work.visit(map.spline->poles.size());
+  if (uv[0].x == uv[1].x ||
+      !(increasing ? std::ranges::is_sorted(map.spline->poles, std::less{}, &Vec3::x) :
+                     std::ranges::is_sorted(map.spline->poles, std::greater{}, &Vec3::x)))
+  {
+    return {};
+  }
+  options.max_spline_visits = work.visits;
+  options.max_spline_coefficient_updates = work.coefficients;
+  const auto boundary = intersect_face_boundaries_plane(source, std::span(&spline_face.id, 1),
+                                                         plane, options);
+  work.visits -= boundary.spline_visits;
+  work.coefficients -= boundary.spline_coefficient_updates;
+  if (boundary.status != BoundaryPlaneStatus::Resolved ||
+      boundary.coincident_edges != std::vector<Id>{edge.id} ||
+      !std::ranges::all_of(edge.vertices, [&](Id id) {
+        return std::ranges::find(boundary.events, id, &IntersectionEvent::vertex) !=
+               boundary.events.end();
+      }))
+  {
+    return {};
+  }
+  const auto extent = bound_trim_outline(
+      std::span(roof.borders).first(spline_face.outer.size()), work, true);
+  if (!extent) {
+    return {};
+  }
+  const std::array axes{wall.projection->axis(0), wall.projection->axis(1)};
+  std::array<std::optional<int>, 2> caps;
+  for (int end = 0; end < 2; ++end) {
+    const Vertex &anchor = *vertex(source, edge.vertices[end]);
+    const double start = uv[end].x;
+    const bool incoming = start < uv[1 - end].x;
+    const double far = incoming ? std::max(chart.min[0], extent->min.x) :
+                                  std::min(chart.max[0], extent->max.x);
+    if (!curve_interval_near_vertex(section->spatial, start, start, anchor.position, tolerance, work)) {
+      return {};
+    }
+    if (curve_interval_near_vertex(section->spatial, start, far, anchor.position, tolerance, work) ||
+        axial_tail_misses_spline_trim(
+            *section, boundary, roof, edge, anchor, axes, start, far, tolerance, work)) {
+      continue;
+    }
+    caps[end] = axial_tail_planar_cap_axis(
+        section->spatial, wall, chart, start, anchor, incoming, tolerance, work);
+    if (!caps[end]) {
+      return {};
+    }
+  }
+  if (!std::ranges::all_of(boundary.events, [&](const IntersectionEvent &event) {
+        work.visit();
+        if (event.vertex == edge.vertices[0] || event.vertex == edge.vertices[1]) {
+          return true;
+        }
+        for (int end = 0; end < 2; ++end) {
+          if (caps[end]) {
+            const int axis = *caps[end];
+            const double cap = vertex(source, edge.vertices[end])->position[axis];
+            const double opposite = vertex(source, edge.vertices[1 - end])->position[axis];
+            const int side = cap < opposite ? 1 : -1;
+            if (side * ((long double)event.position[axis] - cap) < -tolerance) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }))
+  {
+    return {};
+  }
+
+  const detail::PlanarProjection projection{axes[0], axes[1]};
+  size_t visits = 0;
+  Curve projected;
+  const bool exact = detail::project_planar_arc(
+      rim->spatial, plane, projection, projected, visits, work.predicates);
+  work.visit(visits);
+  if (!exact || !std::ranges::all_of(wall.borders, [&](const TrimBorder &border) {
+        work.visit();
+        return detail::fitted_uv_interiors_separate(
+                   projected, edge, border.map, border.edge, work.predicates, true) ||
+               spline_arcs_clear_at_shared_vertex(
+                   edge, rim->spatial, border.edge, border.spatial, tolerance, work,
+                   [&](Id id, double) { return vertex(source, id)->position; });
+      }))
+  {
+    return {};
+  }
+  const Vec3 middle = evaluate(projected, std::midpoint(edge.start, edge.end));
+  const auto location = wall.classifier.classify({middle.x, middle.y}, uv_tolerance,
+                                                   work.predicates);
+  work.visit(location.visited);
+  if (location.status != UVArrangementStatus::Success || !location.inside) {
+    return {};
+  }
+  const auto plane_map = planar_parameter_curve(rim->spatial, edge, plane, tolerance / 4);
+  if (!plane_map) {
+    return {};
+  }
+  detail::SplinePlaneFaceCuts result;
+  for (int end = 0; end < 2; ++end) {
+    const Id id = edge.vertices[end];
+    result.events.push_back({Id(end + 1), vertex(source, id)->position,
+                             {{edge.id, end_parameter(edge, end)}}, id});
+  }
+  result.cuts.push_back({1, rim->spatial, edge.start, edge.end, 1, 2,
+                         {{spline_face.id, rim->original->reversed, rim->original->parameter_curve,
+                           tolerance, true},
+                          {plane_face.id, false, std::make_shared<const Curve>(*plane_map), tolerance}},
+                         edge.id});
+  return result;
+}
+
+/** The two straight sides of a triangular plane trim can bound the same
+ * curved cut that a previous operation stored on an identical spline chart. */
+std::optional<detail::SplinePlaneFaceCuts> collect_axial_rim_in_planar_triangle(
+    const Model &source,
+    const Face &spline_face,
+    const Surface &support,
+    const SurfaceDomain &chart,
+    const Face &plane_face,
+    const Surface &plane,
+    int axis,
+    size_t edges_left,
+    size_t &verification_left,
+    double tolerance,
+    ClipWork &work)
+{
+  const auto section = axial_ruling_section(support, plane, work);
+  if (!section || !verification_left) {
+    return {};
+  }
+  const auto wall = prepare_trim(source, plane_face, plane, nullptr, edges_left, tolerance, work);
+  const auto roof = prepare_trim(source, spline_face, support, &chart, edges_left, tolerance, work);
+  const std::array projection{(axis + 1) % 3, (axis + 2) % 3};
+  const Edge full_section{0, 0, {}, chart.min[0], chart.max[0]};
+  const auto crossing = [&](int coordinate, double value) -> std::optional<SplinePlaneRoot> {
+    if (!work.visits || !work.coefficients) {
+      return {};
+    }
+    Surface fence;
+    fence.origin[coordinate] = value;
+    fence.u[(coordinate + 1) % 3] = 1;
+    fence.v[(coordinate + 2) % 3] = 1;
+    const auto hits = detail::intersect_spline_plane_with_work(
+        section->spatial, full_section, fence, {tolerance, work.visits, work.coefficients, true},
+        &work.predicates);
+    work.visits -= hits.visited;
+    work.coefficients -= hits.coefficient_updates;
+    if (hits.status != SplinePlaneStatus::Complete || hits.roots.size() != 1 ||
+        hits.roots.front().tangent)
+    {
+      return {};
+    }
+    return hits.roots.front();
+  };
+  for (const TrimBorder &rim : wall.borders) {
+    work.visit();
+    if (!rim.spatial.spline || !rim.original->parameter_curve) {
+      continue;
+    }
+    const Edge &edge = rim.edge;
+    const auto adjacent = find_adjacent_spline_coedge(
+        source, edge.id, support, {spline_face.id, plane_face.id}, work);
+    if (!adjacent) {
+      continue;
+    }
+    const Curve &map = *adjacent->use->parameter_curve;
+    if (!map.spline || !detail::spline_trim_in_chart(map, edge, chart) || !verification_left) {
+      continue;
+    }
+    const auto verified = check_parameter_curve(
+        rim.spatial, map, support, edge, tolerance / 4, nullptr, nullptr, verification_left);
+    verification_left -= std::min(verification_left, std::max(size_t(1), verified.visited));
+    if (verified.status != ParameterCurveStatus::Verified) {
+      continue;
+    }
+    const std::array u{evaluate(map, edge.start).x, evaluate(map, edge.end).x};
+    const bool increasing = (u[0] < u[1]) == (edge.start < edge.end);
+    const auto &poles = map.spline->poles;
+    work.visit(poles.size());
+    if (u[0] == u[1] || !(increasing ? std::ranges::is_sorted(poles, std::less{}, &Vec3::x) :
+                                     std::ranges::is_sorted(poles, std::greater{}, &Vec3::x)))
+    {
+      continue;
+    }
+    const std::array points{vertex(source, edge.vertices[0])->position,
+                            vertex(source, edge.vertices[1])->position};
+    std::array<const TrimBorder *, 2> sides{};
+    bool triangle = true;
+    for (const TrimBorder &border : wall.borders) {
+      if (border.edge.id == edge.id) {
+        continue;
+      }
+      const std::array incident{
+          std::ranges::find(border.edge.vertices, edge.vertices[0]) != border.edge.vertices.end(),
+          std::ranges::find(border.edge.vertices, edge.vertices[1]) != border.edge.vertices.end()};
+      if (border.spatial.kind != CurveKind::Line || incident[0] == incident[1] ||
+          sides[incident[1]])
+      {
+        triangle = false;
+        break;
+      }
+      sides[incident[1]] = &border;
+    }
+    if (!triangle || !sides[0] || !sides[1]) {
+      continue;
+    }
+    for (const int coordinate : projection) {
+      const auto [minimum, maximum] = std::minmax({points[0][coordinate], points[1][coordinate]});
+      if (!(minimum < maximum) || !std::ranges::all_of(wall.borders, [&](const TrimBorder &border) {
+            return axial_wall_border_within(border, coordinate, minimum, 1, work) &&
+                   axial_wall_border_within(border, coordinate, maximum, -1, work);
+          }))
+      {
+        continue;
+      }
+      std::array u_range{std::min(u[0], u[1]), std::max(u[0], u[1])};
+      bool anchored = true;
+      for (int end = 0; end < 2; ++end) {
+        const Curve &line = sides[end]->spatial;
+        const int fence = line.u[projection[0]] == 0 ? projection[0] : projection[1];
+        if (line.u[fence] != 0 || line.origin[fence] != points[end][fence] ||
+            evaluate(section->spatial, u[end]) != points[end])
+        {
+          anchored = false;
+          break;
+        }
+        const auto matches = [&](const std::optional<SplinePlaneRoot> &root) {
+          if (!root) {
+            return false;
+          }
+          const double first = std::min(u[end], root->lower), last = std::max(u[end], root->upper);
+          u_range[0] = std::min(u_range[0], first);
+          u_range[1] = std::max(u_range[1], last);
+          return curve_interval_near_vertex(section->spatial, first, last, points[end],
+                                            tolerance, work);
+        };
+        if (!matches(crossing(coordinate, points[end][coordinate])) ||
+            (coordinate != fence && !matches(crossing(fence, points[end][fence]))))
+        {
+          anchored = false;
+          break;
+        }
+      }
+      if (!anchored) {
+        continue;
+      }
+      const auto map_bounds = bound_trim_curve(map, edge.start, edge.end, work);
+      if (!map_bounds) {
+        continue;
+      }
+      SurfaceUV low{map_bounds->min.x, map_bounds->min.y};
+      SurfaceUV high{map_bounds->max.x, map_bounds->max.y};
+      for (const auto &point : restrict_section_controls(*section->map.spline,
+                   section->chart_controls, u_range[0], u_range[1], work))
+      {
+        const auto uv = rounded_homogeneous_point(point, work);
+        if (!uv || point[3].back() <= 0) {
+          anchored = false;
+          break;
+        }
+        for (int i = 0; i < 2; ++i) {
+          low[i] = std::min(low[i], std::nextafter((*uv)[i], -INFINITY));
+          high[i] = std::max(high[i], std::nextafter((*uv)[i], INFINITY));
+        }
+      }
+      if (!anchored) {
+        continue;
+      }
+      const auto inside = roof.classifier.classify_rectangle(low, high, uv_tolerance, work.predicates);
+      work.visit(inside.visited);
+      if (inside.status != UVArrangementStatus::Success || !inside.inside) {
+        continue;
+      }
+      detail::SplinePlaneFaceCuts result;
+      for (int end = 0; end < 2; ++end) {
+        result.events.push_back({Id(end + 1), points[end], {{edge.id, end_parameter(edge, end)}},
+                                 edge.vertices[end]});
+      }
+      result.cuts.push_back({1, rim.spatial, edge.start, edge.end, 1, 2,
+                             {{plane_face.id, rim.original->reversed, rim.original->parameter_curve,
+                               tolerance, true},
+                              {adjacent->face, adjacent->use->reversed, adjacent->use->parameter_curve,
+                               tolerance, true},
+                              {spline_face.id, false, adjacent->use->parameter_curve, tolerance}},
+                             edge.id});
+      return result;
+    }
+  }
+  return {};
+}
+
+/** A planar rim can retain the section from an earlier split of the same
+ * spline support. Reuse it when the two uncovered tails miss the finite
+ * plane and the retained rim lies inside the receiving spline trim. */
+std::optional<detail::SplinePlaneFaceCuts> collect_saved_axial_plane_rim(
+    const Model &source,
+    const Face &spline_face,
+    const Surface &spline,
+    const FaceTrim &roof,
+    const Face &plane_face,
+    const Surface &plane,
+    const FaceTrim &wall,
+    std::span<const detail::RegularTrimContact> contacts,
+    double tolerance,
+    ClipWork &work)
+{
+  if (contacts.size() != 2 ||
+      !std::ranges::all_of(contacts, &detail::RegularTrimContact::toggles_overlap))
+  {
+    return {};
+  }
+  const auto section = axial_ruling_section(spline, plane, work);
+  if (!section) {
+    return {};
+  }
+  work.visit(wall.borders.size());
+  if (std::ranges::any_of(wall.borders, &TrimBorder::rounded_plane_projection)) {
+    return {};
+  }
+  const detail::PlanarProjection axes{wall.projection->axis(0), wall.projection->axis(1)};
+  Curve projection;
+  size_t projected = 0;
+  const bool exact = detail::project_planar_arc(
+      section->spatial, plane, axes, projection, projected, work.predicates);
+  work.visit(projected);
+  if (!exact) {
+    return {};
+  }
+  struct Endpoint {
+    double u;
+    Id vertex;
+    Vec3 position;
+  };
+  const auto contact_tip = [](const detail::RegularTrimContact &contact) {
+    return Endpoint{contact.maps[1][0], contact.event.vertex, contact.event.position};
+  };
+  std::array tips{contact_tip(contacts[0]), contact_tip(contacts[1])};
+  std::ranges::sort(tips, {}, &Endpoint::u);
+  if (!(tips[0].u < tips[1].u)) {
+    return {};
+  }
+
+  for (const TrimBorder &rim : wall.borders) {
+    work.visit();
+    if (!rim.spatial.spline || !spline_has_exact_plane_incidence(*rim.spatial.spline, plane, work)) {
+      continue;
+    }
+    const auto neighbor = find_adjacent_spline_coedge(
+        source, rim.edge.id, spline, {plane_face.id, spline_face.id}, work);
+    if (!neighbor) {
+      continue;
+    }
+
+    const Curve &map = *neighbor->use->parameter_curve;
+    // The verified lift stays beside the exact section because each ruling
+    // is normal to the plane. The section has just one world point per U.
+    const auto correspondence = check_parameter_curve(
+        rim.spatial, map, spline, rim.edge, tolerance / 4, nullptr, nullptr,
+        std::min(size_t(8192), work.predicates));
+    work.visit(correspondence.visited);
+    if (correspondence.status != ParameterCurveStatus::Verified) {
+      continue;
+    }
+    std::array<Endpoint, 2> ends;
+    for (int end = 0; end < 2; ++end) {
+      const Id id = rim.edge.vertices[end];
+      ends[end] = {evaluate(map, end_parameter(rim.edge, end)).x, id, vertex(source, id)->position};
+    }
+    const bool reversed = ends[0].u > ends[1].u;
+    if (reversed) {
+      std::swap(ends[0], ends[1]);
+    }
+    if (!(tips[0].u <= ends[0].u && ends[0].u < ends[1].u && ends[1].u <= tips[1].u) ||
+        (tips[0].u == ends[0].u && tips[0].vertex != ends[0].vertex) ||
+        (tips[1].u == ends[1].u && tips[1].vertex != ends[1].vertex))
+    {
+      continue;
+    }
+    if (map.kind == CurveKind::BSpline && map.spline) {
+      const auto &poles = map.spline->poles;
+      const bool increasing = (rim.edge.start < rim.edge.end) != reversed;
+      work.visit(poles.size());
+      if (std::adjacent_find(poles.begin(), poles.end(), [&](Vec3 a, Vec3 b) {
+            return increasing ? a.x >= b.x : a.x <= b.x;
+          }) != poles.end())
+      {
+        continue;
+      }
+    }
+    else if (map.kind != CurveKind::Line) {
+      continue;
+    }
+    const auto clears_wall = [&](Endpoint first, Endpoint last) {
+      for (const Endpoint &tip : {first, last}) {
+        if (!curve_interval_near_vertex(
+                section->spatial, tip.u, tip.u, tip.position, tolerance / 16, work))
+        {
+          return false;
+        }
+      }
+      if (first.u == last.u) {
+        return true;
+      }
+      const Edge tail{0, 0, {first.vertex, last.vertex}, first.u, last.u};
+      for (const TrimBorder &border : wall.borders) {
+        work.visit();
+        if (border.edge.id == rim.edge.id) {
+          continue;
+        }
+        if (!spline_arcs_clear_at_shared_vertex(
+                tail, section->spatial, border.edge, border.spatial, tolerance, work,
+                [&](Id id, double) { return vertex(source, id)->position; }) &&
+            !detail::fitted_uv_interiors_separate(
+                projection, tail, border.map, border.edge, work.predicates, true))
+        {
+          return false;
+        }
+      }
+      const Vec3 midpoint = evaluate(projection, std::midpoint(first.u, last.u));
+      const auto where = wall.classifier.classify({midpoint.x, midpoint.y}, uv_tolerance,
+                                                  work.predicates);
+      work.visit(where.visited);
+      return where.status == UVArrangementStatus::Success && !where.inside;
+    };
+    if (!clears_wall(tips[0], ends[0]) || !clears_wall(ends[1], tips[1])) {
+      continue;
+    }
+    const Vec3 uv = evaluate(map, std::midpoint(rim.edge.start, rim.edge.end));
+    const auto where = roof.classifier.classify({uv.x, uv.y}, uv_tolerance, work.predicates);
+    work.visit(where.visited);
+    if (where.status != UVArrangementStatus::Success || !where.inside ||
+        !std::ranges::all_of(roof.borders, [&](const TrimBorder &border) {
+          work.visit();
+          return detail::fitted_uv_interiors_separate(
+              map, rim.edge, border.map, border.edge, work.predicates, true);
+        }))
+    {
+      continue;
+    }
+    require(rim.original, "Saved plane rim needs an original coedge");
+    auto plane_map = rim.original->parameter_curve;
+    if (!plane_map) {
+      const auto mapped = planar_parameter_curve(rim.spatial, rim.edge, plane, tolerance / 4);
+      if (!mapped) {
+        continue;
+      }
+      plane_map = std::make_shared<const Curve>(*mapped);
+    }
+    detail::SplinePlaneFaceCuts result;
+    for (int end = 0; end < 2; ++end) {
+      const Id id = rim.edge.vertices[end];
+      IntersectionEvent event{Id(end + 1), vertex(source, id)->position,
+                              {{rim.edge.id, end_parameter(rim.edge, end)}}, id};
+      for (const auto &contact : contacts) {
+        if (contact.event.vertex == id) {
+          for (const auto &attachment : contact.event.attachments) {
+            if (attachment.edge != rim.edge.id) {
+              event.attachments.push_back(attachment);
+            }
+          }
+        }
+      }
+      result.events.push_back(std::move(event));
+    }
+    result.cuts.push_back({1, rim.spatial, rim.edge.start, rim.edge.end, 1, 2,
+                           {{plane_face.id, rim.original->reversed, std::move(plane_map), tolerance, true},
+                            {neighbor->face, neighbor->use->reversed, neighbor->use->parameter_curve,
+                             tolerance, true},
+                            {spline_face.id, false, neighbor->use->parameter_curve, tolerance, false}},
+                           rim.edge.id});
+    return result;
+  }
+  return {};
 }
 
 std::optional<detail::SplinePlaneFaceCuts> collect_open_mapped_section(
@@ -10698,6 +12775,26 @@ try {
     }
     // If the plane's finite boundary contributes no crossings, its trim
     // witnesses still decide which of the spline's complete spans to retain.
+  }
+  if (!clip_wall && !active_isoline && contacts.size() == 2) {
+    const size_t allowance = std::min(work.predicates / 2, size_t(65536));
+    ClipWork proof{0, 0, allowance};
+    std::optional<detail::SplinePlaneFaceCuts> reused;
+    try {
+      reused = collect_saved_axial_plane_rim(
+          source, spline_face, spline, roof, plane_face, plane, wall, contacts, tolerance, proof);
+    }
+    catch (const std::runtime_error &) {
+      // The ordinary solver still has work available for another proof.
+    }
+    work.visit(allowance - proof.predicates);
+    if (reused) {
+      reused->spline_visits = prior_visits + native.spline_visits;
+      reused->spline_coefficient_updates = prior_coefficients + native.spline_coefficient_updates;
+      reused->junction_visits = options.max_junction_visits - work.predicates;
+      reused->verification_visits = previous.verification_visits;
+      return reused;
+    }
   }
   PlanarQuadricGraphOptions fit_options;
   fit_options.discovery = options;
@@ -12725,46 +14822,46 @@ struct RectangularSplineTrim {
   SurfaceDomain domain;
 };
 
-std::optional<RectangularSplineTrim> rectangular_sweep_trim(
-    const Model &source,
+bool rectangular_spline_chart(const Face &face, const Surface &support, const SurfaceDomain &chart)
+{
+  const auto &spline = *support.spline;
+  return face.holes.empty() && chart.min[0] == spline.u_knots.front() &&
+         chart.max[0] == spline.u_knots.back() && chart.min[1] >= 0 && chart.max[1] <= 1;
+}
+
+std::optional<SurfaceDomain> rectangular_spline_trim_domain(
     const Face &face,
     const Surface &support,
     const SurfaceDomain &chart,
-    size_t &edges_left,
-    double tolerance,
-    ClipWork &work)
+    const FaceTrim &trim,
+    ClipWork &work,
+    std::array<size_t, 2> *sweep_ends = nullptr)
 {
-  const auto &spline = *support.spline;
-  if (!face.holes.empty() || chart.min[0] != spline.u_knots.front() ||
-      chart.max[0] != spline.u_knots.back() || chart.min[1] < 0 || chart.max[1] > 1)
-  {
+  if (!rectangular_spline_chart(face, support, chart)) {
     return {};
   }
-  RectangularSplineTrim result{prepare_trim(source, face, support, &chart, edges_left, tolerance, work),
-                              {},
-                              chart};
+  SurfaceDomain domain = chart;
   // The support chart can extend past the two trimmed end rims. Recover
   // the occupied axial interval while retaining the full transverse profile.
-  result.domain.min[1] = 1;
-  result.domain.max[1] = 0;
-  for (const TrimBorder &border : result.trim.borders) {
+  domain.min[1] = 1;
+  domain.max[1] = 0;
+  for (const TrimBorder &border : trim.borders) {
     for (const double parameter : {border.edge.start, border.edge.end}) {
       work.visit();
       const double height = evaluate(border.map, parameter).y;
-      result.domain.min[1] = std::min(result.domain.min[1], height);
-      result.domain.max[1] = std::max(result.domain.max[1], height);
+      domain.min[1] = std::min(domain.min[1], height);
+      domain.max[1] = std::max(domain.max[1], height);
     }
   }
-  if (!(chart.min[1] <= result.domain.min[1] && result.domain.min[1] < result.domain.max[1] &&
-        result.domain.max[1] <= chart.max[1]))
+  if (!(chart.min[1] <= domain.min[1] && domain.min[1] < domain.max[1] &&
+        domain.max[1] <= chart.max[1]))
   {
     return {};
   }
-  const SurfaceDomain &domain = result.domain;
   std::array<std::vector<std::array<double, 2>>, 4> coverage;
-  for (size_t i = 0; i < result.trim.borders.size(); ++i) {
+  for (size_t i = 0; i < trim.borders.size(); ++i) {
     work.visit();
-    const TrimBorder &border = result.trim.borders[i];
+    const TrimBorder &border = trim.borders[i];
     const Curve &map = border.map;
     if (map.kind != CurveKind::Line &&
         (map.kind != CurveKind::BSpline || !map.spline || map.spline->degree != 1 ||
@@ -12794,13 +14891,15 @@ std::optional<RectangularSplineTrim> rectangular_sweep_trim(
       if (map.kind != CurveKind::Line) {
         return {};
       }
-      result.sweep_ends[upper] = i;
+      if (sweep_ends) {
+        (*sweep_ends)[upper] = i;
+      }
     }
   }
   for (int side = 0; side < 4; ++side) {
     const int varying = 1 - side / 2;
     auto &segments = coverage[side];
-    if (side >= 2 && segments.size() != 1) {
+    if (sweep_ends && side >= 2 && segments.size() != 1) {
       return {};
     }
     std::sort(segments.begin(), segments.end());
@@ -12814,6 +14913,376 @@ std::optional<RectangularSplineTrim> rectangular_sweep_trim(
     }
     if (last != domain.max[varying]) {
       return {};
+    }
+  }
+  return domain;
+}
+
+std::optional<RectangularSplineTrim> rectangular_sweep_trim(
+    const Model &source,
+    const Face &face,
+    const Surface &support,
+    const SurfaceDomain &chart,
+    size_t &edges_left,
+    double tolerance,
+    ClipWork &work)
+{
+  if (!rectangular_spline_chart(face, support, chart)) {
+    return {};
+  }
+  auto trim = prepare_trim(source, face, support, &chart, edges_left, tolerance, work);
+  std::array<size_t, 2> sweep_ends;
+  const auto domain = rectangular_spline_trim_domain(face, support, chart, trim, work, &sweep_ends);
+  if (!domain) {
+    return {};
+  }
+  return RectangularSplineTrim{std::move(trim), sweep_ends, *domain};
+}
+
+/** Reuse a plane boundary left by a split of an identical spline chart. The
+ * receiving rectangle ends at one tip. The finite plane is wholly past the
+ * other tip, so the rest of the continued ruling is outside it. */
+bool reuse_adjacent_ruling_at_planar_cap(const Model &source,
+                                         const Face &spline_face,
+                                         const Surface &support,
+                                         const SurfaceDomain &chart,
+                                         const FaceTrim &roof,
+                                         const Face &plane_face,
+                                         const Surface &plane,
+                                         const FaceTrim &wall,
+                                         const SplinePlaneIsoline &root,
+                                         int axis,
+                                         double tolerance,
+                                         ClipWork &work,
+                                         detail::SplinePlaneFaceCuts &result)
+{
+  if (root.fixed_axis != 0 || root.root.tangent || axis == wall.projection->omitted ||
+      std::nextafter(root.root.lower, INFINITY) != root.root.upper)
+  {
+    return false;
+  }
+  const auto domain = rectangular_spline_trim_domain(spline_face, support, chart, roof, work);
+  if (!domain || !(domain->min[0] < root.root.lower && root.root.upper < domain->max[0]) ||
+      root.varying_interval[0] > domain->min[1] || root.varying_interval[1] < domain->max[1])
+  {
+    return false;
+  }
+  const int transverse = 3 - axis - wall.projection->omitted;
+  const double margin = tolerance / 16;
+  for (const TrimBorder &rim : wall.borders) {
+    work.visit();
+    if (!rim.original->parameter_curve || !straight_spline(rim.spatial)) {
+      continue;
+    }
+    const Edge &edge = rim.edge;
+    const auto [low, high] = std::minmax(edge.start, edge.end);
+    const bool on_low_end = low == domain->min[1] && low < high && high < domain->max[1];
+    const bool on_high_end = high == domain->max[1] && domain->min[1] < low && low < high;
+    if (!on_low_end && !on_high_end) {
+      continue;
+    }
+    const auto adjacent = find_adjacent_spline_coedge(
+        source, edge.id, support, {spline_face.id, plane_face.id}, work);
+    if (!adjacent || !certify_saved_spline_rim(source, *face(source, adjacent->face), edge,
+                                               rim.spatial, plane, &root, tolerance, work))
+    {
+      continue;
+    }
+    const Curve &map = *adjacent->use->parameter_curve;
+    const std::array tips{vertex(source, edge.vertices[0])->position,
+                          vertex(source, edge.vertices[1])->position};
+    const int roof_end = int((edge.start < edge.end) == on_high_end);
+    const int cap_end = 1 - roof_end;
+    const double limit = tips[cap_end][axis];
+    const int wall_side = tips[roof_end][axis] > limit ? 1 : -1;
+    if (std::abs(tips[roof_end][axis] - limit) <= tolerance) {
+      continue;
+    }
+    auto strip = spline_root_strip(root, *domain);
+    strip.min[1] = low;
+    strip.max[1] = high;
+    work.visit(support.spline->poles.size());
+    const auto retained = bound_surface(*support.spline, strip);
+    if (!retained) {
+      continue;
+    }
+    const auto border_is_clear = [&](const TrimBorder &border) {
+      work.visit();
+      if (border.edge.id == edge.id) {
+        return true;
+      }
+      if (!axial_wall_border_within(border, axis, limit, wall_side, work)) {
+        return false;
+      }
+      const std::array incident{
+          std::ranges::find(border.edge.vertices, edge.vertices[0]) != border.edge.vertices.end(),
+          std::ranges::find(border.edge.vertices, edge.vertices[1]) != border.edge.vertices.end()};
+      const auto clears = [&](const auto &self, double first, double last, int depth) -> bool {
+        const auto bounds = bound_trim_curve(border.spatial, first, last, work);
+        if (!bounds) {
+          return false;
+        }
+        for (const int coordinate : {axis, transverse}) {
+          if (bounds->max[coordinate] < retained->min[coordinate] ||
+              retained->max[coordinate] < bounds->min[coordinate])
+          {
+            return true;
+          }
+        }
+        for (int end = 0; end < 2; ++end) {
+          if (incident[end] && bounds_near_vertex(*bounds, tips[end], margin)) {
+            return true;
+          }
+        }
+        const double middle = std::midpoint(first, last);
+        return depth > 0 && (incident[0] || incident[1]) && first < middle && middle < last &&
+               self(self, first, middle, depth - 1) && self(self, middle, last, depth - 1);
+      };
+      const auto [first, last] = std::minmax(border.edge.start, border.edge.end);
+      return clears(clears, first, last, 64);
+    };
+    if (!std::ranges::all_of(wall.borders, border_is_clear)) {
+      continue;
+    }
+    std::array<IntersectionEvent, 2> anchors;
+    for (int end = 0; end < 2; ++end) {
+      const Id id = edge.vertices[end];
+      const double parameter = end_parameter(edge, end);
+      const Vec3 uv = evaluate(map, parameter);
+      anchors[end] = {Id(end + 1), tips[end], {{edge.id, parameter}}, id};
+      for (const TrimBorder &border : roof.borders) {
+        work.visit();
+        for (int other_end = 0; other_end < 2; ++other_end) {
+          const double t = end_parameter(border.edge, other_end);
+          if (border.edge.vertices[other_end] == id && exact_point(border.map, t, uv, work)) {
+            anchors[end].attachments.push_back({border.edge.id, t});
+          }
+        }
+      }
+    }
+    if (anchors[roof_end].attachments.size() != 3 || anchors[cap_end].attachments.size() != 1) {
+      continue;
+    }
+    result.events.assign(std::make_move_iterator(anchors.begin()),
+                         std::make_move_iterator(anchors.end()));
+    result.cuts.push_back({1, rim.spatial, edge.start, edge.end, 1, 2,
+                           {{plane_face.id, rim.original->reversed, rim.original->parameter_curve,
+                             tolerance, true},
+                            {adjacent->face, adjacent->use->reversed, adjacent->use->parameter_curve,
+                             tolerance, true},
+                            {spline_face.id, false, adjacent->use->parameter_curve, tolerance}},
+                           edge.id});
+    return true;
+  }
+  return false;
+}
+
+/** Prove that a closed profile consists of two strictly monotone arcs on
+ * opposite sides of an axis-aligned chord. Their sweeps can only overlap
+ * within one corresponding arc or along the two original endpoint rails. */
+bool closed_sweep_profile(const Surface &support,
+                          const detail::AxisAlignedSplineSweep &sweep,
+                          const std::array<double, 3> &u,
+                          ClipWork &work)
+{
+  const auto &spline = *support.spline;
+  const auto start = evaluate_spline(spline, u[0], 0);
+  const auto middle = evaluate_spline(spline, u[1], 0);
+  if (!start || !middle) {
+    return false;
+  }
+  const Vec3 a = start->position, b = middle->position;
+  int along = (sweep.world_axis + 1) % 3, across = (sweep.world_axis + 2) % 3;
+  if (a[along] == b[along]) {
+    std::swap(along, across);
+  }
+  if (a[along] == b[along] || a[across] != b[across]) {
+    return false;
+  }
+  const auto visit = [&] { work.visit(); };
+  const auto coordinate_side = [&](const auto &point, int axis, double value) {
+    return coordinate_difference(point[axis], point[3], {value}, {1}, work).back();
+  };
+  for (int i = 0; i < 3; ++i) {
+    const auto point = detail::exact_spline_chart_point(spline, {u[i], 0, 0}, visit);
+    if (!point || coordinate_side(*point, along, i == 1 ? b[along] : a[along]) != 0 ||
+        coordinate_side(*point, across, a[across]) != 0)
+    {
+      return false;
+    }
+  }
+  int first_side = 0;
+  for (int half = 0; half < 2; ++half) {
+    const int direction = (a[along] < b[along]) != bool(half) ? 1 : -1;
+    double low = u[half];
+    while (low < u[half + 1]) {
+      work.visit();
+      const double high = std::min(u[half + 1], *std::ranges::upper_bound(spline.u_knots, low));
+      const auto controls = detail::exact_isoline_span_controls(spline, 0, 0, low, high, visit);
+      if (!controls) {
+        return false;
+      }
+      bool advances = false, enters_half = false;
+      for (size_t i = 0; i < controls->size(); ++i) {
+        const auto &point = (*controls)[i];
+        const auto offset = coordinate_side(point, across, a[across]);
+        if (offset == 0) {
+          if ((i == 0 && low != u[half]) || (i + 1 == controls->size() && high != u[half + 1])) {
+            return false;
+          }
+        }
+        else {
+          const int sign = offset > 0 ? 1 : -1;
+          if (!first_side && !half) {
+            first_side = sign;
+          }
+          if (sign != (half ? -first_side : first_side)) {
+            return false;
+          }
+          enters_half = true;
+        }
+        if (i) {
+          const auto &previous = (*controls)[i - 1];
+          const auto delta = direction * coordinate_difference(
+              point[along], point[3], previous[along], previous[3], work).back();
+          if (delta < 0) {
+            return false;
+          }
+          advances |= delta > 0;
+        }
+      }
+      if (!advances || !enters_half) {
+        return false;
+      }
+      low = high;
+    }
+  }
+  return true;
+}
+
+std::optional<detail::SplinePlaneFaceCuts> collect_closed_spline_sweep_contacts(
+    const Model &source,
+    const std::array<const Face *, 2> &faces,
+    const std::array<const Surface *, 2> &supports,
+    const std::array<SurfaceDomain, 2> &charts,
+    const BoundaryPlaneOptions &options,
+    const detail::SplinePlanePairCache *plane_cache,
+    ClipWork &work)
+{
+  if (!plane_cache || plane_cache->pairs.empty() ||
+      faces[0]->outer.size() != 4 || faces[1]->outer.size() != 4 ||
+      supports[0]->spline->u_count <= size_t(supports[0]->spline->u_degree + 1))
+  {
+    return {};
+  }
+  const std::array sweeps{detail::uniform_axis_aligned_spline_sweep(*supports[0]),
+                          detail::uniform_axis_aligned_spline_sweep(*supports[1])};
+  if (!sweeps[0] || !sweeps[1] ||
+      !detail::have_same_spline_sweep_profile(*supports[0], *sweeps[0], *supports[1], *sweeps[1]))
+  {
+    return {};
+  }
+  const double tolerance = options.tolerance.distance;
+  size_t edges_left = options.max_edges;
+  const std::array trims{
+      prepare_trim(source, *faces[0], *supports[0], &charts[0], edges_left, tolerance, work),
+      prepare_trim(source, *faces[1], *supports[1], &charts[1], edges_left, tolerance, work)};
+  const std::array rectangles{detail::affine_trim_rectangle(source, *faces[0], work.predicates),
+                              detail::affine_trim_rectangle(source, *faces[1], work.predicates)};
+  if (!rectangles[0] || !rectangles[1]) {
+    return {};
+  }
+  const auto native = spline_domain(*supports[0]->spline);
+  if (!native) {
+    return {};
+  }
+  const auto &a = rectangles[0]->domain, &b = rectangles[1]->domain;
+  const double begin = (*native)[0].min, end = (*native)[0].max;
+  const double split = a.min[0] == begin ? a.max[0] : a.min[0];
+  if (!(begin < split && split < end)) {
+    return {};
+  }
+  const auto arc_half = [&](const SurfaceDomain &area) -> std::optional<int> {
+    if (area.min[1] != 0 || area.max[1] != 1) {
+      return {};
+    }
+    if (area.min[0] == begin && area.max[0] == split) {
+      return 0;
+    }
+    return area.min[0] == split && area.max[0] == end ? std::optional(1) : std::nullopt;
+  };
+  const auto first = arc_half(a), second = arc_half(b);
+  if (!first || !second || !closed_sweep_profile(*supports[0], *sweeps[0], {begin, split, end}, work)) {
+    return {};
+  }
+  detail::SplinePlaneFaceCuts result;
+  if (first == second) {
+    for (int side = 0; side < 2; ++side) {
+      const int other = 1 - side;
+      const auto &stations = sweeps[other]->interval;
+      const auto [low, high] = std::minmax(stations[0], stations[1]);
+      for (int station = 0; station < 2; ++station) {
+        const double height = sweeps[side]->interval[station];
+        const Id rim = trims[side].borders[rectangles[side]->sides[1][station].front()].edge.id;
+        if (height < low || height > high) {
+          continue;
+        }
+        if (height == low || height == high) {
+          if (trims[other].borders[rectangles[other]->sides[1][height == stations[1]].front()].edge.id != rim) {
+            return {};
+          }
+          continue;
+        }
+        const Id receiving_face = faces[other]->id;
+        auto pair = plane_cache->pairs.lower_bound({receiving_face, 0});
+        bool found = false;
+        for (; pair != plane_cache->pairs.end() && pair->first[0] == receiving_face && !found; ++pair) {
+          work.visit();
+          for (const IntersectionCurve &cut : pair->second.section.cuts) {
+            work.visit();
+            if (cut.source_edge == rim) {
+              const Edge &original = *edge(source, rim);
+              found = std::minmax(cut.start, cut.end) == std::minmax(original.start, original.end);
+              if (found) {
+                break;
+              }
+            }
+          }
+        }
+        if (!found) {
+          return {};
+        }
+      }
+    }
+    return result;
+  }
+  // The two half charts share only their endpoint rails. Reconcile each
+  // end of the finite overlap on the original straight edges.
+  for (int side = 0; side < 2; ++side) {
+    for (int rail = 0; rail < 2; ++rail) {
+      const TrimBorder &from = trims[side].borders[rectangles[side]->sides[0][rail].front()];
+      const TrimBorder &to = trims[1 - side].borders[rectangles[1 - side]->sides[0][1 - rail].front()];
+      if (from.spatial.kind != CurveKind::Line || to.spatial.kind != CurveKind::Line) {
+        return {};
+      }
+      for (int tip = 0; tip < 2; ++tip) {
+        work.visit();
+        const Id original = from.edge.vertices[tip];
+        const Vec3 p = vertex(source, original)->position;
+        const int axis = sweeps[side]->world_axis;
+        const auto &stations = sweeps[1 - side]->interval;
+        const auto [low, high] = std::minmax(stations[0], stations[1]);
+        if (p[axis] < low || p[axis] > high || from.edge.id == to.edge.id) {
+          continue;
+        }
+        const auto hit = detail::exact_line_point_parameter(to.spatial, to.edge, p, tolerance);
+        if (!hit || result.events.size() == options.max_events) {
+          return {};
+        }
+        result.events.push_back({Id(result.events.size() + 1), p,
+                                 {{from.edge.id, end_parameter(from.edge, tip)},
+                                  {to.edge.id, hit->parameter, hit->rounded}}, original});
+      }
     }
   }
   return result;
@@ -13094,6 +15563,697 @@ bool shared_perpendicular_spline_rims(const Model &source,
     }
   }
   return true;
+}
+
+using RulingProfiles = std::array<std::array<Curve, 2>, 2>;
+using RulingParameters = std::array<std::array<double, 2>, 2>;
+
+std::optional<std::array<double, 2>> ruling_height_parameter(const Curve &profile,
+                                                            int axis,
+                                                            double height,
+                                                            ClipWork &work)
+{
+  const auto &curve = *profile.spline;
+  const double first = curve.poles.front()[axis], last = curve.poles.back()[axis];
+  double low = curve.knots.front(), high = curve.knots.back();
+  if (height == first) {
+    return std::array{low, low};
+  }
+  if (height == last) {
+    return std::array{high, high};
+  }
+  if (!(std::min(first, last) < height && height < std::max(first, last))) {
+    return {};
+  }
+  for (int i = 0; i < 64 && std::nextafter(low, high) < high; ++i) {
+    const double middle = std::midpoint(low, high);
+    const auto sign = chart_coordinate_side(profile, middle, axis, height, work);
+    if (!sign) {
+      return {};
+    }
+    if (*sign == 0) {
+      return std::array{middle, middle};
+    }
+    if ((*sign < 0) == (first < last)) {
+      low = middle;
+    }
+    else {
+      high = middle;
+    }
+  }
+  return std::array{low, high};
+}
+
+struct PerpendicularRulingEnd {
+  RulingParameters u;
+  SurfaceBounds point;
+};
+
+/** At each common height a monotone profile fixes one U on each support.
+ * Perpendicular rulings then intersect only when both fixed coordinates fit
+ * between the other surface's two boundary profiles. Prove one closed
+ * overlap interval bounded by a support limit and a transverse crossing. */
+std::optional<std::array<PerpendicularRulingEnd, 2>> perpendicular_ruling_contact_ends(
+    const RulingProfiles &profiles, const std::array<int, 2> &axis, ClipWork &work)
+{
+  const int height_axis = 3 - axis[0] - axis[1];
+  std::array<double, 2> heights{-INFINITY, INFINITY};
+  std::array<bool, 2> row_increases;
+  for (int side = 0; side < 2; ++side) {
+    const auto &row = profiles[side][0].spline->poles;
+    const auto height = [=](Vec3 p) { return p[height_axis]; };
+    work.visit(row.size());
+    const double first = height(row.front()), last = height(row.back());
+    if (first == last ||
+        !(first < last ? std::ranges::is_sorted(row, std::less{}, height) :
+                         std::ranges::is_sorted(row, std::greater{}, height)))
+    {
+      return {};
+    }
+    heights[0] = std::max(heights[0], std::min(first, last));
+    heights[1] = std::min(heights[1], std::max(first, last));
+    row_increases[side] = row.front()[axis[side]] < profiles[side][1].spline->poles.front()[axis[side]];
+  }
+  if (!(heights[0] < heights[1])) {
+    return {};
+  }
+  const auto project = [&](const Curve &profile, int coordinate) {
+    RationalBSplineCurve projected = *profile.spline;
+    work.visit(projected.poles.size());
+    for (Vec3 &pole : projected.poles) {
+      pole = {pole[coordinate], pole[height_axis], 0};
+    }
+    return *bspline_curve(std::move(projected));
+  };
+  int crossing_side = -1, crossing_row = -1;
+  PerpendicularRulingEnd crossing;
+  for (int side = 0; side < 2; ++side) {
+    const int other = 1 - side;
+    const Curve fixed = project(profiles[side][0], axis[other]);
+    const auto &knots = fixed.spline->knots;
+    for (int row = 0; row < 2; ++row) {
+      const Curve limit = project(profiles[other][row], axis[other]);
+      const auto &limit_knots = limit.spline->knots;
+      const Surface lifted = detail::lift_projected_spline_rim(limit);
+      const SurfaceDomain chart{{limit_knots.front(), 0}, {limit_knots.back(), 1}};
+      const auto hits = bound_curve_surface_roots(
+          fixed, {knots.front(), knots.back()}, {lifted, chart}, work.predicates);
+      if (!hits || hits->size() > 1 || (crossing_side != -1 && !hits->empty())) {
+        return {};
+      }
+      if (hits->empty()) {
+        continue;
+      }
+      auto root = hits->front();
+      for (int i = 0; i < 8; ++i) {
+        work.visit();
+        const auto refined = bound_curve_surface_root(fixed, root.parameter, {lifted, root.chart});
+        if (!refined) {
+          break;
+        }
+        root = *refined;
+      }
+      crossing_side = side;
+      crossing_row = row;
+      crossing.u[side] = root.parameter;
+      crossing.u[other] = {root.chart.min[0], root.chart.max[0]};
+      const auto point = bound_trim_curve(profiles[other][row], root.chart.min[0], root.chart.max[0], work);
+      if (!point || !(heights[0] < point->min[height_axis] && point->max[height_axis] < heights[1])) {
+        return {};
+      }
+      crossing.point = *point;
+    }
+  }
+  if (crossing_side == -1) {
+    return {};
+  }
+
+  std::optional<PerpendicularRulingEnd> retained;
+  bool excluded = false;
+  for (const double height : heights) {
+    PerpendicularRulingEnd limit;
+    std::array<std::array<SurfaceBounds, 2>, 2> bounds;
+    for (int side = 0; side < 2; ++side) {
+      const auto u = ruling_height_parameter(profiles[side][0], height_axis, height, work);
+      if (!u) {
+        return {};
+      }
+      limit.u[side] = *u;
+      for (int row = 0; row < 2; ++row) {
+        const auto box = bound_trim_curve(profiles[side][row], (*u)[0], (*u)[1], work);
+        if (!box) {
+          return {};
+        }
+        bounds[side][row] = *box;
+      }
+      const int coordinate = axis[1 - side];
+      limit.point.min[coordinate] = bounds[side][0].min[coordinate];
+      limit.point.max[coordinate] = bounds[side][0].max[coordinate];
+    }
+    limit.point.min[height_axis] = limit.point.max[height_axis] = height;
+    bool inside = true, crosses_limit = false;
+    for (int side = 0; side < 2; ++side) {
+      const int other = 1 - side, coordinate = axis[other];
+      const auto &fixed = bounds[side][0];
+      for (int row = 0; row < 2; ++row) {
+        const auto &boundary = bounds[other][row];
+        const bool lower = row == (row_increases[other] ? 0 : 1);
+        inside &= lower ? boundary.max[coordinate] < fixed.min[coordinate] :
+                          fixed.max[coordinate] < boundary.min[coordinate];
+        if (side == crossing_side && row == crossing_row) {
+          crosses_limit = lower ? fixed.max[coordinate] < boundary.min[coordinate] :
+                                  boundary.max[coordinate] < fixed.min[coordinate];
+        }
+      }
+    }
+    if (inside) {
+      retained = limit;
+    }
+    excluded |= crosses_limit;
+  }
+  if (!retained || !excluded) {
+    return {};
+  }
+  return std::array{*retained, crossing};
+}
+
+bool saved_ruling_map_covers_contact(const Curve &map,
+                                      const Edge &rim,
+                                      std::array<std::array<double, 2>, 2> parameters,
+                                      ClipWork &work)
+{
+  const double first = evaluate(map, rim.start).x, last = evaluate(map, rim.end).x;
+  if (first == last) {
+    return false;
+  }
+  const bool increasing = (first < last) == (rim.start < rim.end);
+  if (map.kind == CurveKind::BSpline && map.spline) {
+    const auto &poles = map.spline->poles;
+    work.visit(poles.size());
+    const auto coordinate = [](Vec3 p) { return p.x; };
+    if (!(increasing ? std::ranges::is_sorted(poles, std::less{}, coordinate) :
+                       std::ranges::is_sorted(poles, std::greater{}, coordinate)))
+    {
+      return false;
+    }
+  }
+  else if (map.kind != CurveKind::Line) {
+    return false;
+  }
+  for (int end = 0; end < 2; ++end) {
+    const double value = end == 0 ? first : last;
+    const auto &[low, high] = parameters[end];
+    const double roundoff = 1024 * std::numeric_limits<double>::epsilon() *
+                            std::max({1., std::abs(low), std::abs(high)});
+    const double distance = std::min(uv_tolerance / 16, roundoff);
+    if (std::max((long double)value - low, (long double)high - value) > distance) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<detail::SplinePlaneFaceCuts> publish_saved_ruling_rim(
+    const Model &source,
+    const std::array<const Face *, 2> &faces,
+    const std::array<const Surface *, 2> &supports,
+    const std::array<SurfaceDomain, 2> &charts,
+    const FaceTrim &target,
+    int owner,
+    const TrimBorder &rim,
+    const SavedSplineCoedge &previous,
+    double tolerance,
+    ClipWork &work)
+{
+  const int receiver = 1 - owner;
+  std::array<const Curve *, 2> maps;
+  maps[owner] = rim.original->parameter_curve.get();
+  maps[receiver] = previous.use->parameter_curve.get();
+  for (int side = 0; side < 2; ++side) {
+    const Curve &map = *maps[side];
+    if (!detail::spline_trim_in_chart(map, rim.edge, charts[side])) {
+      return {};
+    }
+    const auto fit = check_parameter_curve(rim.spatial, map, *supports[side], rim.edge,
+                                           tolerance / 4, nullptr, nullptr,
+                                           std::min(size_t(8192), work.predicates));
+    work.visit(fit.visited);
+    if (fit.status != ParameterCurveStatus::Verified) {
+      return {};
+    }
+  }
+  const Curve &map = *maps[receiver];
+  const Vec3 uv = evaluate(map, std::midpoint(rim.edge.start, rim.edge.end));
+  const auto where = target.classifier.classify({uv.x, uv.y}, uv_tolerance, work.predicates);
+  work.visit(where.visited);
+  if (where.status != UVArrangementStatus::Success || !where.inside ||
+      !std::ranges::all_of(target.borders, [&](const TrimBorder &border) {
+        work.visit();
+        return border.edge.id != rim.edge.id &&
+               (detail::fitted_uv_interiors_separate(
+                    map, rim.edge, border.map, border.edge, work.predicates, true) ||
+                spline_arcs_clear_at_shared_vertex(
+                    rim.edge, map, border.edge, border.map, 4 * uv_tolerance, work,
+                    [&](Id, double parameter) { return evaluate(map, parameter); }));
+      }))
+  {
+    return {};
+  }
+  detail::SplinePlaneFaceCuts result;
+  for (int end = 0; end < 2; ++end) {
+    const Id id = rim.edge.vertices[end];
+    IntersectionEvent event{Id(end + 1), vertex(source, id)->position,
+                            {{rim.edge.id, end_parameter(rim.edge, end)}}, id};
+    for (const TrimBorder &border : target.borders) {
+      work.visit();
+      for (int other_end = 0; other_end < 2; ++other_end) {
+        if (border.edge.vertices[other_end] == id) {
+          event.attachments.push_back({border.edge.id, end_parameter(border.edge, other_end)});
+        }
+      }
+    }
+    result.events.push_back(std::move(event));
+  }
+  result.cuts.push_back(
+      {1, rim.spatial, rim.edge.start, rim.edge.end, 1, 2,
+       {{faces[owner]->id, rim.original->reversed, rim.original->parameter_curve, tolerance, true},
+        {previous.face, previous.use->reversed, previous.use->parameter_curve, tolerance, true},
+        {faces[receiver]->id, false, previous.use->parameter_curve, tolerance, false}},
+       rim.edge.id});
+  return result;
+}
+
+Curve ruling_boundary_profile(const RationalBSplineSurface &spline, int row, ClipWork &work)
+{
+  const size_t first = row * spline.u_count, last = first + spline.u_count;
+  work.visit(spline.u_count);
+  return *bspline_curve(
+      {spline.u_degree, spline.u_knots,
+       {spline.poles.begin() + first, spline.poles.begin() + last},
+       {spline.weights.begin() + first, spline.weights.begin() + last}});
+}
+
+std::optional<detail::SplinePlaneFaceCuts> collect_saved_perpendicular_ruling_rim(
+    const Model &source,
+    const std::array<const Face *, 2> &faces,
+    const std::array<const Surface *, 2> &supports,
+    const std::array<SurfaceDomain, 2> &charts,
+    const BoundaryPlaneOptions &options,
+    size_t max_cuts,
+    ClipWork &work)
+{
+  const auto first_axis = detail::axis_aligned_spline_ruling(*supports[0]);
+  const auto second_axis = detail::axis_aligned_spline_ruling(*supports[1]);
+  if (!first_axis || !second_axis || *first_axis == *second_axis || !max_cuts || options.max_events < 2) {
+    return {};
+  }
+  const double tolerance = options.tolerance.distance;
+  size_t edges_left = options.max_edges;
+  const std::array trims{
+      prepare_trim(source, *faces[0], *supports[0], &charts[0], edges_left, tolerance, work),
+      prepare_trim(source, *faces[1], *supports[1], &charts[1], edges_left, tolerance, work)};
+  std::optional<std::array<PerpendicularRulingEnd, 2>> endpoints;
+  for (int owner = 0; owner < 2; ++owner) {
+    const int receiver = 1 - owner;
+    for (const TrimBorder &rim : trims[owner].borders) {
+      work.visit();
+      if (!rim.spatial.spline || !rim.original->parameter_curve) {
+        continue;
+      }
+      const auto previous = find_adjacent_spline_coedge(
+          source, rim.edge.id, *supports[receiver], {faces[0]->id, faces[1]->id}, work);
+      if (!previous) {
+        continue;
+      }
+      if (!endpoints) {
+        RulingProfiles profiles;
+        for (int side = 0; side < 2; ++side) {
+          const auto &patch = *supports[side]->spline;
+          for (int row = 0; row < 2; ++row) {
+            profiles[side][row] = ruling_boundary_profile(patch, row, work);
+          }
+        }
+        endpoints = perpendicular_ruling_contact_ends(profiles, {*first_axis, *second_axis}, work);
+        if (!endpoints) {
+          return {};
+        }
+      }
+
+      std::array tips{(*endpoints)[0], (*endpoints)[1]};
+      const auto near = [&](const PerpendicularRulingEnd &tip, int end) {
+        const Vec3 position = vertex(source, rim.edge.vertices[end])->position;
+        const double roundoff = 1024 * std::numeric_limits<double>::epsilon() *
+                                std::max(1., length(position));
+        return bounds_near_vertex(tip.point, position, std::min(tolerance / 16, roundoff));
+      };
+      if (!near(tips[0], 0)) {
+        std::swap(tips[0], tips[1]);
+      }
+      if (!near(tips[0], 0) || !near(tips[1], 1)) {
+        continue;
+      }
+      std::array<const Curve *, 2> maps;
+      maps[owner] = rim.original->parameter_curve.get();
+      maps[receiver] = previous->use->parameter_curve.get();
+      if (!saved_ruling_map_covers_contact(
+              *maps[owner], rim.edge, {tips[0].u[owner], tips[1].u[owner]}, work) ||
+          !saved_ruling_map_covers_contact(
+              *maps[receiver], rim.edge, {tips[0].u[receiver], tips[1].u[receiver]}, work))
+      {
+        continue;
+      }
+      if (auto saved = publish_saved_ruling_rim(
+              source, faces, supports, charts, trims[receiver], owner, rim, *previous, tolerance, work))
+      {
+        return saved;
+      }
+    }
+  }
+  return {};
+}
+
+std::optional<std::array<double, 2>> parallel_ruling_overlap(
+    const Surface &owner,
+    SurfaceDomain owner_strip,
+    const Surface &receiver,
+    SurfaceDomain receiver_strip,
+    int axis,
+    ClipWork &work)
+{
+  work.visit(receiver.spline->poles.size());
+  const auto extent = bound_surface(*receiver.spline, receiver_strip);
+  if (!extent) {
+    return {};
+  }
+  std::array<SurfaceBounds, 2> rows;
+  for (int row = 0; row < 2; ++row) {
+    const auto profile = ruling_boundary_profile(*owner.spline, row, work);
+    const auto bounds = bound_trim_curve(profile, owner_strip.min[0], owner_strip.max[0], work);
+    if (!bounds) {
+      return {};
+    }
+    rows[row] = *bounds;
+  }
+  std::array range{owner_strip.min[1], owner_strip.max[1]};
+  const auto clip = [&](double first, double last, double limit, bool minimum) {
+    if (first == last) {
+      return minimum ? first >= limit : first <= limit;
+    }
+    work.visit(3);
+    auto numerator = detail::exact::product_sum({{limit}, {-first}});
+    auto denominator = detail::exact::product_sum({{last}, {-first}});
+    const auto t = numerator && denominator ? detail::exact::rounded_ratio(*numerator, *denominator) :
+                                               std::nullopt;
+    if (!t) {
+      return false;
+    }
+    if (minimum == (first < last)) {
+      range[0] = std::max(range[0], std::nextafter(*t, -INFINITY));
+    }
+    else {
+      range[1] = std::min(range[1], std::nextafter(*t, INFINITY));
+    }
+    return range[0] < range[1];
+  };
+  // At each U in the root enclosure the ruling is affine in V. The two
+  // row bounds give upper and lower affine bounds on its axis coordinate.
+  if (!clip(rows[0].max[axis], rows[1].max[axis], extent->min[axis], true) ||
+      !clip(rows[0].min[axis], rows[1].min[axis], extent->max[axis], false))
+  {
+    return {};
+  }
+  return range;
+}
+
+/** Any extra part of the line would have to enter the owner trim between a
+ * retained endpoint and a limit of the receiving support. Clear every trim
+ * border across the whole projected root strip before testing those tails. */
+bool saved_parallel_rim_limits_owner(const Model &source,
+                                     const Surface &owner,
+                                     const FaceTrim &trim,
+                                     const TrimBorder &rim,
+                                     SurfaceDomain strip,
+                                     const std::array<double, 2> &line_range,
+                                     int axis,
+                                     double tolerance,
+                                     ClipWork &work)
+{
+  const auto &edge = rim.edge;
+  const std::array v{evaluate(rim.map, edge.start).y, evaluate(rim.map, edge.end).y};
+  if (v[0] == v[1]) {
+    return false;
+  }
+  if (rim.map.kind == CurveKind::BSpline && rim.map.spline) {
+    const auto &poles = rim.map.spline->poles;
+    const bool increasing = (v[0] < v[1]) == (edge.start < edge.end);
+    work.visit(poles.size());
+    if (!(increasing ? std::ranges::is_sorted(poles, std::less{}, &Vec3::y) :
+                       std::ranges::is_sorted(poles, std::greater{}, &Vec3::y)))
+    {
+      return false;
+    }
+  }
+  else if (rim.map.kind != CurveKind::Line) {
+    return false;
+  }
+  const std::array positions{vertex(source, edge.vertices[0])->position,
+                             vertex(source, edge.vertices[1])->position};
+  for (int end = 0; end < 2; ++end) {
+    const SurfaceDomain box{
+        {strip.min[0], std::max(strip.min[1], std::nextafter(v[end], -INFINITY))},
+        {strip.max[0], std::min(strip.max[1], std::nextafter(v[end], INFINITY))}};
+    work.visit(owner.spline->poles.size());
+    const auto point = bound_surface(*owner.spline, box);
+    if (!point || !bounds_near_vertex(*point, positions[end], tolerance / 16)) {
+      return false;
+    }
+  }
+  double width = 0;
+  for (size_t i = 0; i < owner.spline->u_count; ++i) {
+    work.visit();
+    const auto &poles = owner.spline->poles;
+    const double delta = std::abs(poles[i + owner.spline->u_count][axis] - poles[i][axis]);
+    width = std::max(width, std::nextafter(delta, INFINITY));
+  }
+  const double pad = std::min(uv_tolerance / 8, (tolerance / 32) / width);
+  const auto [first, last] = std::minmax(v[0], v[1]);
+  if (!(pad > 0) || first < line_range[0] - pad || last > line_range[1] + pad) {
+    return false;
+  }
+  const auto &poles = owner.spline->poles;
+  const bool increasing = poles[owner.spline->u_count][axis] > poles.front()[axis];
+  std::array<bool, 2> axis_tip;
+  for (int end = 0; end < 2; ++end) {
+    axis_tip[end] = true;
+    for (int direction : {-1, 1}) {
+      const double sample = v[end] + direction * pad;
+      if (sample < line_range[0] || sample > line_range[1]) {
+        continue;
+      }
+      const SurfaceDomain band{{strip.min[0], std::nextafter(sample, -INFINITY)},
+                               {strip.max[0], std::nextafter(sample, INFINITY)}};
+      work.visit(poles.size());
+      const auto bounds = bound_surface(*owner.spline, band);
+      const double position = positions[end][axis];
+      const bool on_high_side = (direction == 1) == increasing;
+      axis_tip[end] &= bounds && (on_high_side ? position < bounds->min[axis] :
+                                                bounds->max[axis] < position);
+    }
+  }
+  for (const TrimBorder &border : trim.borders) {
+    work.visit();
+    if (border.edge.id == edge.id) {
+      continue;
+    }
+    const auto shares = [&](int end) {
+      return std::ranges::find(border.edge.vertices, edge.vertices[end]) != border.edge.vertices.end();
+    };
+    // A border in a transverse plane can only meet the ruling at one
+    // world coordinate. The known endpoint band encloses that crossing.
+    const auto in_endpoint_plane = [&](int end) {
+      if (!axis_tip[end] || !shares(end)) {
+        return false;
+      }
+      const double position = positions[end][axis];
+      const Curve &curve = border.spatial;
+      if (curve.kind == CurveKind::Line) {
+        return curve.origin[axis] == position && curve.u[axis] == 0;
+      }
+      return curve.spline && std::ranges::all_of(curve.spline->poles, [&](Vec3 point) {
+        work.visit();
+        return point[axis] == position;
+      });
+    };
+    if (in_endpoint_plane(0) || in_endpoint_plane(1)) {
+      continue;
+    }
+    const auto clears = [&](const auto &self, double low, double high, int depth) -> bool {
+      const auto box = bound_trim_curve(border.map, low, high, work);
+      if (!box) {
+        return false;
+      }
+      if (box->max.x < strip.min[0] || strip.max[0] < box->min.x ||
+          box->max.y < line_range[0] || line_range[1] < box->min.y)
+      {
+        return true;
+      }
+      for (int end = 0; end < 2; ++end) {
+        if (shares(end) && box->min.y >= v[end] - pad && box->max.y <= v[end] + pad &&
+            curve_interval_near_vertex(border.spatial, low, high, positions[end], tolerance, work))
+        {
+          return true;
+        }
+      }
+      const double middle = std::midpoint(low, high);
+      return depth > 0 && (shares(0) || shares(1)) && low < middle && middle < high &&
+             self(self, low, middle, depth - 1) && self(self, middle, high, depth - 1);
+    };
+    const auto [low, high] = std::minmax(border.edge.start, border.edge.end);
+    if (!clears(clears, low, high, 64)) {
+      return false;
+    }
+  }
+  for (const auto gap : {std::array{line_range[0], std::min(first - pad, line_range[1])},
+                         std::array{std::max(last + pad, line_range[0]), line_range[1]}})
+  {
+    if (gap[0] < gap[1]) {
+      const double middle = std::midpoint(gap[0], gap[1]);
+      const auto state = trim.classifier.classify_enclosure(
+          {strip.min[0], std::nextafter(middle, -INFINITY)},
+          {strip.max[0], std::nextafter(middle, INFINITY)}, work.predicates);
+      work.visit(state.visited);
+      if (state.status != UVArrangementStatus::Success || state.inside) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+std::optional<detail::SplinePlaneFaceCuts> collect_saved_parallel_ruling_rim(
+    const Model &source,
+    const std::array<const Face *, 2> &faces,
+    const std::array<const Surface *, 2> &supports,
+    const std::array<SurfaceDomain, 2> &charts,
+    const BoundaryPlaneOptions &options,
+    size_t max_cuts,
+    ClipWork &work)
+{
+  const auto axis = detail::axis_aligned_spline_ruling(*supports[0]);
+  if (!axis || axis != detail::axis_aligned_spline_ruling(*supports[1]) ||
+      !max_cuts || options.max_events < 2)
+  {
+    return {};
+  }
+  const double tolerance = options.tolerance.distance;
+  size_t edges_left = options.max_edges;
+  const std::array trims{
+      prepare_trim(source, *faces[0], *supports[0], &charts[0], edges_left, tolerance, work),
+      prepare_trim(source, *faces[1], *supports[1], &charts[1], edges_left, tolerance, work)};
+  const std::array coordinates{(*axis + 1) % 3, (*axis + 2) % 3};
+  std::optional<SurfaceBounds> projection;
+  auto strips = charts;
+  for (int owner = 0; owner < 2; ++owner) {
+    const int receiver = 1 - owner;
+    for (const TrimBorder &rim : trims[owner].borders) {
+      work.visit();
+      if (!rim.spatial.spline || !rim.original->parameter_curve) {
+        continue;
+      }
+      const Vec3 first_tip = vertex(source, rim.edge.vertices[0])->position;
+      const Vec3 second_tip = vertex(source, rim.edge.vertices[1])->position;
+      if (std::ranges::any_of(coordinates, [&](int coordinate) {
+            return std::abs(first_tip[coordinate] - second_tip[coordinate]) > tolerance / 16;
+          }))
+      {
+        continue;
+      }
+      const auto previous = find_adjacent_spline_coedge(
+          source, rim.edge.id, *supports[receiver], {faces[0]->id, faces[1]->id}, work);
+      if (!previous) {
+        continue;
+      }
+      if (!projection) {
+        const auto project = [&](const Surface &support) {
+          auto profile = *ruling_boundary_profile(*support.spline, 0, work).spline;
+          for (Vec3 &pole : profile.poles) {
+            pole = {pole[coordinates[0]], pole[coordinates[1]], 0};
+          }
+          return *bspline_curve(std::move(profile));
+        };
+        const Curve first = project(*supports[0]), second = project(*supports[1]);
+        const Surface lifted = detail::lift_projected_spline_rim(second);
+        const auto interval = std::array{first.spline->knots.front(), first.spline->knots.back()};
+        const auto hits = bound_curve_surface_roots(
+            first, interval,
+            {lifted, {{second.spline->knots.front(), 0}, {second.spline->knots.back(), 1}}},
+            work.predicates);
+        if (!hits || hits->size() != 1) {
+          return {};
+        }
+        auto root = hits->front();
+        for (int i = 0; i < 8; ++i) {
+          work.visit();
+          const auto refined = bound_curve_surface_root(first, root.parameter, {lifted, root.chart});
+          if (!refined) {
+            break;
+          }
+          root = *refined;
+        }
+        strips[0].min[0] = root.parameter[0];
+        strips[0].max[0] = root.parameter[1];
+        strips[1].min[0] = root.chart.min[0];
+        strips[1].max[0] = root.chart.max[0];
+        for (int side = 0; side < 2; ++side) {
+          if (charts[side].min[0] > strips[side].min[0] ||
+              !(strips[side].min[0] < strips[side].max[0]) ||
+              strips[side].max[0] > charts[side].max[0])
+          {
+            return {};
+          }
+        }
+        projection = bound_trim_curve(first, root.parameter[0], root.parameter[1], work);
+        if (!projection) {
+          return {};
+        }
+      }
+      const auto near_line = [&](Vec3 min, Vec3 max) {
+        for (int i = 0; i < 2; ++i) {
+          const int coordinate = coordinates[i];
+          if (std::max((long double)max[coordinate] - projection->min[i],
+                       (long double)projection->max[i] - min[coordinate]) > tolerance / 32)
+          {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (!std::ranges::all_of(rim.spatial.spline->poles, [&](Vec3 point) {
+            work.visit();
+            return near_line(point, point);
+          }))
+      {
+        const auto bounds = bound_trim_curve(rim.spatial, rim.edge.start, rim.edge.end, work);
+        if (!bounds || !near_line(bounds->min, bounds->max)) {
+          continue;
+        }
+      }
+      const auto range = parallel_ruling_overlap(
+          *supports[owner], strips[owner], *supports[receiver], strips[receiver], *axis, work);
+      if (!range || !saved_parallel_rim_limits_owner(
+                        source, *supports[owner], trims[owner], rim, strips[owner], *range,
+                        *axis, tolerance, work))
+      {
+        continue;
+      }
+      if (auto saved = publish_saved_ruling_rim(
+              source, faces, supports, charts, trims[receiver], owner, rim, *previous, tolerance, work))
+      {
+        return saved;
+      }
+    }
+  }
+  return {};
 }
 
 std::optional<detail::SplinePlaneFaceCuts> collect_crossing_spline_sweeps(
@@ -14507,9 +17667,13 @@ detail::SplinePlaneFaceCuts detail::collect_spline_spline_face_cuts(
     ClipWork proof{0, 0, allowance};
     std::optional<SplinePlaneFaceCuts> known;
     try {
-      known = collect_coincident_spline_sweep_rims(
-          source, faces, supports, charts, options,
-          max_verification_visits - sections.verification_visits, max_cuts, proof);
+      known = collect_closed_spline_sweep_contacts(
+          source, faces, supports, charts, options, plane_cache, proof);
+      if (!known) {
+        known = collect_coincident_spline_sweep_rims(
+            source, faces, supports, charts, options,
+            max_verification_visits - sections.verification_visits, max_cuts, proof);
+      }
       if (!known && shared_perpendicular_spline_rims(source, faces, supports, charts, options, proof)) {
         known.emplace();
       }
@@ -14522,6 +17686,14 @@ detail::SplinePlaneFaceCuts detail::collect_spline_spline_face_cuts(
         known = collect_variable_spline_sweep_rim(
             source, faces, supports, charts, options,
             max_verification_visits - sections.verification_visits, max_cuts, proof);
+      }
+      if (!known && !same_chart) {
+        known = collect_saved_perpendicular_ruling_rim(
+            source, faces, supports, charts, options, max_cuts, proof);
+      }
+      if (!known && !same_chart) {
+        known = collect_saved_parallel_ruling_rim(
+            source, faces, supports, charts, options, max_cuts, proof);
       }
       if (!known &&
           (spline_patches_need_no_boundary_cuts(source, faces, supports, tolerance, proof.predicates) ||

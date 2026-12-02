@@ -7,19 +7,301 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 
 #include "MEM_guardedalloc.h"
 
 #include "BLI_disjoint_set.hh"
 #include "BLI_listbase.h"
+#include "BLI_math_boolean.hh"
 
 #include "BKE_nurbs_geometry.hh"
 #include "BKE_nurbs_selection.hh"
+#include "SOL_unify.hh"
+#include "exact_predicates.hh"
+#include "nurbs_solid_geometry.hh"
+#include "spline_sweep.hh"
 
 namespace blender::bke::nurbs {
+
+static Map<int64_t, int64_t> patch_representatives(const Span<int64_t> ids,
+                                                   const Span<std::pair<int, int>> joins)
+{
+  DisjointSet<int> patches(ids.size());
+  for (const auto &[a, b] : joins) {
+    patches.join(a, b);
+  }
+  Vector<int64_t> first(ids.size(), std::numeric_limits<int64_t>::max());
+  for (const int i : ids.index_range()) {
+    auto &representative = first[patches.find_root(i)];
+    representative = std::min(representative, ids[i]);
+  }
+  Map<int64_t, int64_t> result;
+  for (const int i : ids.index_range()) {
+    result.add_new(ids[i], first[patches.find_root(i)]);
+  }
+  return result;
+}
+
+/** Collinearity on every coordinate projection, with the station strictly inside the run. */
+static bool straight_station(const double3 first, const double3 center, const double3 last)
+{
+  bool between = false;
+  for (int i = 0; i < 3; i++) {
+    const int j = (i + 1) % 3;
+    between |= std::min(first[i], last[i]) < center[i] && center[i] < std::max(first[i], last[i]);
+    if (orient2d({first[i], first[j]}, {center[i], center[j]}, {last[i], last[j]}) != 0) {
+      return false;
+    }
+  }
+  return between;
+}
+
+/** Accept a generated strip join only when both supports extend the same conic in opposite
+ * axial directions, using the full profile row as their shared trim. */
+static bool same_swept_bevel(const NurbsSurfaceGeometry &a,
+                             const NurbsSurfaceGeometry &b,
+                             const NurbsCurveGeometry &a_trim,
+                             const NurbsCurveGeometry &b_trim)
+{
+  const auto boundary = [](const NurbsSurfaceGeometry &surface,
+                           const NurbsCurveGeometry &trim) -> std::optional<std::pair<int, bool>> {
+    if (surface.order_u != 3 || surface.points_u != 3 || surface.order_v != 2 ||
+        surface.points_v != 2 || surface.knots_u_num != 6 || surface.knots_v_num != 4 ||
+        trim.order != 2 || trim.points_num != 2 || trim.points[0].weight <= 0 ||
+        trim.points[0].weight != trim.points[1].weight)
+    {
+      return std::nullopt;
+    }
+    const double u0 = surface.knots_u[0], u1 = surface.knots_u[5];
+    const double v0 = surface.knots_v[0], v1 = surface.knots_v[3];
+    const double first = trim.points[0].position[0], last = trim.points[1].position[0];
+    const double v = trim.points[0].position[1];
+    if (surface.knots_u[1] != u0 || surface.knots_u[2] != u0 || surface.knots_u[3] != u1 ||
+        surface.knots_u[4] != u1 || surface.knots_v[1] != v0 || surface.knots_v[2] != v1 ||
+        v != trim.points[1].position[1] || (v != v0 && v != v1) || std::min(first, last) != u0 ||
+        std::max(first, last) != u1)
+    {
+      return std::nullopt;
+    }
+    return std::pair{v == v0 ? 0 : 3, first > last};
+  };
+  const auto a_row = boundary(a, a_trim), b_row = boundary(b, b_trim);
+  if (!a_row || !b_row) {
+    return false;
+  }
+  const auto [a_start, a_reverse] = *a_row;
+  const auto [b_start, b_reverse] = *b_row;
+  const double3 center(a.points[a_start + (a_reverse ? 2 : 0)].position);
+  const double3 first(a.points[3 - a_start + (a_reverse ? 2 : 0)].position);
+  const double3 last(b.points[3 - b_start + (b_reverse ? 2 : 0)].position);
+  if (!straight_station(first, center, last)) {
+    return false;
+  }
+  bool regular = false;
+  for (int i = 0; i < 3; i++) {
+    const int ai = a_reverse ? 2 - i : i, bi = b_reverse ? 2 - i : i;
+    const auto &ap = a.points[a_start + ai], &bp = b.points[b_start + bi];
+    const auto &aq = a.points[3 - a_start + ai], &bq = b.points[3 - b_start + bi];
+    if (ap.weight <= 0 || ap.weight != bp.weight || ap.weight != aq.weight ||
+        ap.weight != bq.weight || double3(ap.position) != double3(bp.position))
+    {
+      return false;
+    }
+    for (int axis = 0; axis < 3; axis++) {
+      using solid::detail::exact::product_sum_sign;
+      if (product_sum_sign(
+              {{aq.position[axis]}, {-ap.position[axis]}, {-first[axis]}, {center[axis]}}) != 0 ||
+          product_sum_sign(
+              {{bq.position[axis]}, {-bp.position[axis]}, {-last[axis]}, {center[axis]}}) != 0)
+      {
+        return false;
+      }
+      const int other = (axis + 1) % 3;
+      regular |= orient2d({first[axis], first[other]},
+                          {center[axis], center[other]},
+                          {ap.position[axis], ap.position[other]}) != 0;
+    }
+  }
+  return regular;
+}
+
+FacePatchGroups face_patch_groups(const NurbsGeometry &geometry, const TopologyIndex &index)
+{
+  FacePatchGroups groups;
+  Map<int64_t, const NurbsSurfaceGeometry *> supports;
+  Map<int64_t, const NurbsCurveGeometry *> trims;
+  Map<int64_t, std::optional<solid::Surface>> surfaces;
+  Map<int64_t, int> slots;
+  Vector<int64_t> faces;
+  Vector<std::pair<int, int>> joins;
+  const auto support = [&](const int64_t id) -> const NurbsSurfaceGeometry & {
+    if (supports.is_empty()) {
+      for (const NurbsSurfaceGeometry &surface : geometry.surfaces) {
+        supports.add_new(surface.id, &surface);
+      }
+    }
+    return *supports.lookup(id);
+  };
+  const auto native_support = [&](const int64_t id) -> std::optional<solid::Surface> {
+    return surfaces.lookup_or_add_cb(id, [&]() -> std::optional<solid::Surface> {
+      try {
+        return detail::solid_surface(support(id));
+      }
+      catch (const std::runtime_error &) {
+        return std::nullopt;
+      }
+    });
+  };
+  const auto trim = [&](const int64_t id) -> const NurbsCurveGeometry & {
+    if (trims.is_empty()) {
+      for (const NurbsCurveGeometry &curve : geometry.curves) {
+        if (curve.dimension == 2) {
+          trims.add_new(curve.id, &curve);
+        }
+      }
+    }
+    return *trims.lookup(id);
+  };
+  const auto slot = [&](const int64_t id) {
+    return slots.lookup_or_add_cb(id, [&]() { return int(faces.append_and_get_index(id)); });
+  };
+  for (const NurbsTopologyEdge &edge : geometry.edges) {
+    const auto uses = index.uses_for_edge(edge.id);
+    if (uses.size() != 2 || uses[0].face_id == uses[1].face_id) {
+      continue;
+    }
+    const int flag = uses[0].use->flag & uses[1].use->flag;
+    if (!(flag & (NURBS_EDGE_USE_BOOLEAN_PATCH_SEAM | NURBS_EDGE_USE_BOOLEAN_BEVEL_SEAM))) {
+      continue;
+    }
+    const auto &a = *index.face(uses[0].face_id);
+    const auto &b = *index.face(uses[1].face_id);
+    if (a.material_index != b.material_index ||
+        a.orientation * (uses[0].use->reversed ? -1 : 1) ==
+            b.orientation * (uses[1].use->reversed ? -1 : 1))
+    {
+      continue;
+    }
+    if (flag & NURBS_EDGE_USE_BOOLEAN_BEVEL_SEAM) {
+      if (same_swept_bevel(support(a.surface_id),
+                           support(b.surface_id),
+                           trim(uses[0].use->pcurve_id),
+                           trim(uses[1].use->pcurve_id)))
+      {
+        joins.append({slot(a.id), slot(b.id)});
+        groups.seams.add(edge.id);
+      }
+      continue;
+    }
+    const auto sa = native_support(a.surface_id), sb = native_support(b.surface_id);
+    if (!sa || !sb) {
+      continue;
+    }
+    const bool planar = solid::boolean_same_planar_support(*sa, *sb) &&
+                        dot(cross(sa->u, sa->v) * a.orientation,
+                            cross(sb->u, sb->v) * b.orientation) > 0;
+    const bool swept = sa->kind == solid::SurfaceKind::BSpline &&
+                       sb->kind == solid::SurfaceKind::BSpline && a.orientation == b.orientation &&
+                       solid::detail::same_spline_sweep_station(
+                           *sa, detail::solid_curve(trim(uses[0].use->pcurve_id)),
+                           *sb, detail::solid_curve(trim(uses[1].use->pcurve_id)));
+    if (planar || swept) {
+      joins.append({slot(a.id), slot(b.id)});
+      groups.seams.add(edge.id);
+    }
+  }
+  groups.representative = patch_representatives(faces, joins);
+  return groups;
+}
+
+EdgePatchGroups edge_patch_groups(const NurbsGeometry &geometry,
+                                  const TopologyIndex &index,
+                                  const FacePatchGroups &faces)
+{
+  EdgePatchGroups groups;
+  if (faces.seams.is_empty()) {
+    return groups;
+  }
+  Map<int64_t, const NurbsCurveGeometry *> curves;
+  for (const NurbsCurveGeometry &curve : geometry.curves) {
+    curves.add_new(curve.id, &curve);
+  }
+  Set<int64_t> candidates;
+  for (const int64_t id : faces.seams) {
+    candidates.add_multiple(Span(index.edge(id)->vertex_ids, 2));
+  }
+  Map<int64_t, int> slots;
+  Vector<int64_t> edges;
+  Vector<std::pair<int, int>> joins;
+  const auto slot = [&](const int64_t id) {
+    return slots.lookup_or_add_cb(id, [&]() { return int(edges.append_and_get_index(id)); });
+  };
+  const auto sides = [&](const int64_t edge) -> std::array<int64_t, 2> {
+    const auto uses = index.uses_for_edge(edge);
+    if (uses.size() != 2) {
+      return {};
+    }
+    auto pair = std::array{faces.face_id(uses[0].face_id), faces.face_id(uses[1].face_id)};
+    std::ranges::sort(pair);
+    return pair[0] != pair[1] ? pair : std::array<int64_t, 2>{};
+  };
+  for (const int64_t vertex : candidates) {
+    Vector<int64_t, 2> boundaries;
+    for (const int64_t edge : index.edges_for_vertex(vertex)) {
+      if (!faces.seams.contains(edge)) {
+        boundaries.append(edge);
+      }
+    }
+    if (boundaries.is_empty()) {
+      groups.interior_vertices.add(vertex);
+    }
+    if (boundaries.size() != 2) {
+      continue;
+    }
+    const auto pair = sides(boundaries[0]);
+    if (!pair[0] || pair != sides(boundaries[1])) {
+      continue;
+    }
+    const auto endpoint = [&](const int64_t id) -> std::optional<double3> {
+      const auto &edge = *index.edge(id);
+      const auto &curve = *curves.lookup(edge.curve_id);
+      if (curve.order != 2 || curve.points_num != 2 || curve.knots_num != 4 ||
+          curve.points[0].weight <= 0 || curve.points[0].weight != curve.points[1].weight ||
+          curve.knots[0] != edge.parameter_range[0] || curve.knots[1] != edge.parameter_range[0] ||
+          curve.knots[2] != edge.parameter_range[1] || curve.knots[3] != edge.parameter_range[1] ||
+          double3(curve.points[0].position) !=
+              double3(index.vertex(edge.vertex_ids[0])->position) ||
+          double3(curve.points[1].position) != double3(index.vertex(edge.vertex_ids[1])->position))
+      {
+        return std::nullopt;
+      }
+      return double3(
+          index.vertex(edge.vertex_ids[edge.vertex_ids[0] == vertex ? 1 : 0])->position);
+    };
+    const auto first = endpoint(boundaries[0]), last = endpoint(boundaries[1]);
+    if (!first || !last) {
+      continue;
+    }
+    if (straight_station(*first, double3(index.vertex(vertex)->position), *last)) {
+      groups.junctions.add(vertex);
+      joins.append({slot(boundaries[0]), slot(boundaries[1])});
+    }
+  }
+  groups.representative = patch_representatives(edges, joins);
+  for (const auto item : groups.representative.items()) {
+    for (const int64_t vertex : index.edge(item.key)->vertex_ids) {
+      if (!groups.junctions.contains(vertex)) {
+        groups.endpoints.lookup_or_add_default(item.value).append(vertex);
+      }
+    }
+  }
+  return groups;
+}
 
 bool control_point_selection_validate(const NurbsGeometry &geometry,
                                       const SelectionState &selection,
@@ -332,6 +614,37 @@ std::optional<SelectionState> selection_flush(const NurbsGeometry &geometry,
   };
   const bool vertex_mode = flag_is_set(mode, SelectionMode::Vertex);
   const bool edge_mode = flag_is_set(mode, SelectionMode::Edge);
+  const auto face_groups = face_patch_groups(geometry, *index);
+  const auto edge_groups = vertex_mode || edge_mode ?
+                               edge_patch_groups(geometry, *index, face_groups) :
+                               EdgePatchGroups{};
+  if (!vertex_mode && !edge_mode && !result.faces.is_empty()) {
+    Set<int64_t> selected_groups;
+    for (const int64_t id : result.faces) {
+      selected_groups.add(face_groups.face_id(id));
+    }
+    for (const auto item : face_groups.representative.items()) {
+      if (selected_groups.contains(item.value)) {
+        result.faces.add(item.key);
+      }
+    }
+  }
+  if (edge_mode && !vertex_mode) {
+    for (const int64_t id : face_groups.seams) {
+      result.edges.remove(id);
+    }
+    Set<int64_t> selected_groups;
+    for (const auto item : edge_groups.representative.items()) {
+      if (result.edges.contains(item.key)) {
+        selected_groups.add(item.value);
+      }
+    }
+    for (const auto item : edge_groups.representative.items()) {
+      if (selected_groups.contains(item.value)) {
+        result.edges.add(item.key);
+      }
+    }
+  }
   if (!vertex_mode) {
     /* Deselect first, then restore the selected closure. A shared component is selected when
      * any selected incident component requires it, independently of storage traversal order. */
@@ -355,26 +668,44 @@ std::optional<SelectionState> selection_flush(const NurbsGeometry &geometry,
     }
   }
   if (vertex_mode) {
+    for (const int64_t id : edge_groups.interior_vertices) {
+      result.vertices.remove(id);
+    }
+    for (const int64_t id : edge_groups.junctions) {
+      result.vertices.remove(id);
+    }
     for (const NurbsTopologyEdge &edge : geometry.edges) {
-      if (result.vertices.contains(edge.vertex_ids[0]) &&
-          result.vertices.contains(edge.vertex_ids[1]))
-      {
+      const auto *ends = edge_groups.endpoints.lookup_ptr(edge_groups.edge_id(edge.id));
+      const bool selected = ends ? ends->size() == 2 && result.vertices.contains((*ends)[0]) &&
+                                       result.vertices.contains((*ends)[1]) :
+                                   result.vertices.contains(edge.vertex_ids[0]) &&
+                                       result.vertices.contains(edge.vertex_ids[1]);
+      if (selected && !face_groups.seams.contains(edge.id)) {
         result.edges.add(edge.id);
       }
       else {
         result.edges.remove(edge.id);
       }
     }
+    for (const auto item : edge_groups.representative.items()) {
+      if (result.edges.contains(item.key)) {
+        set_edge(*index->edge(item.key), true);
+      }
+    }
   }
   if (vertex_mode || edge_mode) {
+    Set<int64_t> incomplete;
     for (const NurbsTopologyFace &face : geometry.faces) {
-      bool selected = true;
       for (const NurbsTopologyLoop &loop : face.loops) {
         for (const NurbsTopologyEdgeUse &use : loop.edge_uses) {
-          selected &= result.edges.contains(use.edge_id);
+          if (!face_groups.seams.contains(use.edge_id) && !result.edges.contains(use.edge_id)) {
+            incomplete.add(face_groups.face_id(face.id));
+          }
         }
       }
-      if (selected) {
+    }
+    for (const NurbsTopologyFace &face : geometry.faces) {
+      if (!incomplete.contains(face_groups.face_id(face.id))) {
         result.faces.add(face.id);
       }
       else {
@@ -509,6 +840,31 @@ std::optional<SelectionState> selection_apply(const NurbsGeometry &geometry,
   {
     return std::nullopt;
   }
+  const auto faces = face_patch_groups(geometry, *index);
+  const auto edges = selection.mode == SelectionMode::Face ?
+                         EdgePatchGroups{} :
+                         edge_patch_groups(geometry, *index, faces);
+  const auto visible = [&](const ElementRef element) {
+    return element.domain == ElementDomain::Vertex ? !edges.hidden_vertex(element.id) :
+           element.domain == ElementDomain::Edge   ? !faces.seams.contains(element.id) :
+                                                     true;
+  };
+  const auto element_id = [&](const ElementRef element) {
+    return element.domain == ElementDomain::Face ? faces.face_id(element.id) :
+           element.domain == ElementDomain::Edge ? edges.edge_id(element.id) :
+                                                   element.id;
+  };
+  Set<int64_t> selected_groups;
+  for (const auto item : faces.representative.items()) {
+    if (selection.faces.contains(item.key)) {
+      selected_groups.add(item.value);
+    }
+  }
+  for (const auto item : edges.representative.items()) {
+    if (selection.edges.contains(item.key)) {
+      selected_groups.add(item.value);
+    }
+  }
   Set<int64_t> unique_hits;
   for (const ElementRef element : hits) {
     if (!element_exists(*index, element) ||
@@ -516,7 +872,9 @@ std::optional<SelectionState> selection_apply(const NurbsGeometry &geometry,
     {
       return fail("NURBS selection hit has an unknown identity or inactive component domain");
     }
-    unique_hits.add(element.id);
+    if (visible(element)) {
+      unique_hits.add(element_id(element));
+    }
   }
   if (active && (!element_exists(*index, *active) ||
                  !flag_is_set(selection.mode, domain_mode(active->domain))))
@@ -549,8 +907,12 @@ std::optional<SelectionState> selection_apply(const NurbsGeometry &geometry,
     }
   };
   auto apply = [&](const ElementRef element) {
-    const bool hit = unique_hits.contains(element.id);
-    const bool selected = selection_contains(selection, element);
+    if (!visible(element)) {
+      return;
+    }
+    const int64_t id = element_id(element);
+    const bool hit = unique_hits.contains(id);
+    const bool selected = selected_groups.contains(id) || selection_contains(selection, element);
     bool value;
     switch (action) {
       case SelectionAction::Set:

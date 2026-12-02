@@ -1378,11 +1378,20 @@ std::optional<SurfacePreview> refresh_surface_preview(
 Map<int64_t, double3> face_display_centers(const NurbsGeometry &source,
                                            const SurfacePreview &preview)
 {
+  return face_display_centers(source, preview, {});
+}
+
+Map<int64_t, double3> face_display_centers(const NurbsGeometry &source,
+                                          const SurfacePreview &preview,
+                                          const FacePatchGroups &groups)
+{
   Vector<ElementRef> faces;
   for (const NurbsTopologyFace &face : source.faces) {
-    faces.append({ElementDomain::Face, face.id});
+    if (face.id == groups.face_id(face.id)) {
+      faces.append({ElementDomain::Face, face.id});
+    }
   }
-  const auto centers = element_centers(source, faces);
+  auto centers = element_centers(source, faces);
   Map<int64_t, double3> result;
   if (!centers) {
     return result;
@@ -1395,8 +1404,30 @@ Map<int64_t, double3> face_display_centers(const NurbsGeometry &source,
     closest.append(std::numeric_limits<double>::infinity());
     on_face.append(false);
   }
+  if (!groups.representative.is_empty()) {
+    Map<int64_t, std::pair<double3, double>> area_centers;
+    for (const auto &triangle : preview.triangles) {
+      const auto *face = groups.representative.lookup_ptr(triangle.face_id);
+      if (!face) {
+        continue;
+      }
+      const double3 a = preview.position(triangle.points.x);
+      const double3 b = preview.position(triangle.points.y);
+      const double3 c = preview.position(triangle.points.z);
+      const double area = math::length(math::cross(b - a, c - a));
+      if (area > 0 && std::isfinite(area)) {
+        auto &[sum, total] = area_centers.lookup_or_add(*face, {double3(0), 0});
+        sum += (a / 3 + b / 3 + c / 3) * area;
+        total += area;
+      }
+    }
+    for (const auto item : area_centers.items()) {
+      (*centers)[face_indices.lookup(item.key)] = item.value.first / item.value.second;
+    }
+  }
   for (const auto &triangle : preview.triangles) {
-    const int i = face_indices.lookup(triangle.face_id);
+    const int64_t face = groups.face_id(triangle.face_id);
+    const int i = face_indices.lookup(face);
     if (on_face[i]) {
       continue;
     }
@@ -1418,7 +1449,7 @@ Map<int64_t, double3> face_display_centers(const NurbsGeometry &source,
       const double u = math::dot(math::cross(ap, ac), normal) / normal_squared;
       const double v = math::dot(math::cross(ab, ap), normal) / normal_squared;
       if (u >= -slack && v >= -slack && u + v <= 1 + slack) {
-        result.add_overwrite(triangle.face_id, center);
+        result.add_overwrite(face, center);
         on_face[i] = true;
         continue;
       }
@@ -1427,7 +1458,7 @@ Map<int64_t, double3> face_display_centers(const NurbsGeometry &source,
     const double distance = math::length_squared(candidate - center);
     if (distance < closest[i]) {
       closest[i] = distance;
-      result.add_overwrite(triangle.face_id, candidate);
+      result.add_overwrite(face, candidate);
     }
   }
   return result;

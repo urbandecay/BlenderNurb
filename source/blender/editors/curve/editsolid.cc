@@ -1320,7 +1320,10 @@ bool Session::apply(bContext *C,
   next.display_samples = std::move(samples);
   if (try_append && source_.validation) {
     next.validation = solid::ValidatedModel::create_appended(next.model, *source_.validation);
-    if (next.validation && source_.display_samples) {
+    if (!next.validation) {
+      next.display_samples.reset();
+    }
+    else if (!next.display_samples && source_.display_samples) {
       if (auto appended = solid::tessellate_appended(
               *source_.model, *next.model, *source_.display_samples))
       {
@@ -1463,7 +1466,7 @@ bool Session::can_preview_affine(const solid::Affine &m) const
          std::isfinite(m.translation.y) && std::isfinite(m.translation.z);
 }
 
-static void affine_display_update(bContext *C, Mesh &mesh)
+static void affine_display_update(bContext *C, Mesh &mesh, const bool update_normals = true)
 {
   /* Reuse evaluated geometry only when it directly shares this BMesh and
    * no modifier, dependent geometry or render engine needs geometry evaluation. */
@@ -1492,7 +1495,9 @@ static void affine_display_update(bContext *C, Mesh &mesh)
   if (eligible) {
     if (mesh.runtime->edit_mesh->looptris.is_empty())
       BKE_editmesh_looptris_calc(mesh.runtime->edit_mesh.get());
-    EDBM_mesh_normals_update(mesh.runtime->edit_mesh.get());
+    if (update_normals) {
+      EDBM_mesh_normals_update(mesh.runtime->edit_mesh.get());
+    }
     mesh.tag_positions_changed();
     evaluated->tag_positions_changed();
     BKE_mesh_wrapper_tag_positions_changed(evaluated);
@@ -1512,8 +1517,8 @@ static void affine_display_update(bContext *C, Mesh &mesh)
     return;
   }
   EDBMUpdate_Params update{};
-  update.calc_looptris = true;
-  update.calc_normals = true;
+  update.calc_looptris = update_normals || mesh.runtime->edit_mesh->looptris.is_empty();
+  update.calc_normals = update_normals;
   update.is_destructive = false;
   EDBM_update(&mesh, &update);
   DEG_id_tag_update(&mesh.id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
@@ -1529,8 +1534,11 @@ bool Session::preview_affine(bContext *C, const solid::Affine &m, std::string *e
   BMesh *bm = mesh.runtime->edit_mesh->bm;
   const int normal_offset = CustomData_get_offset_named(
       &bm->ldata, CD_PROP_FLOAT3, "custom_normal");
+  const bool update_normals = !rigid_selection_ || display_matrix_.columns != solid::Affine{}.columns ||
+                              m.columns != solid::Affine{}.columns;
 
-  BM_mesh_elem_table_ensure(bm, BM_VERT | BM_FACE);
+  BM_mesh_elem_table_ensure(bm, display_positions_.empty() || update_normals ? BM_VERT | BM_FACE :
+                                                                            BM_VERT);
   if (display_positions_.empty()) {
     if (source_.selection.vertices.size() != source_.model->vertices.size()) {
       BM_mesh_elem_index_ensure(bm, BM_VERT);
@@ -1576,7 +1584,9 @@ bool Session::preview_affine(bContext *C, const solid::Affine &m, std::string *e
       const float *p = BM_vert_at_index(bm, i)->co;
       display_positions_.push_back({p[0], p[1], p[2]});
     }
-    for (int i = 0; normal_offset >= 0 && i < bm->totface; ++i) {
+  }
+  if (update_normals && normal_offset >= 0 && display_normals_.empty()) {
+    for (int i = 0; i < bm->totface; ++i) {
       BMFace *f = BM_face_at_index(bm, i);
       BMLoop *loop = BM_FACE_FIRST_LOOP(f);
       do {
@@ -1586,7 +1596,7 @@ bool Session::preview_affine(bContext *C, const solid::Affine &m, std::string *e
     }
   }
   if (display_positions_.size() != bm->totvert ||
-      (normal_offset >= 0 && display_normals_.size() != bm->totloop))
+      (update_normals && normal_offset >= 0 && display_normals_.size() != bm->totloop))
     return false;
   if (extrusion_cap_translation_) {
     const bool analytic = bke::solid_host::display_uses_analytic_normals(mesh);
@@ -1665,7 +1675,7 @@ bool Session::preview_affine(bContext *C, const solid::Affine &m, std::string *e
     copy_v3_v3(BM_vert_at_index(bm, i)->co, float3(p.x, p.y, p.z));
   }
   size_t index = 0;
-  for (int i = 0; normal_offset >= 0 && i < bm->totface; ++i) {
+  for (int i = 0; update_normals && normal_offset >= 0 && i < bm->totface; ++i) {
     BMFace *f = BM_face_at_index(bm, i);
     bool deformed = false;
     if (!rigid_selection_) {
@@ -1696,7 +1706,7 @@ bool Session::preview_affine(bContext *C, const solid::Affine &m, std::string *e
   display_matrix_ = m;
   display_preview_ = true;
   display_restored_ = false;
-  affine_display_update(C, mesh);
+  affine_display_update(C, mesh, update_normals);
   if (std::getenv("BLENDER_SOLID_PROFILE"))
     fprintf(stderr,
             "%s update_ms=%.3f\n",
@@ -1706,14 +1716,91 @@ bool Session::preview_affine(bContext *C, const solid::Affine &m, std::string *e
   return true;
 }
 
+/** Carry the double-precision display samples and analytic normals through a rigid edit so
+ * subsequent edits can reuse the sampling. */
+static std::shared_ptr<const solid::DisplayMesh> rigid_display_samples(
+    const bke::solid_host::Snapshot &source,
+    const solid::Model &transformed,
+    const solid::Affine &matrix)
+{
+  if (!source.display_samples) {
+    return {};
+  }
+  auto display = std::make_shared<solid::DisplayMesh>(*source.display_samples);
+  const bool all = source.selection.vertices.size() == source.model->vertices.size();
+  std::vector<bool> moved(display->positions.size(), all);
+  const std::unordered_set<solid::Id> vertices(source.selection.vertices.begin(),
+                                               source.selection.vertices.end());
+  const std::unordered_set<solid::Id> edges(source.selection.edges.begin(),
+                                            source.selection.edges.end());
+  const std::unordered_set<solid::Id> faces(source.selection.faces.begin(),
+                                            source.selection.faces.end());
+  if (!all) {
+    for (size_t i = 0; i < display->positions.size(); ++i) {
+      moved[i] = vertices.contains(display->vertex_source[i]);
+    }
+    for (size_t i = 0; i < display->edges.size(); ++i) {
+      if (edges.contains(display->edge_source[i])) {
+        const auto [a, b] = display->edges[i];
+        moved[a] = moved[b] = true;
+      }
+    }
+  }
+  const auto &[a, b, c] = matrix.columns;
+  const double det = solid::dot(a, solid::cross(b, c));
+  const auto na = solid::cross(b, c) / det, nb = solid::cross(c, a) / det,
+             nc = solid::cross(a, b) / det;
+  for (size_t i = 0; i < display->polygons.size(); ++i) {
+    if (all || faces.contains(display->face_source[i])) {
+      for (const int point : display->polygons[i]) {
+        moved[point] = true;
+      }
+      if (matrix.columns != solid::Affine{}.columns) {
+        for (auto &normal : display->corner_normals[i]) {
+          const auto n = na * normal.x + nb * normal.y + nc * normal.z;
+          const double size = solid::length(n);
+          if (size > 0) {
+            normal = n / size;
+          }
+        }
+      }
+    }
+  }
+  const solid::IdIndex<solid::Vertex> target_vertices(transformed.vertices);
+  for (size_t i = 0; i < display->positions.size(); ++i) {
+    if (const solid::Id id = display->vertex_source[i]) {
+      display->positions[i] = target_vertices.at(id)->position;
+    }
+    else if (moved[i]) {
+      const auto p = display->positions[i];
+      display->positions[i] = a * p.x + b * p.y + c * p.z + matrix.translation;
+    }
+  }
+  return display;
+}
+
 bool Session::commit_affine(bContext *C, std::string *error)
 {
   if (!display_preview_)
     return true;
-  const solid::detail::ScopedParameterCurveProofs parameter_proofs;
+  solid::detail::ScopedParameterCurveProofs parameter_proofs;
+  if (rigid_selection_) {
+    parameter_proofs.enable_parallel_spline_validation();
+  }
+  if (source_.validation && source_.validation->matches(source_.model)) {
+    parameter_proofs.reuse_verified_spline_trims(*source_.validation);
+  }
   const auto start = std::chrono::steady_clock::now();
-  auto result = solid::transform_selected(
-      *source_.model, source_.selection, display_matrix_, error);
+  const bool translate_components = rigid_selection_ && source_.validation &&
+                                    !source_.validation->spline_trim_bounds().empty() &&
+                                    !source_.model->affine_source &&
+                                    source_.selection.vertices.size() < source_.model->vertices.size() &&
+                                    display_matrix_.columns == solid::Affine{}.columns &&
+                                    display_matrix_.translation != solid::Vec3{};
+  auto result = translate_components ?
+                    solid::translate_validated_spline_components(
+                        *source_.validation, source_.selection, display_matrix_.translation, error) :
+                    solid::transform_selected(*source_.model, source_.selection, display_matrix_, error);
   if (!result)
     return false;
   if (!rigid_selection_) {
@@ -1731,6 +1818,7 @@ bool Session::commit_affine(bContext *C, std::string *error)
   bke::solid_host::Snapshot next{std::make_shared<const solid::Model>(std::move(result->model)),
                                  std::move(result->selection),
                                  revision_};
+  next.display_samples = rigid_display_samples(source_, *next.model, display_matrix_);
   Mesh &mesh = *id_cast<Mesh *>(object_->data);
   if (!bke::solid_host::publish(mesh, std::move(next), revision_, error))
     return false;
@@ -1915,8 +2003,12 @@ static std::optional<solid::Profile> prepare(const ed::solid_editor::Session &se
       return {};
     }
   }
+  solid::detail::ScopedParameterCurveProofs parameter_proofs;
+  if (source.validation && source.validation->matches(source.model)) {
+    parameter_proofs.reuse_verified_spline_trims(*source.validation);
+  }
   return solid::prepare_profile(
-      *session.source().model, session.source().selection, &error, allow_boundary_cap);
+      *source.model, source.selection, &error, allow_boundary_cap);
 }
 
 static solid::Selection selection_for_face(const solid::Model &model,
@@ -2430,7 +2522,8 @@ static void update(bContext *C, wmOperator *op)
       else {
         if (!data.region_extrusion)
           data.region_extrusion = solid::PreparedFaceRegionExtrusion::create(
-              source.model, source.selection, &data.error);
+              source.model, source.selection, &data.error,
+              source.validation ? &*source.validation : nullptr);
         if (data.region_extrusion)
           region_extrusion = data.region_extrusion->preview(
               data.offset, bke::solid_host::display_uses_analytic_normals(mesh), &data.error);
@@ -2861,15 +2954,232 @@ static wmOperatorStatus extrude_modal(bContext *C, wmOperator *op, const wmEvent
   return OPERATOR_RUNNING_MODAL;
 }
 
+/** Copy the derived BMesh when the native edit duplicates whole display components. A
+ * partial face region still goes through tessellation because its rim visibility can change. */
+static bool duplicate_edit_display(bContext *C,
+                                   ed::solid_editor::Session &session,
+                                   const solid::EditResult &result,
+                                   const solid::DuplicateIds &copied_ids)
+{
+  const auto &source = session.source();
+  Mesh &mesh = *id_cast<Mesh *>(session.object().data);
+  if (!source.validation || !mesh.runtime->edit_mesh || copied_ids.empty() ||
+      ed::solid_editor::has_appearance(mesh))
+  {
+    return false;
+  }
+  const std::unordered_map<solid::Id, solid::Id> ids(copied_ids.begin(), copied_ids.end());
+  for (const solid::Face &face : source.model->faces) {
+    const bool moving = ids.contains(face.id);
+    const auto same_incidence = [&](const std::vector<solid::Coedge> &loop) {
+      return std::ranges::all_of(loop, [&](const solid::Coedge &use) {
+        return ids.contains(use.edge) == moving;
+      });
+    };
+    if (!same_incidence(face.outer) || !std::ranges::all_of(face.holes, same_incidence) ||
+        (moving && face.group && !ids.contains(face.group)))
+    {
+      return false;
+    }
+  }
+
+  BMesh &bm = *mesh.runtime->edit_mesh->bm;
+  const int vertex_id = CustomData_get_offset_named(&bm.vdata, CD_PROP_INT32_2D, ".solid_vertex_id");
+  const int edge_id = CustomData_get_offset_named(&bm.edata, CD_PROP_INT32_2D, ".solid_edge_id");
+  const int face_id = CustomData_get_offset_named(&bm.pdata, CD_PROP_INT32_2D, ".solid_face_id");
+  const int patch_id = CustomData_get_offset_named(&bm.pdata, CD_PROP_INT32_2D, ".solid_face_patch_id");
+  const auto read_id = [](const BMElem *element, const int offset) -> solid::Id {
+    if (offset < 0) {
+      return 0;
+    }
+    const auto &value = *static_cast<const int2 *>(BM_ELEM_CD_GET_VOID_P(element, offset));
+    return uint64_t(uint32_t(value.x)) | (uint64_t(uint32_t(value.y)) << 32);
+  };
+  if (vertex_id < 0 || edge_id < 0 || face_id < 0) {
+    return false;
+  }
+
+  /* The tessellated faces also use display-only vertices and edges with no source ID. */
+  BM_mesh_elem_index_ensure(&bm, BM_VERT | BM_EDGE | BM_FACE);
+  BitVector<> copied_vertices(bm.totvert);
+  BitVector<> copied_edges(bm.totedge);
+  BitVector<> copied_faces(bm.totface);
+  Vector<BMVert *> vertices;
+  Vector<BMEdge *> edges;
+  Vector<BMFace *> faces;
+  const auto add = [](auto *element, auto &marked, auto &elements) {
+    const int index = BM_elem_index_get(element);
+    if (!marked[index]) {
+      marked[index].set();
+      elements.append(element);
+    }
+  };
+  BMIter iter;
+  BMFace *face;
+  BM_ITER_MESH (face, &iter, &bm, BM_FACES_OF_MESH) {
+    if (!ids.contains(read_id(reinterpret_cast<BMElem *>(face), patch_id >= 0 ? patch_id : face_id))) {
+      continue;
+    }
+    if (BM_elem_flag_test(face, BM_ELEM_HIDDEN) ||
+        !ids.contains(read_id(reinterpret_cast<BMElem *>(face), face_id)))
+    {
+      return false;
+    }
+    add(face, copied_faces, faces);
+    BMIter loops;
+    BMLoop *loop;
+    BM_ITER_ELEM (loop, &loops, face, BM_LOOPS_OF_FACE) {
+      add(loop->e, copied_edges, edges);
+    }
+  }
+  BMEdge *edge;
+  BM_ITER_MESH (edge, &iter, &bm, BM_EDGES_OF_MESH) {
+    if (ids.contains(read_id(reinterpret_cast<BMElem *>(edge), edge_id))) {
+      add(edge, copied_edges, edges);
+    }
+  }
+  for (BMEdge *edge : edges) {
+    if (BM_elem_flag_test(edge, BM_ELEM_HIDDEN)) {
+      return false;
+    }
+    BMIter radial;
+    BMFace *adjacent;
+    BM_ITER_ELEM (adjacent, &radial, edge, BM_FACES_OF_EDGE) {
+      if (!copied_faces[BM_elem_index_get(adjacent)]) {
+        return false;
+      }
+    }
+    add(edge->v1, copied_vertices, vertices);
+    add(edge->v2, copied_vertices, vertices);
+  }
+  BMVert *vertex;
+  BM_ITER_MESH (vertex, &iter, &bm, BM_VERTS_OF_MESH) {
+    if (ids.contains(read_id(reinterpret_cast<BMElem *>(vertex), vertex_id))) {
+      add(vertex, copied_vertices, vertices);
+    }
+  }
+  for (BMVert *vertex : vertices) {
+    if (BM_elem_flag_test(vertex, BM_ELEM_HIDDEN)) {
+      return false;
+    }
+    BMIter disk;
+    BMEdge *adjacent;
+    BM_ITER_ELEM (adjacent, &disk, vertex, BM_EDGES_OF_VERT) {
+      if (!copied_edges[BM_elem_index_get(adjacent)]) {
+        return false;
+      }
+    }
+  }
+  if (vertices.is_empty()) {
+    return false;
+  }
+
+  bke::solid_host::Snapshot next{std::make_shared<const solid::Model>(result.model),
+                                 result.selection,
+                                 source.revision};
+  next.validation = solid::ValidatedModel::create_appended(next.model, *source.validation);
+  if (!next.validation) {
+    return false;
+  }
+  BM_mesh_duplicate_components(bm, vertices, edges, faces);
+
+  BMElem *active = nullptr;
+  bool valid = true;
+  const int active_type = next.selection.mode == SCE_SELECT_FACE ? BM_FACE :
+                          next.selection.mode == SCE_SELECT_EDGE ? BM_EDGE :
+                                                                   BM_VERT;
+  const auto remap = [&](BMElem *item, const int offset) {
+    if (const solid::Id old_id = read_id(item, offset)) {
+      const auto mapped = ids.find(old_id);
+      if (mapped == ids.end()) {
+        valid = false;
+        return solid::Id(0);
+      }
+      const solid::Id id = mapped->second;
+      auto &value = *static_cast<int2 *>(BM_ELEM_CD_GET_VOID_P(item, offset));
+      value = {int32_t(uint32_t(id)), int32_t(uint32_t(id >> 32))};
+      return id;
+    }
+    return solid::Id(0);
+  };
+  const auto remap_domain = [&](auto &elements, const int offset) {
+    for (auto *item : elements) {
+      BMElem *element = reinterpret_cast<BMElem *>(item);
+      const solid::Id id = remap(element, offset);
+      if (element->head.htype == BM_FACE) {
+        remap(element, patch_id);
+      }
+      if (id && id == next.selection.active && element->head.htype == active_type && !active) {
+        active = element;
+      }
+    }
+  };
+  remap_domain(vertices, vertex_id);
+  remap_domain(edges, edge_id);
+  remap_domain(faces, face_id);
+  if (!valid || !bke::solid_host::publish(mesh, next, source.revision, nullptr)) {
+    for (BMVert *vertex : vertices) {
+      BM_vert_kill(&bm, vertex);
+    }
+    return false;
+  }
+  BM_mesh_elem_hflag_disable_all(&bm, BM_ALL_NOLOOP, BM_ELEM_SELECT, false);
+  for (BMVert *vertex : vertices) {
+    BM_vert_select_set(&bm, vertex, true);
+  }
+  for (BMEdge *edge : edges) {
+    BM_edge_select_set_noflush(&bm, edge, true);
+  }
+  for (BMFace *face : faces) {
+    BM_face_select_set_noflush(&bm, face, true);
+  }
+  /* All three domains were set explicitly on disjoint complete components. */
+  if (active && BM_elem_flag_test(active, BM_ELEM_SELECT)) {
+    BM_select_history_store(&bm, active);
+  }
+  if (active_type == BM_FACE) {
+    BM_mesh_active_face_set(&bm, reinterpret_cast<BMFace *>(active));
+  }
+  CTX_data_scene(C)->toolsettings->selectmode = next.selection.mode;
+  EDBMUpdate_Params update{};
+  update.calc_looptris = true;
+  update.is_destructive = true;
+  EDBM_update(&mesh, &update);
+  return true;
+}
+
 static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
 {
   std::string error;
   auto session = ed::solid_editor::Session::begin(C, &error);
+  solid::detail::ScopedParameterCurveProofs parameter_proofs;
   const auto *validation = session ? session->validate_source(&error) : nullptr;
-  auto result = validation ? solid::duplicate_elements(
-                              *session->source().model, session->source().selection, &error, validation) :
-                          std::nullopt;
-  if (!result || !session->apply(C, std::move(*result), &error, false, nullptr, nullptr, nullptr, true)) {
+  if (validation) {
+    parameter_proofs.reuse_verified_spline_trims(*validation);
+  }
+  solid::DuplicateIds copied_ids;
+  auto result = validation ? solid::duplicate_elements(*session->source().model,
+                                                         session->source().selection,
+                                                         &error,
+                                                         validation,
+                                                         &copied_ids) :
+                             std::nullopt;
+  if (result && duplicate_edit_display(C, *session, *result, copied_ids)) {
+    return OPERATOR_FINISHED;
+  }
+  std::shared_ptr<const solid::DisplayMesh> samples;
+  if (result && session->source().display_samples &&
+      !ed::solid_editor::has_appearance(*id_cast<Mesh *>(session->object().data)))
+  {
+    if (auto display = solid::copy_display_components(
+            *session->source().model, *session->source().display_samples, copied_ids))
+    {
+      samples = std::make_shared<const solid::DisplayMesh>(std::move(*display));
+    }
+  }
+  if (!result || !session->apply(C, std::move(*result), &error, false, nullptr,
+                                  std::move(samples), nullptr, true))
+  {
     BKE_report(op->reports, RPT_ERROR, error.c_str());
     return OPERATOR_CANCELLED;
   }

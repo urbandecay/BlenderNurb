@@ -55,6 +55,43 @@ struct SelectionState {
   std::optional<CurveControlPointRef> active_control_point;
 };
 
+class TopologyIndex;
+
+/** Connected coplanar patches that share a Boolean-generated internal boundary. */
+struct FacePatchGroups {
+  Map<int64_t, int64_t> representative;
+  Set<int64_t> seams;
+
+  int64_t face_id(int64_t patch) const
+  {
+    return representative.lookup_default(patch, patch);
+  }
+};
+
+FacePatchGroups face_patch_groups(const NurbsGeometry &geometry, const TopologyIndex &index);
+
+/** Unbroken straight corners subdivided by internal Boolean patch boundaries. */
+struct EdgePatchGroups {
+  Map<int64_t, int64_t> representative;
+  Set<int64_t> junctions;
+  Map<int64_t, Vector<int64_t, 2>> endpoints;
+  Set<int64_t> interior_vertices;
+
+  int64_t edge_id(int64_t segment) const
+  {
+    return representative.lookup_default(segment, segment);
+  }
+
+  bool hidden_vertex(int64_t id) const
+  {
+    return junctions.contains(id) || interior_vertices.contains(id);
+  }
+};
+
+EdgePatchGroups edge_patch_groups(const NurbsGeometry &geometry,
+                                  const TopologyIndex &index,
+                                  const FacePatchGroups &faces);
+
 bool control_point_selection_validate(const NurbsGeometry &geometry,
                                       const SelectionState &selection,
                                       std::string *r_error = nullptr);

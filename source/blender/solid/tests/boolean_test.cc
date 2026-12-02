@@ -15,12 +15,12 @@ void check(bool value, const std::string &message)
     std::exit(1);
   }
 }
-Model box(Vec3 offset, double angle = 0)
+Selection append_rectangle_sketch(Model &model, double radius, Vec3 offset, double angle = 0)
 {
-  Model m;
-  Selection s;
+  Selection selection;
   Id first = 0, previous = 0;
-  Vec3 p[] = {{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}};
+  Vec3 p[] = {{-radius, -radius, 0}, {radius, -radius, 0}, {radius, radius, 0},
+              {-radius, radius, 0}};
   for (auto &v : p) {
     v = {std::cos(angle) * v.x - std::sin(angle) * v.y,
          std::sin(angle) * v.x + std::cos(angle) * v.y,
@@ -31,12 +31,20 @@ Model box(Vec3 offset, double angle = 0)
   for (int i = 0; i < 4; ++i) {
     auto c = line(p[i], p[(i + 1) % 4], &error);
     check(bool(c), error);
-    check(append_curve(m, *c, 0, 1, previous, i == 3 ? first : 0, false, &s, &error), error);
+    check(append_curve(model, *c, 0, 1, previous, i == 3 ? first : 0, false, &selection, &error),
+          error);
     if (!first)
-      first = m.edges.back().vertices[0];
-    previous = m.edges.back().vertices[1];
+      first = model.edges.back().vertices[0];
+    previous = model.edges.back().vertices[1];
   }
-  auto profile = prepare_profile(m, s, &error);
+  return selection;
+}
+Model box(Vec3 offset, double angle = 0)
+{
+  Model sketch;
+  const auto selection = append_rectangle_sketch(sketch, 1, offset, angle);
+  std::string error;
+  auto profile = prepare_profile(sketch, selection, &error);
   check(bool(profile), error);
   auto body = extrude(*profile, 2, &error);
   check(bool(body), error);
@@ -302,6 +310,93 @@ int main()
         ++edge_uses[std::minmax(polygon[i], polygon[(i + 1) % polygon.size()])];
     for (const auto &[key, count] : edge_uses)
       check(count == 2, "Hole display is not closed manifold");
+
+    Model sketch;
+    const auto outline = append_rectangle_sketch(sketch, 1, {});
+    auto ring = prepare_profile(sketch, outline, &error);
+    check(bool(ring), error);
+    const auto inner = append_rectangle_sketch(ring->model, .4, {});
+    std::vector<Coedge> inner_loop;
+    for (auto edge = inner.edges.rbegin(); edge != inner.edges.rend(); ++edge) {
+      inner_loop.push_back({*edge, true});
+    }
+    ring->model.faces.back().holes.push_back(std::move(inner_loop));
+    auto drawn = extrude(*ring, 2, &error);
+    check(bool(drawn), error);
+    std::vector<double> rim_volumes;
+    for (const Model *body : {&drawn->model, &*hole}) {
+      check(body->vertices.size() == 16 && body->edges.size() == 24 && body->faces.size() == 10,
+            "Drawn and Boolean holes must expose the same native topology");
+      Selection top;
+      for (const Face &f : body->faces) {
+        if (f.holes.empty()) {
+          continue;
+        }
+        const Edge &boundary = *edge(*body, f.outer.front().edge);
+        if (vertex(*body, boundary.vertices[0])->position.z == 2) {
+          top.faces.push_back(f.id);
+        }
+      }
+      const auto cap = prepare_profile(*body, top, &error);
+      check(bool(cap), error);
+      const auto extended = extrude(*cap, .5, &error);
+      check(bool(extended), error);
+      check(validate_body(extended->model, extended->selection.active, &error), error);
+      check(extended->model.faces.size() == 18 && std::abs(volume(extended->model) - 8.4) < 1e-9,
+            "Drawn and Boolean hole caps must extrude by the same amount");
+
+      const Face &source_cap = *face(*body, top.faces.front());
+      size_t comparison = 0;
+      for (bool full_rim : {false, true}) {
+        Selection bevel_edges;
+        bevel_edges.mode = 2;
+        for (const Coedge &use : source_cap.holes.front()) {
+          const auto &ends = edge(*body, use.edge)->vertices;
+          if (full_rim || std::ranges::all_of(ends, [&](Id id) {
+                return std::abs(vertex(*body, id)->position.y + .4) < 1e-9;
+              }))
+          {
+            bevel_edges.edges.push_back(use.edge);
+          }
+        }
+        check(bevel_edges.edges.size() == (full_rim ? 4 : 1), "Missing bevel rim selection");
+        for (double width : {.1, 2.}) {
+          const auto beveled = fillet(*body, bevel_edges, width, 3, &error);
+          check(bool(beveled), error);
+          check(validate_body(beveled->model, beveled->selection.active, &error), error);
+          const Face &updated_cap = *face(beveled->model, source_cap.id);
+          check(updated_cap.holes.size() == 1 &&
+                    std::ranges::equal(source_cap.outer,
+                                       updated_cap.outer,
+                                       {},
+                                       &Coedge::edge,
+                                       &Coedge::edge),
+                "Rim bevel must leave the outside of the cap intact");
+          const auto samples = tessellate(beveled->model, 32, &error);
+          check(bool(samples), error);
+          double displayed_volume = 0;
+          for (const auto &polygon : samples->polygons) {
+            for (size_t i = 1; i + 1 < polygon.size(); ++i) {
+              displayed_volume += dot(samples->positions[polygon[0]],
+                                      cross(samples->positions[polygon[i]],
+                                            samples->positions[polygon[i + 1]])) /
+                                  6;
+            }
+          }
+          check(displayed_volume > 0 && displayed_volume < 6.72,
+                "Rim bevel should remove material while preserving a closed solid");
+          if (body == &drawn->model) {
+            rim_volumes.push_back(displayed_volume);
+          }
+          else {
+            check(std::abs(displayed_volume - rim_volumes[comparison]) < 1e-6,
+                  "Drawn and Boolean holes must produce the same rim bevel");
+          }
+          ++comparison;
+        }
+      }
+    }
+
     Model repeated;
     auto h = append(repeated, *hole), c = append(repeated, box({.8, .4, .3}));
     auto united = boolean_bodies(repeated, h, c, BooleanOperation::Union, &error);

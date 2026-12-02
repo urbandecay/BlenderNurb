@@ -419,6 +419,26 @@ void check_shared_planar_matching(std::string &error)
     const auto same = blender::solid::detail::match_shared_planar_regions(spline,groups,1e-9,1048576);
     require(same.pairs.size() == 1 && same.pairs[0].same_sense,
             "Shared planar matching lost native spline border/projection identity");
+    auto independently_projected = spline;
+    auto &use = independently_projected.faces.back().outer.front();
+    Curve rounded_map = *use.parameter_curve;
+    auto rounded_poles = std::make_shared<RationalBSplineCurve>(*rounded_map.spline);
+    const double original_y = rounded_poles->poles[1].y;
+    rounded_poles->poles[1].y = std::nextafter(original_y, INFINITY);
+    rounded_map.spline = std::make_shared<const RationalBSplineCurve>(*rounded_poles);
+    use.parameter_curve = std::make_shared<const Curve>(rounded_map);
+    const auto rounded_match = [&]() {
+      return blender::solid::detail::match_shared_planar_regions(
+          independently_projected, groups, 1e-9, 1048576);
+    };
+    require(rounded_match().pairs.size() == 1,
+            "Independent roundoff on an exact native spline broke shared planar ownership");
+    rounded_poles->poles[1].y = original_y + 1e-12;
+    rounded_map.spline = std::move(rounded_poles);
+    use.parameter_curve = std::make_shared<const Curve>(rounded_map);
+    require(rounded_match().pairs.empty(),
+            "A spline map shifted beyond projection roundoff acquired shared planar ownership");
+
     for (auto &f : spline.faces) if (f.id == b.id) {
       Curve map = *f.outer[0].parameter_curve;
       auto payload = std::make_shared<RationalBSplineCurve>(*map.spline);

@@ -1710,6 +1710,7 @@ if(WITH_UI_TESTS)
     test_nurbs_line.extrude_delete_top_and_continue
     test_nurbs_native.boolean_with_partial_component_selection
     test_nurbs_native.boolean_on_rounded_bodies_with_shared_face
+    test_nurbs_native.boolean_coplanar_wall_editing
     test_nurbs_native.boolean_trim_sheet_workflow
     test_solid_sketch.trim_native_open_sheet
     test_solid_sketch.painted_boolean_extrusion_cancel

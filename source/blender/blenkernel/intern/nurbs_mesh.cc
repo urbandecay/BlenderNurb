@@ -17,7 +17,9 @@
 #include "BLI_disjoint_set.hh"
 #include "BLI_listbase.h"
 #include "BLI_math_boolean.hh"
+#include "BLI_math_matrix.hh"
 #include "BLI_set.hh"
+#include "BLI_task.hh"
 #include "BLI_time.h"
 
 #include "BKE_attribute.hh"
@@ -27,6 +29,7 @@
 #include "BKE_mesh_types.hh"
 #include "BKE_nurbs_debug.hh"
 #include "BKE_nurbs_mesh.hh"
+#include "BKE_nurbs_selection.hh"
 
 #include "nurbs_math.hh"
 
@@ -424,21 +427,34 @@ SurfacePreviewOptions curve_preview_options(const Curve &curve, const bool for_r
   return options;
 }
 
-struct TranslationComponents {
-  Map<int64_t, double3> vertices;
-  Map<int64_t, double3> edges;
-  Map<int64_t, double3> faces;
-  Map<int64_t, double3> curves;
-  Map<int64_t, double3> surfaces;
+/* Match the coefficients produced by the native transform, whose accumulator starts at
+ * the translation and adds one product per axis. A mismatch falls back to source evaluation. */
+static double3 transport_point(const double4x4 &transform, const double3 &source)
+{
+  double3 point = transform.location();
+  for (const int column : IndexRange(3)) {
+    for (const int row : IndexRange(3)) {
+      point[row] += transform[column][row] * source[column];
+    }
+  }
+  return point;
+}
+
+struct TransportedComponents {
+  Map<int64_t, bool> vertices;
+  Map<int64_t, bool> edges;
+  Map<int64_t, bool> faces;
+  Map<int64_t, bool> curves;
+  Map<int64_t, bool> surfaces;
 };
 
 /** Compare active source records. Each independent display surface or edge curve must be either
- * unchanged or translated as a whole; a partial control-net deformation falls back to sampling.
+ * unchanged or transformed as a whole; a partial control-net deformation falls back to sampling.
  * Unused parent supports left by refinement do not contribute to the display. */
-static bool source_matches_component_translation(const NurbsGeometry &source,
+static bool source_matches_component_transform(const NurbsGeometry &source,
                                                  const NurbsGeometry &original,
-                                                 const double3 &translation,
-                                                 TranslationComponents &r_components)
+                                                 const double4x4 &transform,
+                                                 TransportedComponents &r_components)
 {
   if (source.next_id != original.next_id || source.vertices.count() != original.vertices.count() ||
       source.edges.count() != original.edges.count() ||
@@ -448,50 +464,39 @@ static bool source_matches_component_translation(const NurbsGeometry &source,
   {
     return false;
   }
-  for (const int axis : IndexRange(3)) {
-    if (!std::isfinite(translation[axis])) {
-      return false;
-    }
-  }
-  auto positions_translation = [&](const auto positions,
-                                   const auto old_positions,
-                                   const int count,
-                                   double3 &r_component_translation) {
+  auto same_or_transformed = [&](const auto positions,
+                                 const auto old_positions,
+                                 const int count,
+                                 bool &r_moved) {
     bool unchanged = true;
-    bool translated = true;
+    bool transformed = true;
     for (const int i : IndexRange(count)) {
+      const double3 old(old_positions(i));
+      const double3 current(positions(i));
+      const double3 expected = transport_point(transform, old);
       for (const int axis : IndexRange(3)) {
-        const double current = positions(i)[axis];
-        const double previous = old_positions(i)[axis];
-        if (!std::isfinite(current) || !std::isfinite(previous)) {
+        if (!std::isfinite(current[axis]) || !std::isfinite(old[axis])) {
           return false;
         }
-        unchanged &= current == previous;
-        translated &= current == previous + translation[axis];
+        unchanged &= current[axis] == old[axis];
+        transformed &= current[axis] == expected[axis];
       }
     }
-    if (unchanged) {
-      r_component_translation = double3(0);
-      return true;
-    }
-    if (translated) {
-      r_component_translation = translation;
-      return true;
-    }
-    return false;
+    r_moved = !unchanged && transformed;
+    return unchanged || transformed;
   };
   const auto *old_vertex = static_cast<const NurbsTopologyVertex *>(original.vertices.first);
   for (const auto &vertex : source.vertices) {
-    double3 vertex_translation;
+    bool vertex_moved = false;
     if (vertex.id != old_vertex->id || vertex.tolerance < old_vertex->tolerance ||
-        !positions_translation([&](const int) { return vertex.position; },
+        !same_or_transformed([&](const int) { return vertex.position; },
                                [&](const int) { return old_vertex->position; },
                                1,
-                               vertex_translation))
+                               vertex_moved))
     {
       return false;
     }
-    r_components.vertices.add_new(vertex.id, vertex_translation);
+    r_components.vertices.add_new(vertex.id, vertex_moved);
     old_vertex = old_vertex->next;
   }
   Set<int64_t> active_curves, active_surfaces;
@@ -528,7 +533,7 @@ static bool source_matches_component_translation(const NurbsGeometry &source,
       for (const auto &use : loop.edge_uses) {
         if (use.id != old_use->id || use.edge_id != old_use->edge_id ||
             use.pcurve_id != old_use->pcurve_id || use.reversed != old_use->reversed ||
-            use.tolerance < old_use->tolerance)
+            use.flag != old_use->flag || use.tolerance < old_use->tolerance)
         {
           return false;
         }
@@ -562,12 +567,12 @@ static bool source_matches_component_translation(const NurbsGeometry &source,
       {
         return false;
       }
-      double3 curve_translation(0);
+      bool curve_moved = false;
       if (curve.dimension == 3) {
-        if (!positions_translation([&](const int i) { return curve.points[i].position; },
+        if (!same_or_transformed([&](const int i) { return curve.points[i].position; },
                                    [&](const int i) { return old_curve->points[i].position; },
                                    curve.points_num,
-                                   curve_translation))
+                                   curve_moved))
         {
           return false;
         }
@@ -580,7 +585,7 @@ static bool source_matches_component_translation(const NurbsGeometry &source,
           return false;
         }
       }
-      r_components.curves.add_new(curve.id, curve_translation);
+      r_components.curves.add_new(curve.id, curve_moved);
     }
     old_curve = old_curve->next;
   }
@@ -604,11 +609,11 @@ static bool source_matches_component_translation(const NurbsGeometry &source,
       {
         return false;
       }
-      double3 surface_translation(0);
-      if (!positions_translation([&](const int i) { return surface.points[i].position; },
+      bool surface_moved = false;
+      if (!same_or_transformed([&](const int i) { return surface.points[i].position; },
                                  [&](const int i) { return old_surface->points[i].position; },
                                  surface.points_num,
-                                 surface_translation))
+                                 surface_moved))
       {
         return false;
       }
@@ -617,7 +622,7 @@ static bool source_matches_component_translation(const NurbsGeometry &source,
           return false;
         }
       }
-      r_components.surfaces.add_new(surface.id, surface_translation);
+      r_components.surfaces.add_new(surface.id, surface_moved);
     }
     old_surface = old_surface->next;
   }
@@ -643,13 +648,13 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
                                                             double evaluation_start,
                                                             std::string *r_error);
 
-std::optional<MeshEvaluation> translate_mesh_preview(const ReadSnapshot &source,
+static std::optional<MeshEvaluation> transport_mesh_preview(const ReadSnapshot &source,
                                                      const ObjectEvaluation &previous,
                                                      const Mesh &display_mesh,
-                                                     const double3 &translation)
+                                                     const double4x4 &transform)
 {
   const double start = BLI_time_now_seconds();
-  if (!previous.result || previous.result->is_translation_preview ||
+  if (!previous.result || previous.result->is_transform_preview ||
       previous.result->undefined_normal_corners != 0 ||
       display_mesh.verts_num != previous.result->preview->points_num() ||
       display_mesh.faces_num != previous.result->mesh_to_preview_triangle.size())
@@ -657,57 +662,76 @@ std::optional<MeshEvaluation> translate_mesh_preview(const ReadSnapshot &source,
     return std::nullopt;
   }
   const auto &original = *previous.result;
-  TranslationComponents components;
-  if (!source_matches_component_translation(
-          source.geometry(), original.source.geometry(), translation, components))
+  const double3x3 linear(transform);
+  const bool translation = linear == double3x3::identity();
+  bool invertible = true;
+  const double3x3 normal_transform = translation ? linear :
+      math::transpose(math::invert(linear, invertible));
+  const auto gram = math::transpose(linear) * linear;
+  double orthogonal_error = 0;
+  for (const int i : IndexRange(3)) {
+    for (const int j : IndexRange(3)) {
+      orthogonal_error += std::abs(gram[i][j] - double(i == j));
+    }
+  }
+  if (!invertible || !(math::determinant(linear) > 0) || !(orthogonal_error < 1e-6)) {
+    return std::nullopt;
+  }
+  TransportedComponents components;
+  if (!source_matches_component_transform(
+          source.geometry(), original.source.geometry(), transform, components))
   {
     return std::nullopt;
   }
   auto preview = std::make_shared<SurfacePreview>(*original.preview);
   MeshEvaluation result{source, preview, nullptr, original.mesh_to_preview_triangle};
-  Array<double3> point_translations(preview->points_num(), double3(0));
-  Array<uint8_t> assigned(preview->points_num(), 0);
-  auto assign_translation = [&](const int point_index, const double3 &point_translation) {
-    if (point_index < 0 || point_index >= point_translations.size()) {
+  Array<int8_t> movement(preview->points_num(), -1);
+  const auto assign_movement = [&](const int point, const bool moved) {
+    if (point < 0 || point >= movement.size()) {
       return false;
     }
-    if (assigned[point_index]) {
-      return point_translations[point_index] == point_translation;
+    if (movement[point] == -1) {
+      movement[point] = int8_t(moved);
     }
-    point_translations[point_index] = point_translation;
-    assigned[point_index] = 1;
-    return true;
+    return movement[point] == int8_t(moved) ||
+           transport_point(transform, preview->position(point)) == preview->position(point);
   };
+  /* Interior points can only belong to one face. Reconcile shared boundary vertices
+   * with every incident face and curve before moving any of their samples. */
   for (const SurfacePreviewTriangle &triangle : preview->triangles) {
-    const double3 face_translation = components.faces.lookup(triangle.face_id);
+    const bool moved = components.faces.lookup(triangle.face_id);
     for (const int corner : IndexRange(3)) {
       const int point = triangle.points[corner];
-      if (!assign_translation(point, face_translation)) {
+      if (point < preview->boundary.positions.size() && !assign_movement(point, moved)) {
         return std::nullopt;
       }
     }
   }
   for (const int i : preview->boundary.positions.index_range()) {
     const int64_t vertex_id = preview->boundary.vertex_ids[i];
-    if (vertex_id != 0 && !assign_translation(i, components.vertices.lookup(vertex_id))) {
+    if (vertex_id != 0 && !assign_movement(i, components.vertices.lookup(vertex_id))) {
       return std::nullopt;
     }
   }
   for (const EvaluatedBoundaryEdge &edge : preview->boundary.edges) {
-    const double3 edge_translation = components.edges.lookup(edge.edge_id);
+    const bool moved = components.edges.lookup(edge.edge_id);
     for (const BoundarySample &sample : edge.samples) {
-      if (!assign_translation(sample.point_index, edge_translation)) {
+      if (!assign_movement(sample.point_index, moved)) {
         return std::nullopt;
       }
     }
   }
   for (const int i : preview->boundary.positions.index_range()) {
-    preview->boundary.positions[i] += point_translations[i];
+    if (movement[i] == 1) {
+      preview->boundary.positions[i] = transport_point(transform, preview->boundary.positions[i]);
+    }
   }
   for (auto &edge : preview->boundary.edges) {
-    const double3 edge_translation = components.edges.lookup(edge.edge_id);
+    const bool moved = components.edges.lookup(edge.edge_id);
     for (auto &sample : edge.samples) {
-      sample.curve_position += edge_translation;
+      if (moved) {
+        sample.curve_position = transport_point(transform, sample.curve_position);
+      }
       for (const int axis : IndexRange(3)) {
         if (!std::isfinite(sample.curve_position[axis])) {
           return std::nullopt;
@@ -716,7 +740,9 @@ std::optional<MeshEvaluation> translate_mesh_preview(const ReadSnapshot &source,
     }
   }
   for (auto &point : preview->interior) {
-    point.position += components.faces.lookup(point.face_id);
+    if (components.faces.lookup(point.face_id)) {
+      point.position = transport_point(transform, point.position);
+    }
   }
   Array<float3> positions(preview->points_num());
   for (const int i : positions.index_range()) {
@@ -735,6 +761,9 @@ std::optional<MeshEvaluation> translate_mesh_preview(const ReadSnapshot &source,
   }
   const Span<float3> old_positions = display_mesh.vert_positions();
   const auto rebuild_display = [&]() -> std::optional<MeshEvaluation> {
+    if (!translation) {
+      return std::nullopt;
+    }
     /* Coordinate rounding can weld or separate nearby samples within an edge. Keep the proved
      * source translation and rebuild just the rounded mesh connectivity. If an entire edge
      * collapses, let ordinary evaluation choose a new sample layout from the original charts. */
@@ -791,19 +820,57 @@ std::optional<MeshEvaluation> translate_mesh_preview(const ReadSnapshot &source,
   MEM_SAFE_DELETE(result.mesh->mat);
   result.mesh->totcol = 0;
   result.mesh->vert_positions_for_write().copy_from(positions);
-  result.mesh->tag_positions_changed_uniformly();
   result.corner_normals = original.corner_normals;
+  if (translation) {
+    result.mesh->tag_positions_changed_uniformly();
+  }
+  else {
+    auto writer = result.mesh->attributes_for_write().lookup_for_write_span<float3>("custom_normal");
+    if (!writer || result.corner_normals.size() != result.mesh->corners_num) {
+      return std::nullopt;
+    }
+    for (const int i : result.mesh_to_preview_triangle.index_range()) {
+      const auto &triangle = preview->triangles[result.mesh_to_preview_triangle[i]];
+      if (components.faces.lookup(triangle.face_id)) {
+        for (const int corner : IndexRange(3)) {
+          float3 &normal = result.corner_normals[3 * i + corner];
+          normal = float3(math::normalize(normal_transform * double3(normal)));
+        }
+      }
+    }
+    writer.span.copy_from(result.corner_normals);
+    writer.finish();
+    result.mesh->tag_positions_changed();
+  }
   result.skipped_degenerate_float_triangles = original.skipped_degenerate_float_triangles;
   result.skipped_repeated_point_segments = original.skipped_repeated_point_segments;
   preview->reused_faces = source.geometry().faces.count();
-  result.reused_tessellation = result.reused_normals = result.is_translation_preview = true;
+  result.reused_tessellation = result.reused_normals = result.is_transform_preview = true;
   NURBS_DEBUG_LOG(
-      "translation display preview: %.3f ms; %d points, %d triangles; "
+      "rigid display preview: %.3f ms; %d points, %d triangles; "
       "component display transported, no source sampling",
       (BLI_time_now_seconds() - start) * 1000.0,
       int(positions.size()),
       result.mesh->faces_num);
   return result;
+}
+
+std::optional<MeshEvaluation> translate_mesh_preview(const ReadSnapshot &source,
+                                                     const ObjectEvaluation &previous,
+                                                     const Mesh &display_mesh,
+                                                     const double3 &translation)
+{
+  double4x4 transform = double4x4::identity();
+  transform.location() = translation;
+  return transport_mesh_preview(source, previous, display_mesh, transform);
+}
+
+std::optional<MeshEvaluation> rotate_mesh_preview(const ReadSnapshot &source,
+                                                  const ObjectEvaluation &previous,
+                                                  const Mesh &display_mesh,
+                                                  const double4x4 &transform)
+{
+  return transport_mesh_preview(source, previous, display_mesh, transform);
 }
 
 std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
@@ -812,9 +879,9 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
                                             const ObjectEvaluation *previous)
 {
   const double evaluation_start = BLI_time_now_seconds();
-  /* A temporary translated display is never the starting point of another source edit or
+  /* A temporary transported display is never the starting point of another source edit or
    * final evaluation. Only the identical prepared candidate can hand it to the renderer. */
-  if (previous && previous->result && previous->result->is_translation_preview &&
+  if (previous && previous->result && previous->result->is_transform_preview &&
       &previous->result->source.geometry() != &source.geometry())
   {
     previous = nullptr;
@@ -839,7 +906,7 @@ std::optional<MeshEvaluation> evaluate_mesh(const ReadSnapshot &source,
     result.display_edge_sample_aliases = cached.display_edge_sample_aliases;
     result.undefined_normal_corners = cached.undefined_normal_corners;
     result.reused_tessellation = result.reused_normals = result.reused_evaluation = true;
-    result.is_translation_preview = cached.is_translation_preview;
+    result.is_transform_preview = cached.is_transform_preview;
     if (r_error) {
       r_error->clear();
     }
@@ -957,7 +1024,7 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
                         nullptr,
                         std::move(display_triangles)};
   result.reused_tessellation = reused || transported;
-  result.is_translation_preview = transported;
+  result.is_transform_preview = transported;
   result.max_float_position_deviation = max_float_position_deviation;
   result.skipped_degenerate_float_triangles = result.preview->triangles.size() -
                                               result.mesh_to_preview_triangle.size();
@@ -1152,11 +1219,23 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
     }
     if (!reuse_normals) {
       Array<int> corner_samples(mesh.corners_num);
-      for (const auto &face : source.geometry().faces) {
-        const auto *triangles = face_triangles.lookup_ptr(face.id);
-        if (!triangles) {
-          continue;
+      struct FaceNormalWork {
+        const NurbsTopologyFace *face;
+        const Vector<int> *triangles;
+        int evaluations = 0;
+        int undefined_corners = 0;
+        bool failed = false;
+        std::string error;
+      };
+      Vector<FaceNormalWork> work;
+      for (const NurbsTopologyFace &face : source.geometry().faces) {
+        if (const auto *triangles = std::as_const(face_triangles).lookup_ptr(face.id)) {
+          work.append({&face, triangles, 0, 0, false, {}});
         }
+      }
+      const auto evaluate_face = [&](FaceNormalWork &job) {
+        const NurbsTopologyFace &face = *job.face;
+        const Vector<int> *triangles = job.triangles;
         Vector<int> triangles_to_evaluate;
         triangles_to_evaluate.reserve(triangles->size());
         for (const int i : *triangles) {
@@ -1170,9 +1249,9 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
           }
         }
         if (triangles_to_evaluate.is_empty()) {
-          continue;
+          return;
         }
-        const NurbsSurfaceGeometry &surface = *surfaces.lookup(face.surface_id);
+        const NurbsSurfaceGeometry &surface = *std::as_const(surfaces).lookup(face.surface_id);
         Map<std::pair<double2, int>, int> sample_indices;
         Vector<SurfaceDifferentialSample> samples;
         for (const int i : triangles_to_evaluate) {
@@ -1205,13 +1284,13 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
             corner_samples[i * 3 + j] = sample;
           }
         }
-        /* Validate once per support and reuse U/V basis and derivative weights across its grid.
-         * This is sequential; it avoids repeating the same basis work at each UV combination. */
-        const auto differentials = evaluate_surface_differentials(surface, samples, r_error);
+        /* Validate once per support and reuse basis and derivative weights across its grid. */
+        const auto differentials = evaluate_surface_differentials(surface, samples, &job.error);
         if (!differentials) {
-          return std::nullopt;
+          job.failed = true;
+          return;
         }
-        normal_evaluations += samples.size();
+        job.evaluations = samples.size();
         Vector<std::optional<float3>> source_normals;
         source_normals.reserve(samples.size());
         for (const int sample : samples.index_range()) {
@@ -1230,10 +1309,27 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
               normals[i * 3 + j] = *normal;
             }
             else {
-              result.undefined_normal_corners++;
+              job.undefined_corners++;
             }
           }
         }
+      };
+      /* Each native face owns disjoint display corners, even along a shared edge. */
+      const int64_t grain_size = faces_num >= 8192 ? 1 : std::max<int64_t>(work.size(), 1);
+      threading::parallel_for(work.index_range(), grain_size, [&](const IndexRange range) {
+        for (const int i : range) {
+          evaluate_face(work[i]);
+        }
+      });
+      for (const FaceNormalWork &job : work) {
+        if (job.failed) {
+          if (r_error) {
+            *r_error = job.error;
+          }
+          return std::nullopt;
+        }
+        normal_evaluations += job.evaluations;
+        result.undefined_normal_corners += job.undefined_corners;
       }
     }
     auto attributes = mesh.attributes_for_write();
@@ -1314,6 +1410,25 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
       for (const int corner : IndexRange(3)) {
         if (result.preview->triangles[result.mesh_to_preview_triangle[i]].display_edges[corner]) {
           mesh.runtime->subsurf_optimal_display_edges[corner_edges[3 * i + corner]].set();
+        }
+      }
+    }
+    const auto groups = face_patch_groups(source.geometry(), *index);
+    if (!groups.seams.is_empty()) {
+      Set<int2> hidden;
+      for (const auto &edge : result.preview->boundary.edges) {
+        if (groups.seams.contains(edge.edge_id)) {
+          for (const int i : IndexRange(edge.samples.size() - 1)) {
+            const int a = display_point(edge.samples[i].point_index);
+            const int b = display_point(edge.samples[i + 1].point_index);
+            hidden.add(int2(std::min(a, b), std::max(a, b)));
+          }
+        }
+      }
+      for (const int i : mesh.edges().index_range()) {
+        const int2 edge = mesh.edges()[i];
+        if (hidden.contains(int2(std::min(edge.x, edge.y), std::max(edge.x, edge.y)))) {
+          mesh.runtime->subsurf_optimal_display_edges[i].reset();
         }
       }
     }

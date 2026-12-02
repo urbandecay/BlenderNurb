@@ -177,6 +177,17 @@ void check_simple_uv_curves()
   require(crossing_graph && !detail::fitted_uv_interiors_separate(
                                *parabola, graph_a, *crossing_graph, graph_b, work, true),
           "The narrow curved gap proof accepted an actual crossing");
+
+  Edge rounded_join = graph_b;
+  rounded_join.vertices[0] = graph_a.vertices[0];
+  work = 65536;
+  require(detail::fitted_uv_interiors_separate(
+              *parabola, graph_a, *clear_graph, rounded_join, work, true),
+          "Unequal stored evaluations at a native vertex hid a strict curved gap");
+  work = 65536;
+  require(!detail::fitted_uv_interiors_separate(
+              *parabola, graph_a, *crossing_graph, rounded_join, work, true),
+          "A rounded native vertex hid a crossing between the fitted borders");
 }
 
 void check_regular_spline_projection()
@@ -1501,6 +1512,28 @@ int main()
   require(check_parameter_curve(matching_space,outside,spline_patch,unit,1e-9).status !=
               ParameterCurveStatus::Verified,
           "A UV trim outside the chart was accepted after rounding to the boundary");
+
+  // The trim retains the original spatial curve and stores a UV map on a shorter span.
+  const Curve uncut_parabola = *bspline_curve(
+      {2, {0, 0, 0, 1, 1, 1}, {{0, 0, 0}, {.5, 0, 0}, {1, 1, 0}}, {1, 1, 1}});
+  const Curve clipped_chart = *bspline_curve(
+      {1, {.25, .25, .75, .75}, {{0, 0, 0}, {1, 0, 0}}, {1, 1}});
+  RationalBSplineSurface clipped_support{
+      2, 1, {0, 0, 0, 1, 1, 1}, {0, 0, 1, 1}, 3, 2,
+      {{.25, .0625, 0}, {.5, .1875, 0}, {.75, .5625, 0},
+       {.25, .0625, 1}, {.5, .1875, 1}, {.75, .5625, 1}},
+      {1, 1, 1, 1, 1, 1}};
+  const Edge clipped_edge{0, 0, {}, .25, .75};
+  const auto clipped = check_parameter_curve(
+      uncut_parabola, clipped_chart, *bspline_surface(clipped_support), clipped_edge,
+      1e-9, nullptr, nullptr, 1);
+  require(clipped.status == ParameterCurveStatus::Verified && clipped.visited == 1,
+          "A shorter clamped UV span did not prove the original spatial curve");
+  clipped_support.poles[1].y += .01;
+  const auto warped = check_parameter_curve(
+      uncut_parabola, clipped_chart, *bspline_surface(clipped_support), clipped_edge, 1e-9);
+  require(warped.status == ParameterCurveStatus::Mismatch,
+          "A shorter clamped UV span accepted a mismatched interior");
 
   // The same bilinear surface has different internal knots in u and v.
   RationalBSplineSurface patches{1,1,{0,0,.375,1,1},{0,0,.625,1,1},3,3,{},

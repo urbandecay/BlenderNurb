@@ -959,6 +959,20 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
     const auto &preview = *evaluation->preview;
     const auto &selection = cache.native_source->selection();
     const auto source_index = bke::nurbs::TopologyIndex::build(cache.native_source->geometry());
+    const auto groups = bke::nurbs::face_patch_groups(cache.native_source->geometry(),
+                                                      *source_index);
+    const auto edges = selection.mode == bke::nurbs::SelectionMode::Face ?
+                           bke::nurbs::EdgePatchGroups{} :
+                           bke::nurbs::edge_patch_groups(
+                               cache.native_source->geometry(), *source_index, groups);
+    const int64_t active_face = selection.active && selection.active->domain ==
+                                                        bke::nurbs::ElementDomain::Face ?
+                                    groups.face_id(selection.active->id) :
+                                    0;
+    const int64_t active_edge = selection.active && selection.active->domain ==
+                                                        bke::nurbs::ElementDomain::Edge ?
+                                    edges.edge_id(selection.active->id) :
+                                    0;
     auto control_cages = show_control_points ? bke::nurbs::curve_control_cages(
                                                    cache.native_source->geometry(), 1e-9) :
                                                std::nullopt;
@@ -988,13 +1002,9 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
           preview.position(triangle.points.y) - preview.position(triangle.points.x),
           preview.position(triangle.points.z) - preview.position(triangle.points.x));
       face_normals.lookup_or_add(triangle.face_id, double3(0)) += normal;
-      const uchar face_flag = (selection.faces.contains(triangle.face_id) ? VFLAG_FACE_SELECTED :
-                                                                            0) |
-                              (selection.active ==
-                                       bke::nurbs::ElementRef{bke::nurbs::ElementDomain::Face,
-                                                              triangle.face_id} ?
-                                   VFLAG_FACE_ACTIVE :
-                                   0);
+      const uchar face_flag =
+          (selection.faces.contains(triangle.face_id) ? VFLAG_FACE_SELECTED : 0) |
+          (groups.face_id(triangle.face_id) == active_face ? VFLAG_FACE_ACTIVE : 0);
       for (int corner = 0; corner < 3; corner++) {
         const int index = triangle.points[corner];
         if (index < boundary_normals.size()) {
@@ -1019,22 +1029,26 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
       const int64_t id = boundary.vertex_ids[i];
       flags.append(uchar4(0, vertex_flag(id), 0, 0));
       normals.append(float4(float3(boundary_normals[i]), 0));
-      if (id != 0 && flag_is_set(selection.mode, bke::nurbs::SelectionMode::Vertex)) {
+      if (id != 0 && flag_is_set(selection.mode, bke::nurbs::SelectionMode::Vertex) &&
+          !edges.hidden_vertex(id))
+      {
         points.append(i);
       }
     }
     if (flag_is_set(selection.mode, bke::nurbs::SelectionMode::Face)) {
-      const auto centers = bke::nurbs::face_display_centers(cache.native_source->geometry(),
-                                                            *evaluation->preview);
+      const auto centers = bke::nurbs::face_display_centers(
+          cache.native_source->geometry(), *evaluation->preview, groups);
       for (const NurbsTopologyFace &face : cache.native_source->geometry().faces) {
+        if (groups.face_id(face.id) != face.id) {
+          continue;
+        }
         const auto *center = centers.lookup_ptr(face.id);
         if (center == nullptr) {
           continue;
         }
         face_points.append(positions.size());
         positions.append(float3(*center));
-        const bool active = selection.active ==
-                            bke::nurbs::ElementRef{bke::nurbs::ElementDomain::Face, face.id};
+        const bool active = active_face == face.id;
         flags.append(uchar4(0));
         normals.append(
             float4(float3(math::normalize(face_normals.lookup_default(face.id, double3(0)))),
@@ -1049,12 +1063,14 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
       source_curves.add_new(curve.id, &curve);
     }
     Set<int64_t> active_face_edges;
-    if (selection.mode == bke::nurbs::SelectionMode::Face && selection.active &&
-        selection.active->domain == bke::nurbs::ElementDomain::Face)
-    {
-      for (const auto &loop : source_index->face(selection.active->id)->loops) {
-        for (const auto &use : loop.edge_uses) {
-          active_face_edges.add(use.edge_id);
+    if (selection.mode == bke::nurbs::SelectionMode::Face && active_face) {
+      for (const NurbsTopologyFace &face : cache.native_source->geometry().faces) {
+        if (groups.face_id(face.id) == active_face) {
+          for (const auto &loop : face.loops) {
+            for (const auto &use : loop.edge_uses) {
+              active_face_edges.add(use.edge_id);
+            }
+          }
         }
       }
     }
@@ -1082,11 +1098,12 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
       }
     }
     for (const auto &edge : boundary.edges) {
+      if (groups.seams.contains(edge.edge_id)) {
+        continue;
+      }
       const uchar data = (selection.edges.contains(edge.edge_id) ? VFLAG_EDGE_SELECTED : 0) |
                          (active_face_edges.contains(edge.edge_id) ||
-                                  selection.active ==
-                                      bke::nurbs::ElementRef{bke::nurbs::ElementDomain::Edge,
-                                                             edge.edge_id} ?
+                                  edges.edge_id(edge.edge_id) == active_edge ?
                               VFLAG_EDGE_ACTIVE :
                               0);
       const auto *source_edge = source_index->edge(edge.edge_id);

@@ -19,6 +19,9 @@ struct TopologyEditResult;
 
 namespace blender::bke::nurbs::detail {
 
+/** Certify the same local opening clearance used by the Solid bevel. */
+std::optional<double> planar_hole_bevel_clearance(const NurbsGeometry &source, Span<int64_t> edges);
+
 /** Join compatible curved patch charts and their redundant boundary stations without fitting. */
 std::optional<TopologyEditResult> dissolve_compatible_patches(const NurbsGeometry &source,
                                                               const SelectionState &selection,

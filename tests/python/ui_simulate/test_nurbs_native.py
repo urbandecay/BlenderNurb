@@ -12,6 +12,119 @@ or public native component API is used to make this test pass.
 import modules.ui_test_utils as ui
 
 
+def boolean_coplanar_wall_editing():
+    """Boolean partitions preserve the editable wall and its straight corner."""
+    import math
+    from pathlib import Path
+    import tempfile
+
+    import bmesh
+    import bpy
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from mathutils import Vector
+
+    e, t, window = ui.test_window()
+    area = ui.get_window_area_by_type(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    space = area.spaces.active
+
+    def context():
+        return bpy.context.temp_override(window=window, area=area, region=region)
+
+    def cursor_on_wall(z, x=0):
+        co = location_3d_to_region_2d(region, space.region_3d, Vector((x, 0, z)))
+        t.assertIsNotNone(co)
+        return e.cursor_position_set(round(co.x) + region.x, round(co.y) + region.y, move=True)
+
+    def check_volume(expected, places=5):
+        bpy.context.view_layer.update()
+        evaluated = bpy.context.object.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        preview = bmesh.new()
+        try:
+            preview.from_mesh(evaluated.to_mesh())
+            t.assertTrue(all(edge.is_contiguous for edge in preview.edges))
+            t.assertAlmostEqual(preview.calc_volume(signed=True), expected, places=places)
+        finally:
+            preview.free()
+            evaluated.to_mesh_clear()
+
+    with context():
+        if bpy.context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        for obj in tuple(window.scene.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        window.scene.cursor.location = (0, 0, 0)
+        t.assertEqual(bpy.ops.curve.primitive_nurbs_curve_add(enter_editmode=True), {'FINISHED'})
+        for value in ((0, 2, 0), (0, 0, 2)):
+            t.assertEqual(bpy.ops.curve.extrude_move(TRANSFORM_OT_translate={'value': value}),
+                          {'FINISHED'})
+            bpy.ops.curve.select_all(action='SELECT')
+            bpy.ops.curve.select_mode(type='FACE')
+        t.assertEqual(bpy.ops.curve.duplicate_move(TRANSFORM_OT_translate={'value': (0, 0, 1)}),
+                      {'FINISHED'})
+        bpy.ops.curve.select_all(action='SELECT')
+        t.assertEqual(bpy.ops.solid.boolean(operation_mode='UNION', solver='SOLID'), {'FINISHED'})
+        check_volume(12)
+        bpy.ops.curve.select_all(action='DESELECT')
+        bpy.ops.wm.tool_set_by_id(name='builtin.select_box')
+        bpy.ops.ed.undo_push(message='Before NURBS Boolean wall editing')
+        space.shading.show_xray = False
+        space.region_3d.view_rotation = Vector((4, -7, 4)).to_track_quat('Z', 'Y')
+        space.region_3d.view_location = (0, 1, 1.5)
+        space.region_3d.view_distance = 7
+        space.region_3d.view_perspective = 'ORTHO'
+    yield
+    yield cursor_on_wall(.55)
+    yield e.leftmouse()
+    t.assertIn('Faces:1/6', window.scene.statistics(window.view_layer))
+    yield cursor_on_wall(2.55)
+    yield e.shift.leftmouse()
+    t.assertIn('Faces:0/6', window.scene.statistics(window.view_layer))
+    yield e.leftmouse()
+    yield e.e().y().text('-.5').ret()
+    with context():
+        check_volume(15)
+    yield e.ctrl.z()
+    with context(), tempfile.TemporaryDirectory() as directory:
+        check_volume(12)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        original = bpy.context.object
+        name = original.name
+        path = str(Path(directory) / 'nurbs-boolean-wall.blend')
+        bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
+        bpy.data.objects.remove(original, do_unlink=True)
+        with bpy.data.libraries.load(path) as (data_from, data_to):
+            data_to.objects = [name]
+        reopened = data_to.objects[0]
+        window.scene.collection.objects.link(reopened)
+        reopened.select_set(True)
+        window.view_layer.objects.active = reopened
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.curve.select_all(action='DESELECT')
+    yield
+    yield cursor_on_wall(1.55)
+    yield e.leftmouse()
+    t.assertIn('Faces:1/6', window.scene.statistics(window.view_layer))
+    yield e.two().alt.a()
+    yield cursor_on_wall(.55, x=1)
+    yield e.leftmouse()
+    t.assertIn('Verts:2/8 | Edges:1/12', window.scene.statistics(window.view_layer))
+    yield cursor_on_wall(2.55, x=1)
+    yield e.shift.leftmouse()
+    t.assertIn('Edges:0/12', window.scene.statistics(window.view_layer))
+    yield e.leftmouse()
+    with context():
+        radius = .125
+        t.assertEqual(bpy.ops.curve.bevel(offset=radius, segments=1, surface_shape='CIRCULAR'),
+                      {'FINISHED'})
+        check_volume(12 - 3 * radius**2 * (1 - math.pi / 4), places=4)
+    yield
+    t.assertIn('Verts:4/10 | Edges:4/15 | Faces:1/7', window.scene.statistics(window.view_layer))
+    yield e.ctrl.z()
+    with context():
+        check_volume(12)
+
+
 def boolean_with_partial_component_selection():
     """Partial vertex and edge selections identify both closed Boolean operands."""
     import bmesh

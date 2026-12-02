@@ -18,6 +18,7 @@
 #include "BKE_nurbs_debug.hh"
 #include "BKE_nurbs_evaluate.hh"
 #include "BKE_nurbs_refine.hh"
+#include "BKE_nurbs_selection.hh"
 #include "BKE_nurbs_topology_edit.hh"
 
 #include "bmesh.hh"
@@ -1636,6 +1637,7 @@ static bool partition_rounded_corner_patches(TopologyCutResult &cut,
 static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometry &source,
                                                               const TopologyIndex &index,
                                                               const Set<int64_t> &selected,
+                                                              const EdgePatchGroups &edge_groups,
                                                               BevelOptions options,
                                                               std::string *r_error,
                                                               BevelOffsetInfo *r_offset_info)
@@ -1661,7 +1663,9 @@ static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometr
     if (index.edges_for_vertex(v).size() < 3) {
       return fail("Connected NURBS bevel requires regular endpoint fans");
     }
-    if (rounded && index.edges_for_vertex(v).size() != 3) {
+    if (rounded && index.edges_for_vertex(v).size() != 3 &&
+        !(edge_groups.junctions.contains(v) && selected_count.lookup(v) == 2))
+    {
       return fail("Rounded NURBS bevel needs a corner construction for this higher-valence fan");
     }
     for (const int64_t id : index.edges_for_vertex(v)) {
@@ -1716,27 +1720,45 @@ static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometr
   };
   Map<std::pair<int64_t, int64_t>, Vector<std::pair<int, BoundedScalar>>> ray_widths;
   Map<int64_t, Vector<PlanarBevelCorner>> face_corners;
+  Map<int64_t, const NurbsTopologyLoop *> active_loops;
   Map<std::pair<int64_t, int64_t>, int64_t> face_stations, edge_stations;
+  std::optional<double> opening_clearance;
   for (const auto &face : source.faces) {
-    bool changed = false;
+    const NurbsTopologyLoop *active = nullptr;
     for (const auto &loop : face.loops) {
       for (const auto &use : loop.edge_uses) {
         const auto &boundary = *index.edge(use.edge_id);
-        changed |= affected.contains(boundary.vertex_ids[0]) ||
-                   affected.contains(boundary.vertex_ids[1]);
+        if (affected.contains(boundary.vertex_ids[0]) ||
+            affected.contains(boundary.vertex_ids[1]))
+        {
+          if (active) {
+            return fail("Connected NURBS bevel needs one affected boundary per face");
+          }
+          active = &loop;
+          break;
+        }
       }
     }
-    if (!changed) {
+    if (!active) {
       continue;
     }
-    if (!face.loops.is_single() ||
-        static_cast<const NurbsTopologyLoop *>(face.loops.first)->is_inner)
-    {
+    if (active->is_inner && !opening_clearance) {
+      Vector<int64_t> rim_edges;
+      for (const int64_t id : selected) {
+        rim_edges.append(id);
+      }
+      opening_clearance = detail::planar_hole_bevel_clearance(source, rim_edges);
+      if (!opening_clearance) {
+        return fail("NURBS bevel could not certify clearance around the selected opening");
+      }
+    }
+    if (!active->is_inner && !face.loops.is_single()) {
       return fail("Connected NURBS bevel requires simple planar face boundaries");
     }
+    active_loops.add_new(face.id, active);
     Vector<const NurbsTopologyEdgeUse *> uses;
     bool offset_face = false;
-    for (const auto &use : static_cast<const NurbsTopologyLoop *>(face.loops.first)->edge_uses) {
+    for (const auto &use : active->edge_uses) {
       uses.append(&use);
       offset_face |= selected.contains(use.edge_id);
     }
@@ -1816,6 +1838,9 @@ static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometr
         {
           return fail("NURBS bevel requires a regular face corner");
         }
+        if (active->is_inner) {
+          corner.heights[side].value = -corner.heights[side].value;
+        }
       }
       int64_t station = 0;
       const int64_t unselected = incoming && outgoing ? 0 :
@@ -1881,7 +1906,7 @@ static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometr
                                   corner.heights[1]) :
                               BoundedScalar{};
       for (const auto factor : {first, second}) {
-        if (!factor.valid() || factor.value < factor.error || !limit.add({1}, factor)) {
+        if (!factor.valid() || std::abs(factor.value) < factor.error || !limit.add({1}, factor)) {
           return fail("NURBS bevel cannot bound its corner motion");
         }
       }
@@ -1971,6 +1996,14 @@ static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometr
                       edge_stations.lookup_default({original.vertex_ids[1], original.id}, 0)))
       {
         return fail("NURBS bevel cannot certify its boundary collision limit");
+      }
+    }
+  }
+  if (opening_clearance) {
+    for (const BevelStationMotion &motion : motions.values()) {
+      const auto displacement = root(dot(motion.direction, motion.direction));
+      if (!limit.add({*opening_clearance}, displacement)) {
+        return fail("NURBS bevel cannot bound its motion inside the opening");
       }
     }
   }
@@ -2630,6 +2663,11 @@ static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometr
                                          line(uv[side], uv[(side + 1) % 4], {0, 1}, 2))
                            ->id;
       use->tolerance = result.geometry_error_bound;
+      if (rounded && (side == 0 || side == 2) &&
+          edge_groups.junctions.contains(original.vertex_ids[side / 2]))
+      {
+        use->flag = NURBS_EDGE_USE_BOOLEAN_BEVEL_SEAM;
+      }
       BLI_addtail(&loop->edge_uses, use);
     }
   }
@@ -2638,19 +2676,100 @@ static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometr
       continue;
     }
     auto &face = *builder.faces.lookup(original.id);
-    auto &loop = *static_cast<NurbsTopologyLoop *>(face.loops.first);
+    const auto &original_loop = *active_loops.lookup(original.id);
+    const auto &corners = face_corners.lookup(original.id);
+    Map<int64_t, double2> vertex_parameters;
+    if (opening_clearance) {
+      // An extended support retains its old parameter coordinates. Reuse
+      // those coordinates at every retained vertex on the edited loop.
+      for (const auto &use : original_loop.edge_uses) {
+        const auto &boundary = *index.edge(use.edge_id);
+        const auto &trim = *curves.lookup(use.pcurve_id);
+        for (int end = 0; end < 2; end++) {
+          const int64_t vertex = boundary.vertex_ids[end];
+          if (affected.contains(vertex)) {
+            continue;
+          }
+          const auto point = evaluate_curve(trim, boundary.parameter_range[end]);
+          if (!point) {
+            return fail("NURBS bevel cannot evaluate a retained trim endpoint");
+          }
+          const double2 uv(point->position);
+          if (vertex_parameters.lookup_or_add(vertex, uv) != uv) {
+            return fail("NURBS bevel found two parameters for a retained planar vertex");
+          }
+        }
+      }
+      Vector<double3> points;
+      for (const auto &corner : corners) {
+        if (const auto *station = face_stations.lookup_ptr({corner.vertex, face.id})) {
+          points.append(double3(builder.vertices.lookup(*station)->position));
+          continue;
+        }
+        for (const int64_t rim : {corner.incoming, corner.outgoing}) {
+          if (const auto *station = edge_stations.lookup_ptr({corner.vertex, rim})) {
+            points.append(double3(builder.vertices.lookup(*station)->position));
+          }
+        }
+      }
+      auto expanded = extend_affine_surface_domain(
+          *builder.surfaces.lookup(face.surface_id), points,
+          options.max_error - result.geometry_error_bound, r_error);
+      if (!expanded) {
+        return std::nullopt;
+      }
+      if (expanded->surface) {
+        auto *support = expanded->surface.release();
+        support->id = builder.id();
+        BLI_addtail(&builder.geometry->surfaces, support);
+        builder.surfaces.add_new(support->id, support);
+        face.surface_id = support->id;
+        face.tolerance = add_upper(face.tolerance, expanded->geometry_error_bound);
+        result.geometry_error_bound = add_upper(result.geometry_error_bound,
+                                                expanded->geometry_error_bound);
+      }
+    }
+    NurbsTopologyLoop *copied_loop = nullptr;
+    for (NurbsTopologyLoop &candidate : face.loops) {
+      if (candidate.id == original_loop.id) {
+        copied_loop = &candidate;
+        break;
+      }
+    }
+    if (!copied_loop) {
+      return fail("NURBS bevel lost its original face boundary");
+    }
+    auto &loop = *copied_loop;
     BLI_freelistN(&loop.edge_uses);
     auto append = [&](const int64_t id,
                       const int64_t start,
                       const int64_t use_id,
-                      const double tolerance) {
+                      const double tolerance,
+                      const int flag = 0) {
       const auto &boundary = *builder.edges.lookup(id);
-      auto projected = project_curve_to_affine_surface(*builder.curves.lookup(boundary.curve_id),
-                                                       *builder.surfaces.lookup(face.surface_id),
-                                                       options.max_error,
-                                                       r_error);
+      const auto &spatial = *builder.curves.lookup(boundary.curve_id);
+      const auto &surface = *builder.surfaces.lookup(face.surface_id);
+      auto projected = project_curve_to_affine_surface(spatial, surface, options.max_error, r_error);
       if (!projected) {
         return false;
+      }
+      if (opening_clearance) {
+        auto &trim = *projected->curve;
+        for (int end = 0; end < 2; end++) {
+          auto &point = trim.points[end ? trim.points_num - 1 : 0];
+          const double2 uv = vertex_parameters.lookup_or_add(boundary.vertex_ids[end],
+                                                             double2(point.position));
+          point.position[0] = uv.x;
+          point.position[1] = uv.y;
+        }
+        const auto deviation = bilinear_curve_support_deviation_bound(spatial, trim, surface);
+        if (!deviation || *deviation > options.max_error) {
+          if (r_error) {
+            *r_error = "NURBS bevel could not join the planar trim at its retained parameters";
+          }
+          return false;
+        }
+        projected->geometry_error_bound = *deviation;
       }
       result.geometry_error_bound = std::max(result.geometry_error_bound,
                                              projected->geometry_error_bound);
@@ -2660,13 +2779,12 @@ static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometr
       use->reversed = boundary.vertex_ids[0] != start;
       use->pcurve_id = install_curve(builder, std::move(projected->curve))->id;
       use->tolerance = std::max(tolerance, projected->geometry_error_bound);
+      use->flag = flag;
       BLI_addtail(&loop.edge_uses, use);
       return true;
     };
-    const auto &corners = face_corners.lookup(original.id);
     int i = 0;
-    for (const auto &use : static_cast<const NurbsTopologyLoop *>(original.loops.first)->edge_uses)
-    {
+    for (const auto &use : original_loop.edge_uses) {
       const auto &corner = corners[i];
       const auto &next = corners[(i + 1) % corners.size()];
       const bool bevel = selected.contains(use.edge_id);
@@ -2677,7 +2795,7 @@ static std::optional<TopologyEditResult> bevel_planar_network(const NurbsGeometr
       if (!bevel && !shortened.contains(boundary)) {
         BLI_addtail(&loop.edge_uses, MEM_dupalloc(&use));
       }
-      else if (!append(boundary, start, use.id, use.tolerance)) {
+      else if (!append(boundary, start, use.id, use.tolerance, bevel ? 0 : use.flag)) {
         return std::nullopt;
       }
       if (affected.contains(next.vertex) && !face_stations.contains({next.vertex, face.id})) {
@@ -4122,14 +4240,22 @@ std::optional<TopologyEditResult> bevel_edges(const NurbsGeometry &source,
                     r_error ? r_error->c_str() : "");
     return std::nullopt;
   }
-  Set<int64_t> selected;
+  const auto face_groups = face_patch_groups(source, *index);
+  const auto edge_groups = edge_patch_groups(source, *index, face_groups);
+  Set<int64_t> selected, selected_groups;
   for (const int64_t id : edges) {
     if (!index->edge(id)) {
       return fail("NURBS bevel selection contains an unknown source edge");
     }
     // Mesh bevel skips boundary/wire edges when faces or a larger region are selected.
-    if (index->uses_for_edge(id).size() == 2) {
+    if (index->uses_for_edge(id).size() == 2 && !face_groups.seams.contains(id)) {
       selected.add(id);
+      selected_groups.add(edge_groups.edge_id(id));
+    }
+  }
+  for (const auto item : edge_groups.representative.items()) {
+    if (selected_groups.contains(item.value)) {
+      selected.add(item.key);
     }
   }
   if (selected.is_empty()) {
@@ -4244,7 +4370,7 @@ std::optional<TopologyEditResult> bevel_edges(const NurbsGeometry &source,
     BevelOffsetInfo info;
     const double network_start = BLI_time_now_seconds();
     auto result = bevel_planar_network(
-        *charts->geometry, *chart_index, selected, options, r_error, &info);
+        *charts->geometry, *chart_index, selected, edge_groups, options, r_error, &info);
     const double network_ms = (BLI_time_now_seconds() - network_start) * 1000.0;
     if (!result) {
       NURBS_DEBUG_LOG(
@@ -4286,24 +4412,27 @@ std::optional<TopologyEditResult> bevel_edges(const NurbsGeometry &source,
     return result;
   }
   const double network_start = BLI_time_now_seconds();
-  auto result = bevel_planar_network(source, *index, selected, options, r_error, r_offset_info);
+  auto result = bevel_planar_network(
+      source, *index, selected, edge_groups, options, r_error, r_offset_info);
   const double network_ms = (BLI_time_now_seconds() - network_start) * 1000.0;
   if (!result && selected.size() == 1 && r_error &&
       (r_error->find("planar") != std::string::npos ||
        r_error->find("straight") != std::string::npos ||
        r_error->find("projection") != std::string::npos))
   {
+    const std::string planar_failure = *r_error;
     const double ruled_start = BLI_time_now_seconds();
     auto ruled = bevel_ruled_edge(
         source, *index, *selected.begin(), options, r_error, r_offset_info);
     NURBS_DEBUG_LOG(
         "bevel ruled fallback: %.3f ms after %.3f ms planar network, %.3f ms total; %d "
-        "selected edges, %d segments, success %d%s",
+        "selected edges, %d segments, planar rejection %s, success %d%s",
         (BLI_time_now_seconds() - ruled_start) * 1000.0,
         network_ms,
         (BLI_time_now_seconds() - bevel_start) * 1000.0,
         int(selected.size()),
         options.segments,
+        planar_failure.c_str(),
         int(bool(ruled)),
         r_error && !r_error->empty() ? r_error->c_str() : "");
     return ruled;

@@ -4,6 +4,7 @@
 #include "spline_sweep.hh"
 
 #include "SOL_spline.hh"
+#include "affine_rim_recovery.hh"
 #include "exact_predicates.hh"
 #include "id_index.hh"
 #include "line_plane_root.hh"
@@ -555,6 +556,111 @@ bool have_same_spline_sweep_profile(const Surface &first,
          have_same_spline_ruling_profile(first, second, a.world_axis);
 }
 
+std::optional<AffineTrimRectangle> affine_trim_rectangle(const Model &model,
+                                                        const Face &face,
+                                                        size_t &work)
+{
+  if (!face.holes.empty() || face.outer.size() < 4 || face.outer.size() > 256 ||
+      face.outer.size() > work / 16)
+  {
+    return {};
+  }
+  work -= 16 * face.outer.size();
+  AffineTrimRectangle result{{{INFINITY, INFINITY}, {-INFINITY, -INFINITY}}, {}};
+  std::vector<std::array<Vec3, 2>> endpoints(face.outer.size());
+  for (size_t i = 0; i < face.outer.size(); ++i) {
+    const Coedge &use = face.outer[i];
+    const auto map = use.parameter_curve ? exact_affine_rim_map(*use.parameter_curve) : std::nullopt;
+    const Edge *border = edge(model, use.edge);
+    if (!map || !border) {
+      return {};
+    }
+    for (int end = 0; end < 2; ++end) {
+      const double t = end ? border->end : border->start;
+      const Vec3 uv = evaluate(*map, t);
+      endpoints[i][end] = uv;
+      for (int axis = 0; axis < 2; ++axis) {
+        if (!std::isfinite(uv[axis]) ||
+            exact::product_sum_sign({{map->origin[axis]}, {map->u[axis], t}, {-uv[axis]}}) != 0)
+        {
+          return {};
+        }
+        result.domain.min[axis] = std::min(result.domain.min[axis], uv[axis]);
+        result.domain.max[axis] = std::max(result.domain.max[axis], uv[axis]);
+      }
+    }
+  }
+  if (!(result.domain.min[0] < result.domain.max[0]) ||
+      !(result.domain.min[1] < result.domain.max[1]))
+  {
+    return {};
+  }
+  for (size_t i = 0; i < endpoints.size(); ++i) {
+    const auto &a = endpoints[i][0], &b = endpoints[i][1];
+    const int fixed = a.x == b.x ? 0 : 1;
+    const int along = 1 - fixed;
+    const bool high = a[fixed] == result.domain.max[fixed];
+    if (a[fixed] != b[fixed] || a[along] == b[along] ||
+        (!high && a[fixed] != result.domain.min[fixed]))
+    {
+      return {};
+    }
+    result.sides[fixed][high].push_back(i);
+  }
+  for (int fixed = 0; fixed < 2; ++fixed) {
+    const int along = 1 - fixed;
+    const auto span = [&](size_t i) {
+      return std::minmax({endpoints[i][0][along], endpoints[i][1][along]});
+    };
+    for (auto &side : result.sides[fixed]) {
+      std::ranges::sort(side, {}, span);
+      double covered = result.domain.min[along];
+      for (const size_t i : side) {
+        const auto [low, high] = span(i);
+        if (low != covered) {
+          return {};
+        }
+        covered = high;
+      }
+      if (covered != result.domain.max[along]) {
+        return {};
+      }
+    }
+  }
+  return result;
+}
+
+std::optional<AxisAlignedSplineSweep> uniform_axis_aligned_spline_sweep(const Surface &surface)
+{
+  if (surface.kind != SurfaceKind::BSpline || !surface.spline) {
+    return {};
+  }
+  const auto &patch = *surface.spline;
+  const size_t count = patch.u_count;
+  constexpr std::array<double, 4> sweep_knots{0, 0, 1, 1};
+  if (count < 2 || count > 128 || patch.v_degree != 1 || patch.v_count != 2 ||
+      patch.poles.size() != 2 * count || patch.weights.size() != patch.poles.size() ||
+      !std::ranges::equal(patch.v_knots, sweep_knots))
+  {
+    return {};
+  }
+  const Vec3 first = patch.poles[0], last = patch.poles[count];
+  const int axis = first.x != last.x ? 0 : first.y != last.y ? 1 : 2;
+  if (first[axis] == last[axis]) {
+    return {};
+  }
+  const int x = (axis + 1) % 3, y = (axis + 2) % 3;
+  for (size_t i = 0; i < count; ++i) {
+    const Vec3 a = patch.poles[i], b = patch.poles[i + count];
+    if (a[axis] != first[axis] || b[axis] != last[axis] || a[x] != b[x] || a[y] != b[y] ||
+        patch.weights[i] != patch.weights[i + count])
+    {
+      return {};
+    }
+  }
+  return AxisAlignedSplineSweep{axis, {first[axis], last[axis]}};
+}
+
 bool have_same_spline_ruling_profile(const Surface &first, const Surface &second, int axis)
 {
   const auto &x = *first.spline, &y = *second.spline;
@@ -571,6 +677,41 @@ bool have_same_spline_ruling_profile(const Surface &first, const Surface &second
     }
   }
   return true;
+}
+
+/** Two swept charts can use different axial parameter origins and spans.
+ * Compare maps after an exact lift along the common sweep coordinate. */
+bool same_swept_parameter_map(const Curve &a,
+                                     const Curve &b,
+                                     const std::array<AxisAlignedSplineSweep, 2> &sweeps)
+{
+  const auto x = exact_affine_rim_map(a), y = exact_affine_rim_map(b);
+  if (!x || !y || x->origin.x != y->origin.x || x->u.x != y->u.x) {
+    return false;
+  }
+  const auto [a0, a1] = sweeps[0].interval;
+  const auto [b0, b1] = sweeps[1].interval;
+  return exact::product_sum_sign({{a0}, {-b0}, {a1, x->origin.y}, {-a0, x->origin.y},
+                                  {-b1, y->origin.y}, {b0, y->origin.y}}) == 0 &&
+         exact::product_sum_sign({{a1, x->u.y}, {-a0, x->u.y},
+                                  {-b1, y->u.y}, {b0, y->u.y}}) == 0;
+}
+
+bool same_spline_sweep_station(const Surface &first,
+                               const Curve &first_map,
+                               const Surface &second,
+                               const Curve &second_map)
+{
+  const auto a = uniform_axis_aligned_spline_sweep(first);
+  const auto b = uniform_axis_aligned_spline_sweep(second);
+  if (!a || !b || (a->interval[0] < a->interval[1]) != (b->interval[0] < b->interval[1]) ||
+      !have_same_spline_sweep_profile(first, *a, second, *b))
+  {
+    return false;
+  }
+  const auto x = exact_affine_rim_map(first_map), y = exact_affine_rim_map(second_map);
+  return x && y && x->u.y == 0 && y->u.y == 0 && x->u.x != 0 &&
+         same_swept_parameter_map(*x, *y, {*a, *b});
 }
 
 bool spline_patches_need_no_boundary_cuts(const Model &source,

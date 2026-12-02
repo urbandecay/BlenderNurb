@@ -225,11 +225,18 @@ std::optional<EditResult> extrude_elements(const Model &model,
                                            std::string *error = nullptr,
                                            const ValidatedModel *validation = nullptr);
 enum class MergeMode { Center, First, Last, Cursor, Distance, Collapse };
+using DuplicateIds = std::vector<std::pair<Id, Id>>;
 /** Copy selected topology with independent identities and shared supports within the copy. */
 std::optional<EditResult> duplicate_elements(const Model &model,
                                              Selection selection,
                                              std::string *error = nullptr,
                                              const ValidatedModel *validation = nullptr);
+/** Also return the original and copied identities for display reuse. */
+std::optional<EditResult> duplicate_elements(const Model &model,
+                                             Selection selection,
+                                             std::string *error,
+                                             const ValidatedModel *validation,
+                                             DuplicateIds *r_ids);
 std::optional<EditResult> merge_vertices(const Model &model,
                                          Selection selection,
                                          MergeMode mode,
@@ -240,6 +247,10 @@ std::optional<EditResult> merge_vertices(const Model &model,
 enum class BevelCornerStyle { Sharp, Patch };
 /** Source-face layout used for rounded three-face corner patches. */
 enum class CornerTopology { Quads, Triangles };
+/** Safe spatial radius around a selected convex planar hole rim with perpendicular walls.
+ * The input must describe the closed shell around the opening. */
+std::optional<double> planar_hole_bevel_clearance(const Model &model,
+                                                  std::span<const Id> edges);
 /** Fillet selected edges, faces, or selected corners with one to 32 subdivisions.
  * Wire corners bounded by two straight edges produce exact circular arcs. Vertex-only fillets
  * on closed bodies currently support corners bounded by three planar faces. */
@@ -275,6 +286,10 @@ bool validate_source_body(const Model &model, Id seed_face, std::string *error =
  * mutable aliases. A certificate cannot be reused for another model pointer. */
 class ValidatedModel {
   std::shared_ptr<const Model> model_;
+  std::shared_ptr<const std::vector<double>> spline_bounds_;
+  bool validate_append_impl(const Model &model,
+                            std::string *error,
+                            std::vector<double> *spline_bounds) const;
   explicit ValidatedModel(std::shared_ptr<const Model> model) : model_(std::move(model)) {}
   static ValidatedModel from_validated_extrusion(std::shared_ptr<const Model> model)
   {
@@ -286,12 +301,22 @@ class ValidatedModel {
  public:
   static std::optional<ValidatedModel> create(std::shared_ptr<const Model> model,
                                              std::string *error = nullptr);
+  /** Decode a storage payload and retain the certificate made by its source checks. */
+  static std::optional<ValidatedModel> decode(const uint8_t *data,
+                                             size_t size,
+                                             Selection &r_selection,
+                                             std::string *error = nullptr);
   /** Recheck appended records after verifying that the original records are unchanged. */
   static std::optional<ValidatedModel> create_appended(std::shared_ptr<const Model> model,
                                                       const ValidatedModel &source,
                                                       std::string *error = nullptr);
   bool validate_append(const Model &model, std::string *error = nullptr) const;
   const Model &model() const { return *model_; }
+  const std::shared_ptr<const Model> &shared_model() const { return model_; }
+  std::span<const double> spline_trim_bounds() const
+  {
+    return spline_bounds_ ? std::span<const double>(*spline_bounds_) : std::span<const double>{};
+  }
   bool matches(const std::shared_ptr<const Model> &model) const { return model == model_; }
 };
 
@@ -310,6 +335,8 @@ std::optional<EditResult> transform_selected(const Model &model,
                                              Selection selection,
                                              const Affine &transform,
                                              std::string *error = nullptr);
+std::optional<EditResult> translate_validated_spline_components(
+    const ValidatedModel &source, Selection selection, Vec3 translation, std::string *error);
 
 /** Recognize a translated cap joined to fixed boundaries by extrusion walls. */
 std::optional<std::vector<Id>> extrusion_cap_wall_surfaces(const Model &model,
@@ -372,6 +399,11 @@ std::optional<DisplayMesh> tessellate(const ValidatedModel &model,
 std::optional<DisplayMesh> tessellate_appended(const Model &source,
                                                const Model &appended,
                                                const DisplayMesh &samples);
+
+/** Append display samples for exact copies of complete connected pieces. */
+std::optional<DisplayMesh> copy_display_components(const Model &source,
+                                                    const DisplayMesh &display,
+                                                    const DuplicateIds &ids);
 
 /** Versioned, bounded, endian-independent source storage. Display data is never serialized. */
 std::vector<uint8_t> encode(const Model &model, const Selection &selection);

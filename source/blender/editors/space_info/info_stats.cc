@@ -43,6 +43,7 @@
 #include "BKE_main.hh"
 #include "BKE_mesh.hh"
 #include "BKE_nurbs_edit.hh"
+#include "BKE_nurbs_selection.hh"
 #include "BKE_object.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_bvh.hh"
@@ -242,12 +243,38 @@ static void stats_object_edit(Object *obedit, SceneStats *stats)
     Curve *cu = id_cast<Curve *>(obedit->data);
     if (cu->editnurb->nurbs_edit != nullptr) {
       const auto source = cu->editnurb->nurbs_edit->read_snapshot();
-      stats->totvert += source.geometry().vertices.count();
-      stats->totvertsel += source.selection().vertices.size();
-      stats->totedge += source.geometry().edges.count();
-      stats->totedgesel += source.selection().edges.size();
-      stats->totface += source.geometry().faces.count();
-      stats->totfacesel += source.selection().faces.size();
+      const auto index = bke::nurbs::TopologyIndex::build(source.geometry());
+      const auto groups = index ? bke::nurbs::face_patch_groups(source.geometry(), *index) :
+                                  bke::nurbs::FacePatchGroups{};
+      const auto edges = index ? bke::nurbs::edge_patch_groups(source.geometry(), *index, groups) :
+                                 bke::nurbs::EdgePatchGroups{};
+      stats->totvert += source.geometry().vertices.count() - edges.interior_vertices.size() -
+                        edges.junctions.size();
+      for (const int64_t id : source.selection().vertices) {
+        stats->totvertsel += !edges.hidden_vertex(id);
+      }
+      Set<int64_t> selected_edges;
+      for (const int64_t id : source.selection().edges) {
+        if (!groups.seams.contains(id)) {
+          selected_edges.add(edges.edge_id(id));
+        }
+      }
+      int edge_aliases = 0;
+      for (const auto item : edges.representative.items()) {
+        edge_aliases += item.key != item.value;
+      }
+      stats->totedge += source.geometry().edges.count() - groups.seams.size() - edge_aliases;
+      stats->totedgesel += selected_edges.size();
+      Set<int64_t> selected_faces;
+      for (const int64_t id : source.selection().faces) {
+        selected_faces.add(groups.face_id(id));
+      }
+      int aliases = 0;
+      for (const auto item : groups.representative.items()) {
+        aliases += item.key != item.value;
+      }
+      stats->totface += source.geometry().faces.count() - aliases;
+      stats->totfacesel += selected_faces.size();
       return;
     }
     BezTriple *bezt;

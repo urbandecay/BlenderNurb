@@ -122,8 +122,8 @@ struct SplinePlaneSectionCurve {
   Curve spatial;
   /** Same native parameter as spatial. First map uses spline coordinates. */
   std::array<Curve, 2> parameter_curves;
-  /** Bound on chart displacement from rounding an internal knot crossing.
-   * Trimming must independently confirm the original spatial border roots. */
+  /** Bound on chart displacement from rounding a section map. Trimming must
+   * independently confirm the original spatial border roots. */
   double spline_uv_error = 0;
 };
 struct SplinePlaneSectionCurves {

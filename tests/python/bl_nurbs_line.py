@@ -1197,6 +1197,74 @@ class NurbsLineTest(unittest.TestCase):
                                  {'FINISHED'})
                 self.assert_native_piece_volumes((8 + .25 * area,), delta=.001)
 
+    def test_overlapping_native_spline_cylinders(self):
+        def check_wall_uvs():
+            obj = bpy.context.object.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            mesh = obj.to_mesh()
+            try:
+                uv = mesh.uv_layers.active.uv
+                origins = set()
+                for face in mesh.polygons:
+                    corners = tuple(face.loop_indices)
+                    heights = tuple(mesh.vertices[mesh.loops[i].vertex_index].co.z for i in corners)
+                    if max(heights) - min(heights) < 1e-6:
+                        continue
+                    # Wall V is normalized over its original two-unit sweep.
+                    shift = round(heights[0] - 2 * uv[corners[0]].vector.y)
+                    origins.add(shift)
+                    for height, i in zip(heights, corners, strict=True):
+                        self.assertAlmostEqual(height - 2 * uv[i].vector.y, shift, delta=1e-5)
+                self.assertEqual(origins, {0, 1})
+            finally:
+                obj.to_mesh_clear()
+
+        obj = self.add_line()
+        obj.data.resolution_u = obj.data.resolution_v = 20
+        self.assertEqual(bpy.ops.object.mode_set(mode='EDIT'), {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.select_mode(type='EDGE'), {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.delete(type='EDGE'), {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.draw_circle(points='0 0 0 1 0 0', preview_points=16),
+                         {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.dissolve_limited(), {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.make_segment(), {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.select_mode(type='FACE'), {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.select_all(action='SELECT'), {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.extrude_move(TRANSFORM_OT_translate={'value': (0, 0, 2)}),
+                         {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.select_all(action='SELECT'), {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.duplicate_move(TRANSFORM_OT_translate={'value': (0, 0, 1)}),
+                         {'FINISHED'})
+        self.assertEqual(bpy.ops.curve.select_all(action='SELECT'), {'FINISHED'})
+
+        with tempfile.TemporaryDirectory() as directory:
+            original = os.path.join(directory, 'overlapping-spline-cylinders.blend')
+            self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=original), {'FINISHED'})
+            for operation, height in (('UNION', 3), ('INTERSECT', 1), ('SUBTRACT', 1)):
+                with self.subTest(operation=operation):
+                    self.assertEqual(bpy.ops.wm.open_mainfile(filepath=original), {'FINISHED'})
+                    self.assertEqual(bpy.ops.solid.boolean(operation_mode=operation, solver='SOLID'),
+                                     {'FINISHED'})
+                    self.assertAlmostEqual(self.native_edit_volume(check_preview_closure=True),
+                                           height * math.pi, delta=.01)
+                    if operation == 'UNION':
+                        result = os.path.join(directory, 'united-spline-cylinder.blend')
+                        self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=result), {'FINISHED'})
+                        self.assertEqual(bpy.ops.wm.open_mainfile(filepath=result), {'FINISHED'})
+                        self.assertAlmostEqual(self.native_edit_volume(check_preview_closure=True),
+                                               height * math.pi, delta=.01)
+                        self.assertRegex(bpy.context.scene.statistics(bpy.context.view_layer),
+                                         r'Faces:\d+/4\b')
+                        check_wall_uvs()
+                        self.add_box_from_edge((-2, -2, .5), (4, 4, 2))
+                        self.assertEqual(bpy.ops.curve.select_all(action='SELECT'), {'FINISHED'})
+                        self.assertEqual(bpy.ops.solid.boolean(operation_mode='INTERSECT',
+                                                              solver='SOLID'), {'FINISHED'})
+                        self.assertAlmostEqual(self.native_edit_volume(check_preview_closure=True),
+                                               2 * math.pi, delta=.01)
+                        self.assertRegex(bpy.context.scene.statistics(bpy.context.view_layer),
+                                         r'Faces:\d+/4\b')
+                        check_wall_uvs()
+
     def test_native_nurbs_union_along_straight_rim(self):
         obj = self.add_native_box()
         obj.data.resolution_u = 32

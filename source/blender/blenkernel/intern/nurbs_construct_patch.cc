@@ -810,6 +810,105 @@ OwnedSurface ruled_surface(const NurbsCurveGeometry &first,
   return result;
 }
 
+std::optional<SurfaceConstruction> extend_affine_surface_domain(
+    const NurbsSurfaceGeometry &source,
+    const Span<double3> points,
+    const double max_error,
+    std::string *r_error)
+{
+  using namespace detail;
+  const auto fail = [&](const char *message) -> std::optional<SurfaceConstruction> {
+    if (r_error) {
+      *r_error = message;
+    }
+    return std::nullopt;
+  };
+  if (!supported_arithmetic() || !surface_validate_structure(source, r_error) ||
+      !std::isfinite(max_error) || max_error < 0 || source.order_u != 2 || source.order_v != 2 ||
+      source.points_u != 2 || source.points_v != 2 || source.knots_u[0] != source.knots_u[1] ||
+      source.knots_u[2] != source.knots_u[3] || source.knots_v[0] != source.knots_v[1] ||
+      source.knots_v[2] != source.knots_v[3])
+  {
+    return fail("NURBS chart extension requires a clamped bilinear support");
+  }
+  for (const auto &point : Span(source.points, 4)) {
+    if (point.weight <= 0 || point.weight != source.points[0].weight) {
+      return fail("NURBS chart extension requires equal positive weights");
+    }
+  }
+  const auto frame = PlanarFrame::from_surface(source);
+  if (!frame) {
+    return fail("NURBS chart extension has no regular planar frame");
+  }
+  const double *knots[] = {source.knots_u, source.knots_v};
+  double2 low(knots[0][1], knots[1][1]), high(knots[0][2], knots[1][2]);
+  const double2 original_low = low, original_high = high;
+  for (const double3 &point : points) {
+    const auto projected = frame->project(point);
+    for (int axis = 0; axis < 2; axis++) {
+      const auto parameter = bounded_add(
+          {original_low[axis]},
+          bounded_multiply(projected[axis],
+                           bounded_subtract({original_high[axis]}, {original_low[axis]})));
+      if (!parameter.valid()) {
+        return fail("NURBS chart extension coordinates are not representable");
+      }
+      if (parameter.value < original_low[axis]) {
+        low[axis] = std::min(low[axis], std::nextafter(parameter.value - parameter.error, -INFINITY));
+      }
+      if (parameter.value > original_high[axis]) {
+        high[axis] = std::max(high[axis], std::nextafter(parameter.value + parameter.error, INFINITY));
+      }
+    }
+  }
+  SurfaceConstruction result;
+  if (low == original_low && high == original_high) {
+    return result;
+  }
+  result.surface.reset(MEM_dupalloc(&source));
+  auto &replacement = *result.surface;
+  replacement.points = MEM_dupalloc(source.points);
+  replacement.knots_u = MEM_dupalloc(source.knots_u);
+  replacement.knots_v = MEM_dupalloc(source.knots_v);
+  replacement.knots_u[0] = replacement.knots_u[1] = low.x;
+  replacement.knots_u[2] = replacement.knots_u[3] = high.x;
+  replacement.knots_v[0] = replacement.knots_v[1] = low.y;
+  replacement.knots_v[2] = replacement.knots_v[3] = high.y;
+  double source_error = 0, construction_error = 0;
+  for (int corner = 0; corner < 4; corner++) {
+    std::array<BoundedScalar, 2> original, extended;
+    for (int axis = 0; axis < 2; axis++) {
+      const bool upper = corner & (1 << axis);
+      original[axis] = {double(upper)};
+      extended[axis] = bounded_divide(
+          bounded_subtract({upper ? high[axis] : low[axis]}, {original_low[axis]}),
+          bounded_subtract({original_high[axis]}, {original_low[axis]}));
+    }
+    const auto original_position = frame->position(original);
+    const auto extended_position = frame->position(extended);
+    double original_gap = 0, new_gap = 0;
+    for (int axis = 0; axis < 3; axis++) {
+      const auto residual = bounded_subtract(original_position[axis],
+                                             {source.points[corner].position[axis]});
+      if (!residual.valid() || !extended_position[axis].valid()) {
+        return fail("NURBS chart extension coefficients are not representable");
+      }
+      original_gap = add_upper(original_gap, add_upper(std::abs(residual.value), residual.error));
+      new_gap = add_upper(new_gap, extended_position[axis].error);
+      replacement.points[corner].position[axis] = extended_position[axis].value;
+    }
+    source_error = std::max(source_error, original_gap);
+    construction_error = std::max(construction_error, new_gap);
+  }
+  // The original rectangle is inside the larger one. The polynomial corner
+  // errors therefore bound both maps against the same affine frame.
+  result.geometry_error_bound = add_upper(source_error, construction_error);
+  if (result.geometry_error_bound > max_error) {
+    return fail("NURBS chart extension exceeds the geometry error budget");
+  }
+  return result;
+}
+
 std::optional<PlanarCurveProjection> project_curve_to_affine_surface(
     const NurbsCurveGeometry &curve,
     const NurbsSurfaceGeometry &surface,

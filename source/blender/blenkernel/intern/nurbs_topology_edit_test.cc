@@ -2967,6 +2967,75 @@ TEST_F(NurbsTopologyEditTest, PlanarProjectionBoundsSmallBilinearSupportTwist)
   expect_source_geometry_equal(*sheet, *before);
 }
 
+TEST_F(NurbsTopologyEditTest, PlanarDomainExtensionKeepsExistingParameters)
+{
+  auto sheet = make_planar_sheet();
+  ASSERT_TRUE(sheet);
+  auto &source = *static_cast<NurbsSurfaceGeometry *>(sheet->surfaces.first);
+  source.knots_u[0] = source.knots_u[1] = -3;
+  source.knots_u[2] = source.knots_u[3] = 1;
+  const OwnedGeometry before(geometry_copy(sheet.get()));
+  const std::array points{double3(1.5, 0, 0)};
+  std::string error;
+  const auto extended = extend_affine_surface_domain(source, points, 1e-9, &error);
+  ASSERT_TRUE(extended && extended->surface) << error;
+  for (double u : {-3., -2., 0., 1.}) {
+    for (double v : {0., .5, 1.}) {
+      const auto a = evaluate_surface(source, {u, v});
+      const auto b = evaluate_surface(*extended->surface, {u, v});
+      ASSERT_TRUE(a && b);
+      EXPECT_LT(math::distance(a->position, b->position), 1e-12);
+    }
+  }
+  const auto new_point = evaluate_surface(*extended->surface, {2, .5});
+  ASSERT_TRUE(new_point);
+  EXPECT_LT(math::distance(new_point->position, points.front()), 1e-12);
+  const auto already_covered = extend_affine_surface_domain(*extended->surface, points, 1e-9);
+  ASSERT_TRUE(already_covered);
+  EXPECT_FALSE(already_covered->surface);
+  expect_source_geometry_equal(*sheet, *before);
+}
+
+TEST_F(NurbsTopologyEditTest, BevelKeepsAuthoredHoleClosedAtExtendedWallTrims)
+{
+  auto sheet = make_planar_sheet();
+  ASSERT_TRUE(sheet);
+  auto &cap = *static_cast<NurbsTopologyFace *>(sheet->faces.first);
+  const double2 hole[] = {{.25, .25}, {.25, .75}, {.75, .75}, {.75, .25}};
+  add_planar_loop(*sheet, cap, {hole, 4}, true);
+  std::string error;
+  const auto swept = extrude_components(*sheet, {{}, {}, {&cap.id, 1}}, {0, 0, 2}, 1e-9, &error);
+  ASSERT_TRUE(swept) << error;
+  const auto &source = *swept->geometry;
+  const auto index = TopologyIndex::build(source, &error);
+  ASSERT_TRUE(index) << error;
+  Vector<int64_t> rim;
+  for (const auto &edge : source.edges) {
+    const double3 a(index->vertex(edge.vertex_ids[0])->position);
+    const double3 b(index->vertex(edge.vertex_ids[1])->position);
+    if (a.z == 2 && b.z == 2 && std::abs(a.x) == .5 && std::abs(a.y) == .5 &&
+        std::abs(b.x) == .5 && std::abs(b.y) == .5)
+    {
+      rim.append(edge.id);
+    }
+  }
+  ASSERT_EQ(rim.size(), 4);
+  const OwnedGeometry before(geometry_copy(&source));
+  for (const int count : {1, 4}) {
+    const auto beveled = bevel_edges(source, rim.as_span().take_front(count),
+                                    {.offset = .08, .segments = 1}, &error);
+    ASSERT_TRUE(beveled) << error;
+    EXPECT_EQ(beveled->geometry->faces.count(), 10 + count);
+    EXPECT_TRUE(tessellate_surfaces(*beveled->geometry, preview_options(), &error)) << error;
+    const auto result_index = TopologyIndex::build(*beveled->geometry, &error);
+    ASSERT_TRUE(result_index) << error;
+    for (const auto &edge : beveled->geometry->edges) {
+      EXPECT_EQ(result_index->uses_for_edge(edge.id).size(), 2);
+    }
+  }
+  expect_source_geometry_equal(source, *before);
+}
+
 static void write_source(const std::string &name,
                          const NurbsGeometry &geometry,
                          const SelectionState &selection)

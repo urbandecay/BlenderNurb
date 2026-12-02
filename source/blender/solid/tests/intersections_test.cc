@@ -283,6 +283,43 @@ static void check_exact_straight_rim_conic_contact()
           "A nearby noncoplanar carrier acquired a false root identity");
 }
 
+static void check_finite_nearly_parallel_planar_pair()
+{
+  const double tilt = 0x1p-42;
+  for (const double height : {1., -tilt / 2}) {
+    Model model;
+    model.surfaces = {{1, SurfaceKind::Plane, {}, {1, 0, 0}, {0, 1, 0}},
+                      {2, SurfaceKind::Plane, {0, 0, height}, {1, 0, tilt}, {0, 1, 0}}};
+    model.next_id = 3;
+    for (const Surface &plane : model.surfaces) {
+      const std::array points{plane.origin, plane.origin + plane.u,
+                              plane.origin + plane.u + plane.v, plane.origin + plane.v};
+      const Id first = model.next_id;
+      for (const Vec3 p : points) {
+        model.vertices.push_back({model.next_id++, p});
+      }
+      Face face{model.next_id++, plane.id};
+      for (int i = 0; i < 4; ++i) {
+        const int next = (i + 1) % 4;
+        require(append_curve(model, *line(points[i], points[next]), 0, 1,
+                             first + i, first + next, false, nullptr),
+                "Could not build the nearly parallel planar pair");
+        face.outer.push_back({model.edges.back().id, false});
+      }
+      model.faces.push_back(std::move(face));
+    }
+    const auto pair = intersect_planar_faces(model, model.faces[0].id, model.faces[1].id);
+    if (height > 0) {
+      require(pair.status == BoundaryPlaneStatus::Resolved && pair.cuts.empty(),
+              "A remote support intersection rejected two separated finite faces");
+    }
+    else {
+      require(pair.status == BoundaryPlaneStatus::Unresolved || !pair.cuts.empty(),
+              "A real cut through nearly parallel faces was treated as separation");
+    }
+  }
+}
+
 static void check_saved_coincident_spline_endpoints()
 {
   Model model;
@@ -966,6 +1003,7 @@ int main()
   check_isolated_line_plane_roots();
   check_saved_planar_section_endpoints();
   check_exact_straight_rim_conic_contact();
+  check_finite_nearly_parallel_planar_pair();
   check_saved_coincident_spline_endpoints();
   check_saved_transverse_spline_endpoint();
   check_finite_trim_misses_support_contact();

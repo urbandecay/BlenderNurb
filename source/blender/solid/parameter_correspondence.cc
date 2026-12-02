@@ -6,10 +6,14 @@
 #include "affine_rim_recovery.hh"
 #include "cone_chart.hh"
 #include "exact_predicates.hh"
+#include "id_index.hh"
 #include "regular_surface_cuts.hh"
 #include "spline_chart_boundary.hh"
 #include "spline_identity.hh"
 #include "spline_plane_face.hh"
+
+#include "BLI_task.h"
+#include "BLI_task.hh"
 
 #include <algorithm>
 #include <array>
@@ -2849,8 +2853,17 @@ try {
       if (fence_count == fences.size())
         return false;
       const double t = i ? ea.end : ea.start, u = j ? eb.end : eb.start;
-      if (evaluate(a, t) != evaluate(b, u))
-        return unequal_uv_ends_separate(a, ea, i, b, eb, j, work);
+      if (evaluate(a, t) != evaluate(b, u)) {
+        if (unequal_uv_ends_separate(a, ea, i, b, eb, j, work)) {
+          return true;
+        }
+        if (!compare_monotone_graphs) {
+          return false;
+        }
+        // The two stored evaluations can still have a strict gap. Use
+        // the interval search without assuming an exact endpoint fence.
+        continue;
+      }
       if (ea.vertices[i] && bezier_endpoint_cones_separate(a, ea, t, b, eb, u, work)) {
         return true;
       }
@@ -4863,12 +4876,46 @@ std::optional<double> bound_clamped_bezier_correspondence(const Curve &c,
   }
   const auto [low, high] = std::minmax(edge.start, edge.end);
   const int degree = map.degree * (spline.u_degree + spline.v_degree);
-  if (curve.knots.front() > low || high > curve.knots.back() ||
-      map.knots.front() != curve.knots.front() || map.knots.back() != curve.knots.back() ||
+  const double curve_start = curve.knots.front(), curve_end = curve.knots.back();
+  const double map_start = map.knots.front(), map_end = map.knots.back();
+  if (curve_start > map_start || map_start > low || high > map_end || map_end > curve_end ||
       degree + curve.degree > int(max_product_degree))
   {
     return {};
   }
+  /* A spatial carrier can keep its original interval when the Boolean cuts out only part of
+   * it and stores a clamped UV map on that part. Compare in the map's parameter interval.
+   * Restrict homogeneous polynomials with outward interval arithmetic so a rounded cut never
+   * depends on storing newly rounded Cartesian poles. */
+  const bool restrict_curve = curve_start != map_start || curve_end != map_end;
+  std::array<I, 2> span{I(0), I(1)};
+  if (restrict_curve) {
+    const I width = I(curve_end) - I(curve_start);
+    span = {divide(I(map_start) - I(curve_start), width),
+            divide(I(map_end) - I(curve_start), width)};
+    for (I &t : span) {
+      t.lo = std::max(0.L, t.lo);
+      t.hi = std::min(1.L, t.hi);
+    }
+  }
+  const auto restrict_span = [&](BernsteinPolynomial controls) {
+    if (!restrict_curve) {
+      return controls;
+    }
+    BernsteinPolynomial restricted(controls.size());
+    const size_t n = controls.size() - 1;
+    for (size_t corner = 0; corner <= n; ++corner) {
+      auto work = controls;
+      for (size_t step = 0; step < n; ++step) {
+        const I t = span[step >= n - corner];
+        for (size_t i = 0; i < n - step; ++i) {
+          work[i] = (I(1) - t) * work[i] + t * work[i + 1];
+        }
+      }
+      restricted[corner] = work.front();
+    }
+    return restricted;
+  };
   const auto basis = clamped_bezier_map_basis(map, spline);
   if (!basis) {
     return {};
@@ -4895,6 +4942,7 @@ std::optional<double> bound_clamped_bezier_correspondence(const Curve &c,
   for (size_t i = 0; i < weight.size(); ++i) {
     weight[i] = I(curve.weights[i]);
   }
+  const BernsteinPolynomial spatial_weight_in_map_span = restrict_span(weight);
   // The spatial/surface denominators are positive convex blends of their
   // weights. The homogeneous lift also contains the UV weight polynomial
   // to the sum of the two surface degrees.
@@ -4913,8 +4961,8 @@ std::optional<double> bound_clamped_bezier_correspondence(const Curve &c,
     for (size_t i = 0; i < weight.size(); ++i) {
       spatial[i] = weight[i] * (I(curve.poles[i][axis]) - I(origin[axis]));
     }
-    const auto a = bernstein_product(lifted[axis], weight);
-    const auto b = bernstein_product(spatial, lifted[3]);
+    const auto a = bernstein_product(lifted[axis], spatial_weight_in_map_span);
+    const auto b = bernstein_product(restrict_span(std::move(spatial)), lifted[3]);
     long double maximum = 0;
     // Cross-multiply the rational functions and enclose the residual with
     // the Bernstein control hull over the entire edge interval.
@@ -5339,13 +5387,58 @@ ParameterCurveCheck check_parameter_curve(const Curve &c, const Curve &uv,
   return result;
 }
 
-struct detail::ScopedParameterCurveProofs::Cache {
+struct detail::ParameterCurveProofCache::Storage {
+  static constexpr size_t max_proofs = 4096;
+
   struct Proof {
     Curve spatial, parameter;
     Surface surface;
     double start, end, tolerance;
+    double bound = std::numeric_limits<double>::infinity();
   };
   std::vector<Proof> verified;
+};
+
+detail::ParameterCurveProofCache::ParameterCurveProofCache()
+    : storage_(std::make_unique<Storage>())
+{
+}
+
+detail::ParameterCurveProofCache::~ParameterCurveProofCache() = default;
+
+struct detail::ScopedParameterCurveProofs::Cache {
+  static constexpr size_t max_proofs = ParameterCurveProofCache::Storage::max_proofs;
+  explicit Cache(ParameterCurveProofCache *saved)
+      : owned_proofs(saved ? nullptr : std::make_unique<ParameterCurveProofCache::Storage>()),
+        verified((saved ? saved->storage_.get() : owned_proofs.get())->verified)
+  {
+  }
+
+  ParameterCurveProofCache::Storage::Proof *find(const Curve &spatial,
+                                                const Curve &parameter,
+                                                const Surface &surface,
+                                                const Edge &edge,
+                                                double tolerance)
+  {
+    const auto same_curve = [](const Curve &a, const Curve &b) {
+      return a.kind == b.kind && a.spline == b.spline && a.origin == b.origin && a.u == b.u &&
+             a.v == b.v && a.w == b.w;
+    };
+    // Analytic coefficients and edge intervals can change even when native IDs survive.
+    const auto found = std::find_if(verified.begin(), verified.end(), [&](const auto &proof) {
+      const Surface &saved = proof.surface;
+      return proof.start == edge.start && proof.end == edge.end &&
+             proof.tolerance == tolerance && saved.kind == surface.kind &&
+             saved.spline == surface.spline && saved.origin == surface.origin &&
+             saved.u == surface.u && saved.v == surface.v && saved.w == surface.w &&
+             same_curve(proof.spatial, spatial) && same_curve(proof.parameter, parameter);
+    });
+    return found == verified.end() ? nullptr : &*found;
+  }
+
+  bool parallel_validation = false;
+  std::unique_ptr<ParameterCurveProofCache::Storage> owned_proofs;
+  std::vector<ParameterCurveProofCache::Storage::Proof> &verified;
   SplineJetCache jets;
   ScopedSplineCurveBounds curve_bounds;
 };
@@ -5354,9 +5447,14 @@ thread_local detail::ScopedParameterCurveProofs::Cache
     *detail::ScopedParameterCurveProofs::current_ = nullptr;
 
 detail::ScopedParameterCurveProofs::ScopedParameterCurveProofs()
+    : ScopedParameterCurveProofs(nullptr)
+{
+}
+
+detail::ScopedParameterCurveProofs::ScopedParameterCurveProofs(ParameterCurveProofCache *saved)
 {
   if (!current_) {
-    owned_ = std::make_unique<Cache>();
+    owned_ = std::make_unique<Cache>(saved);
     current_ = owned_.get();
     spline_jet_cache = &owned_->jets;
   }
@@ -5370,6 +5468,253 @@ detail::ScopedParameterCurveProofs::~ScopedParameterCurveProofs()
   }
 }
 
+void detail::ScopedParameterCurveProofs::reuse_verified_spline_trims(const ValidatedModel &source)
+{
+  auto &proofs = current_->verified;
+  const size_t limit = Cache::max_proofs;
+  const Model &model = source.model();
+  const auto bounds = source.spline_trim_bounds();
+  size_t index = 0;
+  const IdIndex<Edge> edges(model.edges);
+  const IdIndex<Curve> curves(model.curves);
+  const IdIndex<Surface> surfaces(model.surfaces);
+  for (const Face &face : model.faces) {
+    if (proofs.size() == limit) {
+      return;
+    }
+    const Surface &support = *surfaces.at(face.surface);
+    if (support.kind != SurfaceKind::BSpline) {
+      continue;
+    }
+    const auto add = [&](const std::vector<Coedge> &loop) {
+      for (const Coedge &use : loop) {
+        if (proofs.size() == limit) {
+          return;
+        }
+        const Edge &edge = *edges.at(use.edge);
+        const double bound = bounds.empty() ? std::numeric_limits<double>::infinity() :
+                                              bounds[index++];
+        if (auto *proof = current_->find(
+                *curves.at(edge.curve), *use.parameter_curve, support, edge, use.parameter_tolerance))
+        {
+          proof->bound = std::min(proof->bound, bound);
+        }
+        else {
+          proofs.push_back({*curves.at(edge.curve), *use.parameter_curve, support, edge.start,
+                            edge.end, use.parameter_tolerance, bound});
+        }
+      }
+    };
+    add(face.outer);
+    for (const auto &hole : face.holes) {
+      add(hole);
+    }
+  }
+}
+
+void detail::ScopedParameterCurveProofs::reuse_translated_spline_trims(
+    const ValidatedModel &source, const Model &translated, const Vec3 offset)
+{
+  const auto bounds = source.spline_trim_bounds();
+  const Model &before = source.model();
+  if (bounds.empty() || before.faces.size() != translated.faces.size()) {
+    return;
+  }
+  const IdIndex<Surface> old_surfaces(before.surfaces), new_surfaces(translated.surfaces);
+  const IdIndex<Curve> old_curves(before.curves), new_curves(translated.curves);
+  const IdIndex<Edge> old_edges(before.edges), new_edges(translated.edges);
+
+  /* Positive rational weights make pole error bounds valid over the entire span.
+   * Bound the error of each actual addition, with outward interval arithmetic. */
+  const auto rounding = [&](const Vec3 a, const Vec3 b) {
+    I error;
+    for (int axis = 0; axis < 3; ++axis) {
+      if (!std::isfinite(b[axis]) || a[axis] + offset[axis] != b[axis]) {
+        return infinity;
+      }
+      if (offset[axis] != 0) {
+        const I delta = I(a[axis]) + I(offset[axis]) - I(b[axis]);
+        error = error + I(std::max(std::abs(delta.lo), std::abs(delta.hi)));
+      }
+    }
+    return error.hi;
+  };
+  const auto pole_error = [&](const auto &a, const auto &b) {
+    if (a.weights != b.weights || a.poles.size() != b.poles.size()) {
+      return infinity;
+    }
+    long double max_error = 0;
+    for (size_t i = 0; i < a.poles.size(); ++i) {
+      max_error = std::max(max_error, rounding(a.poles[i], b.poles[i]));
+    }
+    return max_error;
+  };
+  const auto curve_error = [&](const Curve &a, const Curve &b) {
+    if (a.kind != b.kind) {
+      return infinity;
+    }
+    if (a.kind == CurveKind::BSpline) {
+      if (!a.spline || !b.spline || a.spline->degree != b.spline->degree ||
+          a.spline->knots != b.spline->knots)
+      {
+        return infinity;
+      }
+      return pole_error(*a.spline, *b.spline);
+    }
+    if (a.w != b.w) {
+      return infinity;
+    }
+    if (a.kind == CurveKind::RationalQuadratic) {
+      return std::max({rounding(a.origin, b.origin), rounding(a.u, b.u), rounding(a.v, b.v)});
+    }
+    return a.u == b.u && a.v == b.v ? rounding(a.origin, b.origin) : infinity;
+  };
+
+  auto &cache = *current_;
+  size_t index = 0;
+  for (size_t i = 0; i < before.faces.size(); ++i) {
+    const Face &old_face = before.faces[i], &new_face = translated.faces[i];
+    const Surface &old_surface = *old_surfaces.at(old_face.surface);
+    if (old_surface.kind != SurfaceKind::BSpline) {
+      continue;
+    }
+    const Surface &new_surface = *new_surfaces.at(new_face.surface);
+    const auto &a = old_surface.spline;
+    const auto &b = new_surface.spline;
+    const long double surface_error =
+        old_face.id == new_face.id && a && b && a->u_degree == b->u_degree &&
+                a->v_degree == b->v_degree && a->u_count == b->u_count &&
+                a->v_count == b->v_count && a->u_knots == b->u_knots && a->v_knots == b->v_knots ?
+            pole_error(*a, *b) :
+            infinity;
+    const auto reuse_loop = [&](const std::vector<Coedge> &old_loop,
+                                const std::vector<Coedge> &new_loop) {
+      for (size_t j = 0; j < old_loop.size(); ++j) {
+        const double old_bound = bounds[index++];
+        if (!std::isfinite(old_bound) || !std::isfinite(surface_error) ||
+            old_loop.size() != new_loop.size() || cache.verified.size() == Cache::max_proofs)
+        {
+          continue;
+        }
+        const Coedge &from = old_loop[j], &to = new_loop[j];
+        const Edge &old_edge = *old_edges.at(from.edge), &new_edge = *new_edges.at(to.edge);
+        if (!to.parameter_curve || from.parameter_curve != to.parameter_curve ||
+            old_edge.start != new_edge.start || old_edge.end != new_edge.end)
+        {
+          continue;
+        }
+        const Curve &curve = *new_curves.at(new_edge.curve);
+        if (cache.find(curve, *to.parameter_curve, new_surface, new_edge, to.parameter_tolerance)) {
+          continue;
+        }
+        const long double spatial_error = curve_error(*old_curves.at(old_edge.curve), curve);
+        if (!std::isfinite(spatial_error)) {
+          continue;
+        }
+        const I bound = I(old_bound) + I(spatial_error) + I(surface_error);
+        const double upper = std::nextafter(double(bound.hi),
+                                            std::numeric_limits<double>::infinity());
+        if (upper <= to.parameter_tolerance) {
+          cache.verified.push_back({curve, *to.parameter_curve, new_surface, new_edge.start,
+                                    new_edge.end, to.parameter_tolerance, upper});
+        }
+      }
+    };
+    reuse_loop(old_face.outer, new_face.outer);
+    for (size_t j = 0; j < old_face.holes.size(); ++j) {
+      if (j < new_face.holes.size()) {
+        reuse_loop(old_face.holes[j], new_face.holes[j]);
+      }
+      else {
+        index += old_face.holes[j].size();
+      }
+    }
+  }
+}
+
+void detail::ScopedParameterCurveProofs::enable_parallel_spline_validation()
+{
+  if (owned_ && BLI_task_scheduler_num_threads() > 1) {
+    owned_->parallel_validation = true;
+  }
+}
+
+void detail::precheck_source_spline_trims(const Model &model)
+{
+  auto *cache = ScopedParameterCurveProofs::current_;
+  if (!cache || !cache->parallel_validation || model.faces.empty()) {
+    return;
+  }
+  const size_t remaining = cache->max_proofs - cache->verified.size();
+  constexpr size_t minimum_batch_size = 8;
+  if (remaining < minimum_batch_size) {
+    return;
+  }
+
+  struct TrimCheck {
+    const Curve *spatial, *parameter;
+    const Surface *support;
+    const Edge *edge;
+    double tolerance;
+    ParameterCurveCheck proof;
+  };
+  std::vector<TrimCheck> checks;
+  const IdIndex<Edge> edges(model.edges);
+  const IdIndex<Curve> curves(model.curves);
+  const IdIndex<Surface> surfaces(model.surfaces);
+  for (const Face &face : model.faces) {
+    if (!surfaces.contains(face.surface)) {
+      continue;
+    }
+    const Surface *support = surfaces.at(face.surface);
+    if (support->kind != SurfaceKind::BSpline) {
+      continue;
+    }
+    const auto add_loop = [&](const std::vector<Coedge> &loop) {
+      for (const Coedge &use : loop) {
+        if (checks.size() == remaining) {
+          return;
+        }
+        if (!use.parameter_curve || !edges.contains(use.edge)) {
+          continue;
+        }
+        const Edge *edge = edges.at(use.edge);
+        const Curve *spatial = curves.at(edge->curve);
+        const Curve *parameter = &*use.parameter_curve;
+        if (!cache->find(*spatial, *parameter, *support, *edge, use.parameter_tolerance)) {
+          checks.push_back({spatial, parameter, support, edge, use.parameter_tolerance, {}});
+        }
+      }
+    };
+    add_loop(face.outer);
+    for (const auto &hole : face.holes) {
+      add_loop(hole);
+    }
+  }
+  if (checks.size() < minimum_batch_size) {
+    return;
+  }
+
+  threading::parallel_for(IndexRange(checks.size()), 1, [&](IndexRange range) {
+    ScopedParameterCurveProofs worker_proofs;
+    for (const int64_t i : range) {
+      TrimCheck &check = checks[i];
+      check.proof = check_parameter_curve(
+          *check.spatial, *check.parameter, *check.support, *check.edge, check.tolerance);
+    }
+  });
+  // Publish only completed proofs. The ordinary validation still checks every coedge and reports
+  // failures in source order.
+  for (const TrimCheck &check : checks) {
+    if (check.proof.status == ParameterCurveStatus::Verified) {
+      cache->verified.push_back({*check.spatial, *check.parameter, *check.support,
+                                 check.edge->start, check.edge->end, check.tolerance,
+                                 std::nextafter(check.proof.max_bound,
+                                                std::numeric_limits<double>::infinity())});
+    }
+  }
+}
+
 bool detail::verify_source_parameter_curve(const Curve &spatial,
                                            const Curve &parameter,
                                            const Surface &surface,
@@ -5378,43 +5723,45 @@ bool detail::verify_source_parameter_curve(const Curve &spatial,
                                            const Curve *profile,
                                            const Curve *other_profile)
 {
-  const auto verify = [&]() {
-    return check_parameter_curve(
-               spatial, parameter, surface, edge, tolerance, profile, other_profile)
-               .status == ParameterCurveStatus::Verified;
-  };
+  return verify_source_parameter_curve(
+      spatial, parameter, surface, edge, tolerance, profile, other_profile, nullptr);
+}
+
+bool detail::verify_source_parameter_curve(const Curve &spatial,
+                                           const Curve &parameter,
+                                           const Surface &surface,
+                                           const Edge &edge,
+                                           double tolerance,
+                                           const Curve *profile,
+                                           const Curve *other_profile,
+                                           double *r_bound)
+{
   auto *cache = ScopedParameterCurveProofs::current_;
-  if (!cache || profile || other_profile ||
-      (surface.kind != SurfaceKind::Cylinder && surface.kind != SurfaceKind::Sphere &&
-       surface.kind != SurfaceKind::BSpline))
-  {
-    return verify();
+  const bool use_cache = cache && !profile && !other_profile &&
+                         (surface.kind == SurfaceKind::Cylinder ||
+                          surface.kind == SurfaceKind::Sphere ||
+                          surface.kind == SurfaceKind::BSpline);
+  if (use_cache) {
+    if (const auto *proof = cache->find(spatial, parameter, surface, edge, tolerance)) {
+      if (r_bound) {
+        *r_bound = proof->bound;
+      }
+      return true;
+    }
   }
-  const auto same_curve = [](const Curve &a, const Curve &b) {
-    return a.kind == b.kind && a.spline == b.spline && a.origin == b.origin && a.u == b.u &&
-           a.v == b.v && a.w == b.w;
-  };
-  // Multiple working models keep the same immutable spline payloads. Analytic
-  // coefficients and edge intervals can change even when native IDs survive.
-  if (std::any_of(cache->verified.begin(), cache->verified.end(), [&](const auto &proof) {
-        const Surface &saved = proof.surface;
-        return proof.start == edge.start && proof.end == edge.end &&
-               proof.tolerance == tolerance && saved.kind == surface.kind &&
-               saved.spline == surface.spline && saved.origin == surface.origin &&
-               saved.u == surface.u && saved.v == surface.v && saved.w == surface.w &&
-               same_curve(proof.spatial, spatial) && same_curve(proof.parameter, parameter);
-      }))
-  {
-    return true;
-  }
-  if (!verify()) {
+  const auto proof = check_parameter_curve(
+      spatial, parameter, surface, edge, tolerance, profile, other_profile);
+  if (proof.status != ParameterCurveStatus::Verified) {
     return false;
+  }
+  const double upper = std::nextafter(proof.max_bound, std::numeric_limits<double>::infinity());
+  if (r_bound) {
+    *r_bound = upper;
   }
   // Detailed operands can have more than 512 distinct authored edge uses.
   // Keep their completed proofs available throughout cut discovery and assembly.
-  constexpr size_t max_proofs = 4096;
-  if (cache->verified.size() < max_proofs) {
-    cache->verified.push_back({spatial, parameter, surface, edge.start, edge.end, tolerance});
+  if (use_cache && cache->verified.size() < cache->max_proofs) {
+    cache->verified.push_back({spatial, parameter, surface, edge.start, edge.end, tolerance, upper});
   }
   return true;
 }

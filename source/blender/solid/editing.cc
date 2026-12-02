@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "SOL_geometry.hh"
+#include "SOL_parameter_curves.hh"
 #include "affine_source_internal.hh"
 #include "extrusion.hh"
 #include "fillet_intern.hh"
@@ -310,6 +311,15 @@ std::optional<EditResult> duplicate_elements(const Model &model,
                                              std::string *error,
                                              const ValidatedModel *validation)
 {
+  return duplicate_elements(model, std::move(selection), error, validation, nullptr);
+}
+
+std::optional<EditResult> duplicate_elements(const Model &model,
+                                             Selection selection,
+                                             std::string *error,
+                                             const ValidatedModel *validation,
+                                             DuplicateIds *r_ids)
+{
   const bool checked = validation && &validation->model() == &model;
   if (!checked && !validate_source(model, error))
     return {};
@@ -320,10 +330,17 @@ std::optional<EditResult> duplicate_elements(const Model &model,
   }
   if (const auto frame = recover_affine_source(model)) {
     std::string frame_error;
-    auto local = duplicate_elements(frame->model,selection,&frame_error);
+    DuplicateIds local_ids;
+    auto local = duplicate_elements(
+        frame->model, selection, &frame_error, nullptr, r_ids ? &local_ids : nullptr);
     if (local) {
-      auto mapped = apply_affine_source(local->model,frame->transforms,&frame_error);
-      if (mapped) return EditResult{std::move(*mapped),std::move(local->selection)};
+      auto mapped = apply_affine_source(local->model, frame->transforms, &frame_error);
+      if (mapped) {
+        if (r_ids) {
+          *r_ids = std::move(local_ids);
+        }
+        return EditResult{std::move(*mapped), std::move(local->selection)};
+      }
     }
   }
   EditResult result{model, {}};
@@ -414,6 +431,9 @@ std::optional<EditResult> duplicate_elements(const Model &model,
   result.selection = normalize_selection(out, std::move(result.selection));
   if (!(checked ? validation->validate_append(out, error) : validate_source(out, error)))
     return {};
+  if (r_ids) {
+    r_ids->assign(ids.begin(), ids.end());
+  }
   return result;
 }
 
@@ -453,6 +473,7 @@ static std::optional<EditResult> extrude_face_region(const Model &model,
                                                      FaceRegionExtrusionMaps *maps = nullptr,
                                                      const Affine *cap_transform = nullptr)
 {
+  const detail::ScopedParameterCurveProofs parameter_proofs;
   auto direction = [&](Vec3 p) {
     return cap_transform ? cap_transform->columns[0] * p.x +
                                cap_transform->columns[1] * p.y +
@@ -499,12 +520,22 @@ static std::optional<EditResult> extrude_face_region(const Model &model,
   }
   for (const Surface &s : model.surfaces)
     if (selected_surfaces.contains(s.id)) {
+      if (s.kind == SurfaceKind::BSpline) {
+        fail(error, "Extruding a selected B-spline face is not supported");
+        return {};
+      }
       if (s.kind == SurfaceKind::Extrusion || s.kind == SurfaceKind::Ruled ||
           s.kind == SurfaceKind::Cone)
         selected_curves.insert(s.curve);
       if (s.kind == SurfaceKind::Ruled)
         selected_curves.insert(s.other_curve);
     }
+  for (Id id : selected_curves) {
+    if (curve(model, id)->kind == CurveKind::BSpline) {
+      fail(error, "Extruding a face with a B-spline boundary is not supported");
+      return {};
+    }
+  }
 
   std::unordered_map<Id, FaceUse> boundary_edges;
   Set boundary_vertices;
@@ -719,17 +750,17 @@ static std::optional<EditResult> extrude_face_region(const Model &model,
                                 result.selection.faces.back();
   result.selection = normalize_selection(out, std::move(result.selection));
   compact_supports(out);
-  if (!validate(out, error))
+  if (!validate_source(out, error))
     return {};
 
   bool source_is_closed = true;
   for (Id id : selected_faces) {
     std::string ignored;
-    source_is_closed &= validate_body(model, id, &ignored);
+    source_is_closed &= validate_source_body(model, id, &ignored);
   }
   if (source_is_closed)
     for (Id id : result.selection.faces)
-      if (!validate_body(out, id, error))
+      if (!validate_source_body(out, id, error))
         return {};
   return result;
 }
@@ -1424,6 +1455,7 @@ std::optional<EditResult> extrude_faces_individually(const Model &model,
 
 struct PreparedFaceRegionExtrusion::Impl {
   std::shared_ptr<const Model> source;
+  detail::ParameterCurveProofCache parameter_proofs;
   Selection source_selection;
   std::shared_ptr<const Model> template_model;
   Selection result_selection;
@@ -1580,16 +1612,23 @@ PreparedFaceRegionExtrusion &PreparedFaceRegionExtrusion::operator=(
 PreparedFaceRegionExtrusion::~PreparedFaceRegionExtrusion() = default;
 
 std::optional<PreparedFaceRegionExtrusion> PreparedFaceRegionExtrusion::create(
-    std::shared_ptr<const Model> model, Selection selection, std::string *error)
+    std::shared_ptr<const Model> model,
+    Selection selection,
+    std::string *error,
+    const ValidatedModel *validation)
 {
-  if (!model || !validate(*model, error))
+  auto impl = std::make_unique<Impl>();
+  detail::ScopedParameterCurveProofs parameter_proofs(&impl->parameter_proofs);
+  if (validation && validation->matches(model)) {
+    parameter_proofs.reuse_verified_spline_trims(*validation);
+  }
+  if (!model || !validate_source(*model, error))
     return {};
   selection = normalize_selection(*model, std::move(selection));
   if (selection.mode != 4 || selection.faces.empty()) {
     fail(error, "Select a face region to extrude");
     return {};
   }
-  auto impl = std::make_unique<Impl>();
   impl->source = std::move(model);
   impl->source_selection = std::move(selection);
   return PreparedFaceRegionExtrusion(std::move(impl));
@@ -1602,6 +1641,7 @@ std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion:
     fail(error, "Use a nonzero finite extrusion offset");
     return {};
   }
+  const detail::ScopedParameterCurveProofs parameter_proofs(&impl_->parameter_proofs);
 
   if (!impl_->template_model) {
     auto result = extrude_face_region(
@@ -1682,7 +1722,7 @@ std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion:
       return {};
     }
   }
-  if (!validate(model, error))
+  if (!validate_source(model, error))
     return {};
   auto model_ptr = std::make_shared<const Model>(std::move(model));
   auto validation = ValidatedModel::from_validated_extrusion(model_ptr);
@@ -1746,11 +1786,12 @@ std::optional<EditResult> extrude_elements(const Model &model,
       });
   const bool spline_edge_extrusion = has_spline && selection.mode == 2 &&
                                      !selection.edges.empty() && selection.faces.empty();
-  if (has_spline && !spline_edge_extrusion) {
-    fail(error, "Spline geometry currently supports selected-edge extrusion only");
+  const bool face_extrusion = selection.mode == 4 && !selection.faces.empty();
+  if (has_spline && !spline_edge_extrusion && !face_extrusion) {
+    fail(error, "Select a face or edge to extrude on a body with spline geometry");
     return {};
   }
-  if (!checked && !(spline_edge_extrusion ? validate_source(model, error) : validate(model, error)))
+  if (!checked && !(has_spline ? validate_source(model, error) : validate(model, error)))
     return {};
   selection = normalize_selection(model, std::move(selection));
   if (!finite(offset) || !(length(offset) > 0) || selection.vertices.empty()) {
@@ -2108,8 +2149,19 @@ std::optional<EditResult> chamfer(const Model &model,
                                   std::string *error,
                                   BevelCornerStyle corner_style)
 {
-  if (!validate(model, error))
+  const auto can_chamfer_locally = [&]() {
+    return !vertices_only && selection.mode == 2 && selection.edges.size() == 1 &&
+           corner_style == BevelCornerStyle::Sharp;
+  };
+  if (!validate(model, error)) {
+    if (can_chamfer_locally()) {
+      if (error) {
+        error->clear();
+      }
+      return chamfer_single_planar_edge(model, std::move(selection), width, error);
+    }
     return {};
+  }
   selection = normalize_selection(model, std::move(selection));
   if (!std::isfinite(width) || width <= 0) {
     fail(error, "Bevel width must be finite and positive");
@@ -2256,6 +2308,9 @@ std::optional<EditResult> chamfer(const Model &model,
     if (!component.contains(f.id))
       continue;
     if (!linear_face(model, f)) {
+      if (can_chamfer_locally()) {
+        return chamfer_single_planar_edge(model, std::move(selection), width, error);
+      }
       fail(error, "Planar bevel currently requires straight edges and planar faces");
       return {};
     }
