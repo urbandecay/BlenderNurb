@@ -1844,18 +1844,22 @@ bool Session::restore(bContext *C, std::string *error)
     identity.columns = {solid::Vec3{1, 0, 0}, solid::Vec3{0, 1, 0}, solid::Vec3{0, 0, 1}};
     if (!preview_affine(C, identity, error))
       return false;
-    /* Preserve the original floats exactly, including custom normals. */
-    Mesh &mesh = *id_cast<Mesh *>(object_->data);
-    BMesh *bm = mesh.runtime->edit_mesh->bm;
-    const int offset = CustomData_get_offset_named(&bm->ldata, CD_PROP_FLOAT3, "custom_normal");
-    size_t index = 0;
-    for (int i = 0; offset >= 0 && i < bm->totface; ++i) {
-      BMFace *f = BM_face_at_index(bm, i);
-      BMLoop *loop = BM_FACE_FIRST_LOOP(f);
-      do {
-        const auto n = display_normals_[index++];
-        copy_v3_v3(BM_ELEM_CD_GET_FLOAT_P(loop, offset), float3(n.x, n.y, n.z));
-      } while ((loop = loop->next) != BM_FACE_FIRST_LOOP(f));
+    /* Translations leave the normals in place. Restore the original floats only
+     * when a preview captured them for a rotation or deformation. */
+    if (!display_normals_.empty()) {
+      Mesh &mesh = *id_cast<Mesh *>(object_->data);
+      BMesh *bm = mesh.runtime->edit_mesh->bm;
+      const int offset = CustomData_get_offset_named(&bm->ldata, CD_PROP_FLOAT3, "custom_normal");
+      BLI_assert(offset < 0 || display_normals_.size() == bm->totloop);
+      size_t index = 0;
+      for (int i = 0; offset >= 0 && i < bm->totface; ++i) {
+        BMFace *f = BM_face_at_index(bm, i);
+        BMLoop *loop = BM_FACE_FIRST_LOOP(f);
+        do {
+          const auto n = display_normals_[index++];
+          copy_v3_v3(BM_ELEM_CD_GET_FLOAT_P(loop, offset), float3(n.x, n.y, n.z));
+        } while ((loop = loop->next) != BM_FACE_FIRST_LOOP(f));
+      }
     }
     display_preview_ = false;
     display_restored_ = true;

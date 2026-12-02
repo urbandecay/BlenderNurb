@@ -49,6 +49,12 @@ def _fillet_rotation_cancel_and_undo(native=False):
         obj = window.view_layer.objects.active
         tuple(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).bound_box)
     before_normals = normals()
+    yield e.g().x().text('0.35')
+    t.assertNotEqual(positions(), before)
+    t.assertEqual(normals(), before_normals)
+    yield e.esc()
+    t.assertEqual(positions(), before)
+    t.assertEqual(normals(), before_normals)
     yield e.r().z().text('20').esc()
     t.assertEqual(positions(), before)
     t.assertEqual(normals(), before_normals)
