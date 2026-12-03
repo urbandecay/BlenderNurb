@@ -161,6 +161,7 @@ void MESH_OT_dupli_extrude_cursor(wmOperatorType *ot);
 /* *** `editmesh_extrude_path.cc` *** */
 
 void MESH_OT_extrude_along_path(wmOperatorType *ot);
+void MESH_OT_carve_along_path(wmOperatorType *ot);
 
 /* *** `editmesh_extrude_screw.cc` *** */
 

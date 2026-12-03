@@ -10,18 +10,22 @@
 #include <charconv>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "BLI_array.hh"
+#include "BLI_listbase.h"
 #include "BLI_map.hh"
 #include "BLI_math_color.h"
 #include "BLI_math_geom.h"
 #include "BLI_math_matrix.h"
+#include "BLI_math_matrix.hh"
 #include "BLI_math_rotation.h"
 #include "BLI_math_vector.hh"
 #include "BLI_polyfill_2d.h"
 #include "BLI_set.hh"
 #include "BLI_string_ref.hh"
+#include "BLI_utildefines.h"
 #include "BLI_vector.hh"
 
 #include "DNA_material_types.h"
@@ -34,7 +38,9 @@
 #include "BKE_context.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_layer.hh"
+#include "BKE_main.hh"
 #include "BKE_material.hh"
+#include "BKE_mesh.hh"
 #include "BKE_report.hh"
 #include "BKE_screen.hh"
 #include "BKE_studiolight.h"
@@ -60,15 +66,25 @@
 #include "WM_types.hh"
 #include "wm_cursors.hh"
 
+#include "tools/bmesh_boolean.hh"
+#include "tools/bmesh_intersect.hh"
+
 #include "mesh_intern.hh"
 
 namespace blender {
 namespace {
 
 enum Output { Faces, Edges, Profiles };
-constexpr StringRef tool_id = "builtin.extrude_along_path";
-constexpr const char *option_names[] = {"use_rake", "use_fan", "flip_normals", "separate",
-                                        "delete_path"};
+constexpr StringRef extrude_tool_id = "builtin.extrude_along_path";
+constexpr StringRef carve_tool_id = "builtin.carve_along_path";
+constexpr const char *extrude_options[] = {"use_rake", "use_fan", "flip_normals", "separate",
+                                          "delete_path"};
+constexpr const char *carve_options[] = {"invert", "keep_profile"};
+
+static bool is_carve(const wmOperator &op)
+{
+  return StringRef(op.type->idname) == "MESH_OT_carve_along_path";
+}
 
 struct Path {
   Vector<BMVert *> verts;
@@ -95,12 +111,19 @@ struct Profile {
   Map<BMVert *, int> indices;
 };
 
+struct CarveSection {
+  Vector<float3> positions;
+  Vector<ProfileEdge> edges;
+  Vector<ProfileEdge> closure;
+};
+
 struct SweepFace {
   Vector<int, 4> verts;
   BMFace *example;
 };
 
 struct Sweep {
+  int profile_size = 0;
   Array<float3> positions;
   Vector<int2> lines;
   Vector<SweepFace> faces;
@@ -118,25 +141,45 @@ struct SweepPreview {
 };
 
 struct Settings {
-  Output output;
-  bool rake, fan, flip, separate, delete_path;
+  Output output = Faces;
+  bool rake = false, fan = false, flip = false, separate = false, delete_path = false;
+  bool carve, invert = false, keep_profile = false;
 
-  explicit Settings(PointerRNA *ptr)
-      : output(Output(RNA_enum_get(ptr, "output"))),
-        rake(RNA_boolean_get(ptr, "use_rake")),
-        fan(RNA_boolean_get(ptr, "use_fan")),
-        flip(RNA_boolean_get(ptr, "flip_normals")),
-        separate(RNA_boolean_get(ptr, "separate")),
-        delete_path(RNA_boolean_get(ptr, "delete_path"))
+  explicit Settings(const wmOperator &op) : carve(is_carve(op))
   {
+    PointerRNA *ptr = op.ptr;
+    if (carve) {
+      invert = RNA_boolean_get(ptr, "invert");
+      keep_profile = RNA_boolean_get(ptr, "keep_profile");
+      return;
+    }
+    output = Output(RNA_enum_get(ptr, "output"));
+    rake = RNA_boolean_get(ptr, "use_rake");
+    fan = RNA_boolean_get(ptr, "use_fan");
+    flip = RNA_boolean_get(ptr, "flip_normals");
+    separate = RNA_boolean_get(ptr, "separate");
+    delete_path = RNA_boolean_get(ptr, "delete_path");
   }
 
   bool operator==(const Settings &) const = default;
 };
 
+struct BMeshDeleter {
+  void operator()(BMesh *mesh) const
+  {
+    BM_mesh_free(mesh);
+  }
+};
+using OwnedBMesh = std::unique_ptr<BMesh, BMeshDeleter>;
+
 struct ModalData {
   Object *object;
+  Mesh *host;
   BMesh *mesh;
+  OwnedBMesh carve_source;
+  BMesh *shown_carve = nullptr;
+  Array<std::array<BMLoop *, 3>> source_triangles;
+  const char *preview_error = nullptr;
   int3 topology_size;
   ScrArea *area;
   ARegion *region;
@@ -145,8 +188,10 @@ struct ModalData {
   wmTimer *timer = nullptr;
   ViewOpsData *navigation = nullptr;
   bool from_tool = false;
+  bool carve = false;
   Vector<BMVert *> excluded_selection;
   Profile profile;
+  std::optional<CarveSection> carve_section;
   Set<BMEdge *> profile_edges;
   Path path;
   Path hover;
@@ -163,7 +208,9 @@ static int3 topology_size(const BMesh &bm)
 static bool preview_mesh_is_current(const ModalData &data)
 {
   const BMEditMesh *em = BKE_editmesh_from_object(data.object);
-  return em != nullptr && em->bm == data.mesh && topology_size(*em->bm) == data.topology_size;
+  return em != nullptr && (data.shown_carve ? em->bm == data.shown_carve :
+                                             em->bm == data.mesh &&
+                                                 topology_size(*em->bm) == data.topology_size);
 }
 
 static Vector<BMVert *> selected_component(BMVert *seed)
@@ -186,7 +233,9 @@ static Vector<BMVert *> selected_component(BMVert *seed)
   return verts;
 }
 
-static Profile selected_profile(BMesh *bm, const Span<BMVert *> excluded_selection)
+static Profile selected_profile(BMesh *bm,
+                                const Span<BMVert *> excluded_selection,
+                                const bool carve)
 {
   Profile profile;
   const Set<BMVert *> excluded(excluded_selection);
@@ -205,7 +254,9 @@ static Profile selected_profile(BMesh *bm, const Span<BMVert *> excluded_selecti
   Set<BMFace *> profile_faces;
   BMFace *face;
   BM_ITER_MESH (face, &iter, bm, BM_FACES_OF_MESH) {
-    if (!BM_elem_flag_test(face, BM_ELEM_SELECT)) {
+    if (BM_elem_flag_test(face, BM_ELEM_HIDDEN) ||
+        (!carve && !BM_elem_flag_test(face, BM_ELEM_SELECT)))
+    {
       continue;
     }
     BMIter vert_iter;
@@ -225,7 +276,8 @@ static Profile selected_profile(BMesh *bm, const Span<BMVert *> excluded_selecti
 
   BMEdge *edge;
   BM_ITER_MESH (edge, &iter, bm, BM_EDGES_OF_MESH) {
-    if (!BM_elem_flag_test(edge, BM_ELEM_SELECT) || !profile.indices.contains(edge->v1) ||
+    if (BM_elem_flag_test(edge, BM_ELEM_HIDDEN) ||
+        (!carve && !BM_elem_flag_test(edge, BM_ELEM_SELECT)) || !profile.indices.contains(edge->v1) ||
         !profile.indices.contains(edge->v2))
     {
       continue;
@@ -623,26 +675,132 @@ static float3 fan_direction(const float3 &previous, const float3 &last)
   return 2.0f * math::dot(before, direction) * direction - before;
 }
 
+/* An open cutter profile must cross the target surface at its ends. Continue an endpoint
+ * that lands on a target face slightly outside it, without moving the input profile. */
+static CarveSection prepare_carve_section(Object &object, const Profile &profile)
+{
+  CarveSection section;
+  auto &positions = section.positions;
+  auto &edges = section.edges;
+  const BMEditMesh &em = *BKE_editmesh_from_object(&object);
+  const float4x4 &world = object.object_to_world();
+  const float4x4 &local = object.world_to_object();
+  const float4x4 normal_to_world = math::transpose(local);
+  /* A point touching the target can define where the cut opens onto its surface.
+   * Keep it in the section so the closure does not run through the workpiece. */
+  for (const BMVert *vert : profile.verts) {
+    positions.append(float3(vert->co));
+  }
+  edges = profile.edges;
+
+  Array<int> valence(profile.verts.size(), 0);
+  Array<int> neighbor(profile.verts.size(), -1);
+  Vector<int> ends;
+  Vector<float3> end_normals;
+  for (const ProfileEdge &edge : profile.edges) {
+    const int a = edge.verts.x, b = edge.verts.y;
+    valence[a]++;
+    valence[b]++;
+    neighbor[a] = b;
+    neighbor[b] = a;
+  }
+  for (const int i : profile.verts.index_range()) {
+    if (valence[i] != 1) {
+      continue;
+    }
+    const float3 point = math::transform_point(world, positions[i]);
+    const float3 other = math::transform_point(world, positions[neighbor[i]]);
+    const float3 outgoing = math::normalize(point - other);
+    float best_alignment = 1e-6f;
+    float3 end = point;
+    float3 outward(0);
+    for (const auto &triangle : em.looptris) {
+      BMFace *face = triangle[0]->f;
+      if (BM_elem_flag_test(face, BM_ELEM_HIDDEN) || profile.faces.as_span().contains(face)) {
+        continue;
+      }
+      const float3 a = math::transform_point(world, float3(triangle[0]->v->co));
+      const float3 b = math::transform_point(world, float3(triangle[1]->v->co));
+      const float3 c = math::transform_point(world, float3(triangle[2]->v->co));
+      const float3 normal = math::normalize(
+          math::transform_direction(normal_to_world, float3(face->no)));
+      const float alignment = math::dot(outgoing, normal);
+      if (alignment <= best_alignment) {
+        continue;
+      }
+      const float size = std::max({math::distance(a, b), math::distance(b, c), math::distance(c, a)});
+      float3 closest;
+      closest_on_tri_to_point_v3(closest, point, a, b, c);
+      if (math::distance(closest, point) <= std::max(size * 1e-5f, 1e-7f)) {
+        best_alignment = alignment;
+        end = point + normal * (size * 0.01f - math::dot(point - a, normal));
+        outward = normal;
+      }
+    }
+    if (best_alignment > 1e-6f) {
+      ends.append(positions.size());
+      edges.append({nullptr, int2(i, positions.size()), true, nullptr});
+      positions.append(math::transform_point(local, end));
+    }
+    else {
+      ends.append(i);
+    }
+    end_normals.append(outward);
+  }
+  /* A loop sweep should remove the material enclosed by the drawn profile. Close
+   * its open side outside the two supporting faces, where it won't cut the cap. */
+  if (ends.size() == 2 && edges.size() > 1) {
+    const float3 n1 = end_normals[0], n2 = end_normals[1];
+    const float cosine = math::dot(n1, n2);
+    const float determinant = 1.0f - cosine * cosine;
+    if (n1 != float3(0) && n2 != float3(0) && determinant > 1e-4f && cosine < 0.999f) {
+      const float3 a = math::transform_point(world, positions[ends[0]]);
+      const float3 b = math::transform_point(world, positions[ends[1]]);
+      const float3 middle = (a + b) * .5f;
+      const float d1 = math::dot(a - middle, n1), d2 = math::dot(b - middle, n2);
+      const float3 corner = middle + ((d1 - cosine * d2) * n1 + (d2 - cosine * d1) * n2) /
+                                         determinant;
+      const int index = int(positions.size());
+      positions.append(math::transform_point(local, corner));
+      section.closure.append({nullptr, int2(ends[0], index), true, nullptr});
+      section.closure.append({nullptr, int2(index, ends[1]), true, nullptr});
+    }
+    else {
+      section.closure.append({nullptr, int2(ends[0], ends[1]), true, nullptr});
+    }
+  }
+  return section;
+}
+
 /* Project the profile along each segment onto the angle-bisecting plane at the next
  * station. Propagate in both directions when the anchor is on an interior corner. */
 static const char *sweep_geometry(const Profile &profile,
                                   const Path &path,
                                   const Settings &settings,
+                                  const std::optional<CarveSection> &carve_section,
                                   Sweep &result)
 {
   result = {};
   if (profile.verts.is_empty()) {
-    return N_("Select a profile to extrude");
+    return N_("Select a profile first");
   }
   if (path.segments() == 0 || !path.verts.index_range().contains(path.anchor)) {
-    return N_("Pick a path before extruding");
+    return N_("Pick a path first");
   }
 
-  const int64_t profile_size = profile.verts.size();
+  if (carve_section && carve_section->edges.is_empty()) {
+    return N_("Select a connected profile with edges to carve");
+  }
+  const Span<ProfileEdge> profile_edges = carve_section ? carve_section->edges.as_span() :
+                                                        profile.edges.as_span();
+  const int64_t profile_size = carve_section ? carve_section->positions.size() :
+                                             profile.verts.size();
   const int stations = int(path.verts.size());
   if (profile_size * stations > INT_MAX) {
     return N_("The profile and path generate too many vertices");
   }
+  result.profile_size = int(profile_size);
+  const IndexRange profile_range(profile_size);
   const IndexRange range(stations);
   const auto point = [&](const int station) { return float3(path.verts[station]->co); };
   const auto slot = [&](const int step, const int index) { return int(step * profile_size + index); };
@@ -708,8 +866,8 @@ static const char *sweep_geometry(const Profile &profile,
     anchor_direction = anchor_plane;
     anchor_divisor = 1.0f;
   }
-  for (const int i : profile.verts.index_range()) {
-    const float3 co(profile.verts[i]->co);
+  for (const int i : profile_range) {
+    const float3 co = carve_section ? carve_section->positions[i] : float3(profile.verts[i]->co);
     const float distance = math::dot(anchor_co - co, anchor_plane);
     result.positions[slot(path.anchor, i)] = co + (distance / anchor_divisor) * anchor_direction;
   }
@@ -720,7 +878,7 @@ static const char *sweep_geometry(const Profile &profile,
     if (math::abs(divisor) < 1e-6f) {
       return false;
     }
-    for (const int i : profile.verts.index_range()) {
+    for (const int i : profile_range) {
       const float3 co = result.positions[slot(from, i)];
       result.positions[slot(to, i)] = co + (math::dot(point(to) - co, normal) / divisor) * direction;
     }
@@ -753,7 +911,7 @@ static const char *sweep_geometry(const Profile &profile,
   }
 
   Array<bool> has_edge(profile_size, false);
-  for (const ProfileEdge &edge : profile.edges) {
+  for (const ProfileEdge &edge : profile_edges) {
     const int a = edge.verts[0], b = edge.verts[1];
     has_edge[a] = has_edge[b] = true;
     if (settings.output == Profiles) {
@@ -768,8 +926,17 @@ static const char *sweep_geometry(const Profile &profile,
       }
     }
   }
+  if (carve_section && path.closed) {
+    for (const ProfileEdge &edge : carve_section->closure) {
+      const int a = edge.verts.x, b = edge.verts.y;
+      for (const int i : directions.index_range()) {
+        const int next = following(i);
+        result.faces.append({{slot(i, a), slot(i, b), slot(next, b), slot(next, a)}, nullptr});
+      }
+    }
+  }
   for (const int i : profile.verts.index_range()) {
-    if (!has_edge[i]) {
+    if (!has_edge[i] && !settings.carve) {
       if (settings.output == Profiles) {
         for (const int j : range) {
           result.lines.append(int2(slot(j, i), slot(j, i)));
@@ -783,7 +950,9 @@ static const char *sweep_geometry(const Profile &profile,
   for (const int i : range) {
     /* Faces sweeps the profile edges. A filled profile at the open start is
      * also projected there, as in the source tool. Profiles copies every section. */
-    if (settings.output == Faces && (!at_open_end || i != path.anchor)) {
+    const bool copy_face = settings.carve ? !path.closed && ELEM(i, 0, stations - 1) :
+                                            at_open_end && i == path.anchor;
+    if (settings.output == Faces && !copy_face) {
       continue;
     }
     for (BMFace *face : profile.faces) {
@@ -795,6 +964,29 @@ static const char *sweep_geometry(const Profile &profile,
         copy.verts.append(slot(i, profile.indices.lookup(vert)));
       }
       result.faces.append(std::move(copy));
+    }
+  }
+  if (settings.carve && !path.closed && profile.faces.is_empty()) {
+    /* A closed wire profile defines a volume. Open profiles still make an open
+     * cutter, so inversion can choose either side of the swept surface. */
+    Vector<BMEdge *> boundary;
+    for (const ProfileEdge &edge : profile_edges) {
+      if (edge.edge != nullptr) {
+        boundary.append(edge.edge);
+      }
+    }
+    if (boundary.size() == profile_edges.size()) {
+      const Path loop = order_path_edges(boundary);
+      if (loop.closed) {
+        for (const int end : {0, stations - 1}) {
+          SweepFace cap;
+          cap.example = nullptr;
+          for (BMVert *vert : loop.verts) {
+            cap.verts.append(slot(end, profile.indices.lookup(vert)));
+          }
+          result.faces.append(std::move(cap));
+        }
+      }
     }
   }
   return nullptr;
@@ -886,25 +1078,21 @@ static bool delete_loose_path(BMesh *bm, const Path &path, const Profile &profil
   return all_removed;
 }
 
-static wmOperatorStatus apply_sweep(bContext *C,
-                                    wmOperator *op,
-                                    Object &object,
-                                    const Path &path,
-                                    const Profile &profile,
+static Vector<BMFace *> append_sweep(BMesh *bm,
+                                    const Span<BMVert *> profile_verts,
                                     const Sweep &sweep,
-                                    const Settings &settings)
+                                    const bool copy_face_attributes)
 {
-  BMEditMesh *em = BKE_editmesh_from_object(&object);
-  BMesh *bm = em->bm;
-  const int profile_size = int(profile.verts.size());
   Array<BMVert *> verts(sweep.positions.size(), nullptr);
-  EDBM_flag_disable_all(em, BM_ELEM_SELECT);
   const auto get_vert = [&](const int index) {
     BMVert *&vert = verts[index];
     if (vert == nullptr) {
       /* Sweep vertices are new even when a section coincides with the profile.
        * Separate controls object ownership; both modes leave the source mesh intact. */
-      BMVert *example = profile.verts[index % profile_size];
+      const int section_index = index % sweep.profile_size;
+      BMVert *example = profile_verts.index_range().contains(section_index) ?
+                            profile_verts[section_index] :
+                            nullptr;
       vert = BM_vert_create(bm, sweep.positions[index], example, BM_CREATE_NOP);
       BM_vert_select_set(bm, vert, true);
     }
@@ -917,17 +1105,287 @@ static wmOperatorStatus apply_sweep(bContext *C,
       BM_edge_select_set(bm, BM_edge_create(bm, a, b, nullptr, BM_CREATE_NO_DOUBLE), true);
     }
   }
+  Vector<BMFace *> created_faces;
   for (const SweepFace &face : sweep.faces) {
     Vector<BMVert *, 4> corners;
     for (const int index : face.verts) {
       corners.append(get_vert(index));
     }
-    BMFace *created = BM_face_create_verts(
-        bm, corners.data(), corners.size(), face.example, BM_CREATE_NO_DOUBLE, true);
+    BMFace *created = BM_face_create_verts(bm,
+                                          corners.data(),
+                                          corners.size(),
+                                          copy_face_attributes ? face.example : nullptr,
+                                          BM_CREATE_NO_DOUBLE,
+                                          true);
     if (created != nullptr) {
       BM_face_select_set(bm, created, true);
+      created_faces.append(created);
     }
   }
+  return created_faces;
+}
+
+static void update_edit_mesh(Mesh &mesh)
+{
+  EDBMUpdate_Params params{};
+  params.calc_looptris = true;
+  params.calc_normals = true;
+  params.is_destructive = true;
+  EDBM_update(&mesh, &params);
+}
+
+#ifdef WITH_GMP
+/* Only consume profile components that belong entirely to the cutter. */
+static Vector<BMVert *> loose_profile_vertices(const Profile &profile, const Path &path)
+{
+  const Set<BMFace *> source_faces(profile.faces);
+  Set<BMEdge *> source_edges;
+  for (const ProfileEdge &edge : profile.edges) {
+    source_edges.add(edge.edge);
+  }
+  for (const int i : IndexRange(path.segments())) {
+    BMEdge *edge = BM_edge_exists(path.verts[i], path.verts[(i + 1) % path.verts.size()]);
+    if (edge != nullptr && BM_edge_is_wire(edge)) {
+      source_edges.add(edge);
+    }
+  }
+  Set<BMVert *> attached;
+  Vector<BMVert *> pending;
+  for (BMVert *vert : profile.verts) {
+    BMIter iter;
+    bool touches_target = false;
+    BMEdge *edge;
+    BM_ITER_ELEM (edge, &iter, vert, BM_EDGES_OF_VERT) {
+      if (!source_edges.contains(edge)) {
+        touches_target = true;
+        break;
+      }
+    }
+    if (!touches_target) {
+      BMFace *face;
+      BM_ITER_ELEM (face, &iter, vert, BM_FACES_OF_VERT) {
+        if (!source_faces.contains(face)) {
+          touches_target = true;
+          break;
+        }
+      }
+    }
+    if (touches_target) {
+      attached.add_new(vert);
+      pending.append(vert);
+    }
+  }
+  for (int i = 0; i < pending.size(); i++) {
+    BMIter iter;
+    BMEdge *edge;
+    BM_ITER_ELEM (edge, &iter, pending[i], BM_EDGES_OF_VERT) {
+      BMVert *other = BM_edge_other_vert(edge, pending[i]);
+      if (source_edges.contains(edge) && profile.indices.contains(other) && attached.add(other)) {
+        pending.append(other);
+      }
+    }
+  }
+  Vector<BMVert *> loose;
+  for (BMVert *vert : profile.verts) {
+    if (!attached.contains(vert)) {
+      loose.append(vert);
+    }
+  }
+  return loose;
+}
+#endif
+
+static OwnedBMesh build_carve(BMesh &source,
+                             const Path &path,
+                             const Profile &profile,
+                             const Sweep &sweep,
+                             const Settings &settings,
+                             const char *&error)
+{
+#ifndef WITH_GMP
+  UNUSED_VARS(source, path, profile, sweep, settings);
+  error = N_("Carve Along Path requires the Exact Boolean solver");
+  return {};
+#else
+  OwnedBMesh staged(BM_mesh_copy(&source));
+  BMesh *bm = staged.get();
+  BM_mesh_elem_table_ensure(bm, BM_VERT | BM_FACE);
+  const auto copy_vertex = [&](BMVert *vert) {
+    return BM_vert_at_index(bm, BM_elem_index_get(vert));
+  };
+  Profile mapped;
+  for (BMVert *vert : profile.verts) {
+    BMVert *copy = copy_vertex(vert);
+    mapped.indices.add_new(copy, mapped.verts.size());
+    mapped.verts.append(copy);
+  }
+  Path path_copy = path;
+  for (BMVert *&vert : path_copy.verts) {
+    vert = copy_vertex(vert);
+  }
+  Set<BMVert *> loose;
+  for (BMVert *vert : loose_profile_vertices(profile, path)) {
+    loose.add(copy_vertex(vert));
+  }
+  Vector<BMFace *> kept_faces;
+  if (settings.keep_profile) {
+    for (BMFace *face : profile.faces) {
+      if (loose.contains(copy_vertex(BM_FACE_FIRST_LOOP(face)->v))) {
+        kept_faces.append(BM_face_at_index(bm, BM_elem_index_get(face)));
+      }
+    }
+  }
+
+  /* The target uses the original topology. Only the loose construction path and
+   * detached profile are consumed, and only on the copy until the cut succeeds. */
+  delete_loose_path(bm, path_copy, mapped);
+  if (!settings.keep_profile) {
+    for (BMVert *vert : loose) {
+      BM_vert_kill(bm, vert);
+    }
+  }
+  for (BMFace *face : kept_faces) {
+    BM_elem_flag_enable(face, BM_ELEM_HIDDEN);
+  }
+  Vector<BMVert *> kept_points;
+  Set<BMFace *> target_faces;
+  BMIter iter;
+  BMVert *vert;
+  BM_ITER_MESH (vert, &iter, bm, BM_VERTS_OF_MESH) {
+    if (vert->e == nullptr && !BM_elem_flag_test(vert, BM_ELEM_HIDDEN)) {
+      kept_points.append(vert);
+      BM_elem_flag_enable(vert, BM_ELEM_HIDDEN);
+    }
+  }
+  BMFace *face;
+  BM_ITER_MESH (face, &iter, bm, BM_FACES_OF_MESH) {
+    if (!BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
+      target_faces.add(face);
+    }
+  }
+  if (target_faces.is_empty()) {
+    error = N_("There are no target faces to carve in the active mesh");
+    return {};
+  }
+  BM_mesh_elem_hflag_disable_all(bm, BM_ALL_NOLOOP, BM_ELEM_SELECT, false);
+  const Vector<BMFace *> cutter_faces = append_sweep(bm, {}, sweep, false);
+  if (cutter_faces.is_empty()) {
+    error = N_("The swept profile did not produce cutter faces");
+    return {};
+  }
+  BM_mesh_normals_update(bm);
+  BMO_op_callf(bm, BMO_FLAG_DEFAULTS, "recalc_face_normals faces=%hf", BM_ELEM_SELECT);
+  bool closed = true;
+  for (BMFace *cutter : cutter_faces) {
+    BMEdge *edge;
+    BM_ITER_ELEM (edge, &iter, cutter, BM_EDGES_OF_FACE) {
+      closed &= BM_edge_is_manifold(edge);
+    }
+  }
+  if (path.closed && !closed) {
+    error = N_("The profile could not form a closed cut around this loop");
+    return {};
+  }
+  if (settings.invert && !closed) {
+    BMO_op_callf(bm,
+                 BMO_FLAG_DEFAULTS,
+                 "reverse_faces faces=%hf flip_multires=%b",
+                 BM_ELEM_SELECT,
+                 true);
+  }
+  const auto operand = [](BMFace *face, void *) {
+    return BM_elem_flag_test(face, BM_ELEM_HIDDEN) ? -1 :
+                                                   int(BM_elem_flag_test(face, BM_ELEM_SELECT));
+  };
+  Array<std::array<BMLoop *, 3>> looptris(poly_to_tri_count(bm->totface, bm->totloop));
+  BM_mesh_calc_tessellation(bm, looptris);
+  BM_mesh_boolean(bm,
+                  looptris,
+                  operand,
+                  nullptr,
+                  2,
+                  false,
+                  true,
+                  false,
+                  settings.invert && closed ? BMESH_ISECT_BOOLEAN_ISECT :
+                                              BMESH_ISECT_BOOLEAN_DIFFERENCE);
+
+  int remaining_faces = 0;
+  Vector<BMFace *> changed_faces;
+  Set<BMFace *> affected;
+  BM_ITER_MESH (face, &iter, bm, BM_FACES_OF_MESH) {
+    if (!BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
+      remaining_faces++;
+      if (!target_faces.contains(face)) {
+        changed_faces.append(face);
+        affected.add_new(face);
+      }
+    }
+  }
+  if ((changed_faces.is_empty() && remaining_faces == target_faces.size()) ||
+      (settings.invert && remaining_faces == 0))
+  {
+    error = N_("The swept cutter did not cut the target");
+    return {};
+  }
+  /* The BMesh solver can reuse cutter faces with their old winding. Reconcile
+   * the connected cut surfaces while preserving the winding of untouched shells. */
+  if (!changed_faces.is_empty()) {
+    BM_mesh_elem_hflag_disable_all(bm, BM_ALL_NOLOOP, BM_ELEM_SELECT, false);
+    for (int i = 0; i < changed_faces.size(); i++) {
+      BMFace *current = changed_faces[i];
+      BM_face_select_set(bm, current, true);
+      BMIter corner_iter;
+      BMLoop *corner;
+      BM_ITER_ELEM (corner, &corner_iter, current, BM_LOOPS_OF_FACE) {
+        BMIter face_iter;
+        BMFace *neighbor;
+        BM_ITER_ELEM (neighbor, &face_iter, corner->e, BM_FACES_OF_EDGE) {
+          if (!BM_elem_flag_test(neighbor, BM_ELEM_HIDDEN) && affected.add(neighbor)) {
+            changed_faces.append(neighbor);
+          }
+        }
+      }
+    }
+    BM_mesh_normals_update(bm);
+    BMO_op_callf(bm, BMO_FLAG_DEFAULTS, "recalc_face_normals faces=%hf", BM_ELEM_SELECT);
+  }
+  for (BMFace *kept : kept_faces) {
+    BM_elem_flag_disable(kept, BM_ELEM_HIDDEN);
+  }
+  for (BMVert *point : kept_points) {
+    BM_elem_flag_disable(point, BM_ELEM_HIDDEN);
+  }
+  return staged;
+#endif
+}
+
+static wmOperatorStatus apply_sweep(bContext *C,
+                                    wmOperator *op,
+                                    Object &object,
+                                    const Path &path,
+                                    const Profile &profile,
+                                    const Sweep &sweep,
+                                    const Settings &settings)
+{
+  if (settings.carve) {
+    BMEditMesh *em = BKE_editmesh_from_object(&object);
+    const char *error = nullptr;
+    OwnedBMesh result = build_carve(*em->bm, path, profile, sweep, settings, error);
+    if (!result) {
+      BKE_report(op->reports, RPT_WARNING, error);
+      return OPERATOR_CANCELLED;
+    }
+    BM_mesh_free(em->bm);
+    em->bm = result.release();
+    EDBM_flag_disable_all(em, BM_ELEM_SELECT);
+    update_edit_mesh(*id_cast<Mesh *>(object.data));
+    return OPERATOR_FINISHED;
+  }
+  BMEditMesh *em = BKE_editmesh_from_object(&object);
+  BMesh *bm = em->bm;
+  EDBM_flag_disable_all(em, BM_ELEM_SELECT);
+  append_sweep(bm, profile.verts, sweep, true);
   if (!sweep.faces.is_empty()) {
     EDBM_op_callf(em, op, "recalc_face_normals faces=%hf", BM_ELEM_SELECT);
     if (settings.flip) {
@@ -942,11 +1400,7 @@ static wmOperatorStatus apply_sweep(bContext *C,
   }
   /* The temporary selection is used for normal processing and separation. */
   EDBM_flag_disable_all(em, BM_ELEM_SELECT);
-  EDBMUpdate_Params params{};
-  params.calc_looptris = true;
-  params.calc_normals = true;
-  params.is_destructive = true;
-  EDBM_update(id_cast<Mesh *>(object.data), &params);
+  update_edit_mesh(*id_cast<Mesh *>(object.data));
   return OPERATOR_FINISHED;
 }
 
@@ -1158,7 +1612,9 @@ static void draw_sweep(const bContext *C, ARegion *region, void *user_data)
   const float line_width = GPU_line_width_get();
   GPU_matrix_push();
   GPU_matrix_mul(data.object->object_to_world().ptr());
-  draw_sweep_geometry(data, *v3d, *rv3d);
+  if (!data.carve) {
+    draw_sweep_geometry(data, *v3d, *rv3d);
+  }
 
   const uint pos = GPU_vertformat_attr_add(
       immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32_32);
@@ -1175,7 +1631,7 @@ static void draw_sweep(const bContext *C, ARegion *region, void *user_data)
     immEnd();
   };
   GPU_line_width(2.0f * UI_SCALE_FAC);
-  if (data.preview.sweep.positions.is_empty()) {
+  if (data.preview.sweep.positions.is_empty() && data.shown_carve == nullptr) {
     draw_path(path, {0.98f, 0.56f, 0.22f});
   }
   GPU_depth_test(GPU_DEPTH_NONE);
@@ -1218,13 +1674,14 @@ static wmOperatorStatus sweep_exec(bContext *C, wmOperator *op)
 {
   Object &object = *CTX_data_edit_object(C);
   BMesh *bm = BKE_editmesh_from_object(&object)->bm;
+  const Settings settings(*op);
   Path path = read_path(bm, op->ptr);
   Vector<BMVert *> excluded_selection;
   if (path.verts.is_empty() && RNA_string_get(op->ptr, "path").empty()) {
     SelectedPath selected = preselected_path(bm);
     path = std::move(selected.path);
     excluded_selection = std::move(selected.excluded);
-    choose_anchor(path, selected_profile(bm, excluded_selection));
+    choose_anchor(path, selected_profile(bm, excluded_selection, settings.carve));
   }
   else {
     const std::string indices = RNA_string_get(op->ptr, "excluded_selection");
@@ -1234,15 +1691,33 @@ static wmOperatorStatus sweep_exec(bContext *C, wmOperator *op)
       return OPERATOR_CANCELLED;
     }
   }
-  const Profile profile = selected_profile(bm, excluded_selection);
-  const Settings settings(op->ptr);
+  const Profile profile = selected_profile(bm, excluded_selection, settings.carve);
+  const auto carve_section = settings.carve ? std::optional(prepare_carve_section(object, profile)) :
+                                             std::nullopt;
   Sweep result;
-  if (const char *error = sweep_geometry(profile, path, settings, result)) {
+  if (const char *error = sweep_geometry(profile, path, settings, carve_section, result)) {
     BKE_report(op->reports, RPT_ERROR, error);
     return OPERATOR_CANCELLED;
   }
   write_path(bm, op->ptr, path, excluded_selection);
   return apply_sweep(C, op, object, path, profile, result, settings);
+}
+
+static void restore_carve_preview(bContext *C, ModalData &data)
+{
+  if (data.shown_carve == nullptr) {
+    return;
+  }
+  Main *bmain = CTX_data_main(C);
+  if (bmain && BLI_findindex(&bmain->meshes, data.host) != -1) {
+    BMEditMesh *em = data.host->runtime->edit_mesh.get();
+    if (em && em->bm == data.shown_carve) {
+      BM_mesh_free(em->bm);
+      em->bm = data.carve_source.release();
+      update_edit_mesh(*data.host);
+    }
+  }
+  data.shown_carve = nullptr;
 }
 
 static void sweep_stop(bContext *C, wmOperator *op)
@@ -1252,6 +1727,7 @@ static void sweep_stop(bContext *C, wmOperator *op)
   if (!data) {
     return;
   }
+  restore_carve_preview(C, *data);
   ED_region_draw_cb_exit(data->region_type, data->draw_handle);
   ED_view3d_navigation_free(C, data->navigation);
   if (data->timer != nullptr) {
@@ -1266,18 +1742,28 @@ static void sweep_stop(bContext *C, wmOperator *op)
   }
 }
 
-static bToolRef *active_sweep_tool(const bContext *C)
+static bToolRef *active_sweep_tool(const bContext *C, const bool carve)
 {
   bToolRef *tool = WM_toolsystem_ref_from_context(C);
-  return tool != nullptr && tool_id == tool->idname ? tool : nullptr;
+  const StringRef id = carve ? carve_tool_id : extrude_tool_id;
+  return tool != nullptr && id == tool->idname ? tool : nullptr;
+}
+
+static Span<const char *> sweep_options(const bool carve)
+{
+  return carve ? Span<const char *>(carve_options, ARRAY_SIZE(carve_options)) :
+                 Span<const char *>(extrude_options, ARRAY_SIZE(extrude_options));
 }
 
 static void read_tool_settings(bToolRef &tool, wmOperator &op)
 {
   PointerRNA props;
   WM_toolsystem_ref_properties_ensure_from_operator(&tool, op.type, &props);
-  RNA_enum_set(op.ptr, "output", RNA_enum_get(&props, "output"));
-  for (const char *name : option_names) {
+  const bool carve = is_carve(op);
+  if (!carve) {
+    RNA_enum_set(op.ptr, "output", RNA_enum_get(&props, "output"));
+  }
+  for (const char *name : sweep_options(carve)) {
     RNA_boolean_set(op.ptr, name, RNA_boolean_get(&props, name));
   }
 }
@@ -1286,8 +1772,11 @@ static void save_tool_settings(bToolRef &tool, wmOperator &op)
 {
   PointerRNA props;
   WM_toolsystem_ref_properties_ensure_from_operator(&tool, op.type, &props);
-  RNA_enum_set(&props, "output", RNA_enum_get(op.ptr, "output"));
-  for (const char *name : option_names) {
+  const bool carve = is_carve(op);
+  if (!carve) {
+    RNA_enum_set(&props, "output", RNA_enum_get(op.ptr, "output"));
+  }
+  for (const char *name : sweep_options(carve)) {
     RNA_boolean_set(&props, name, RNA_boolean_get(op.ptr, name));
   }
 }
@@ -1300,6 +1789,9 @@ static void sweep_status(bContext *C, const ModalData &data)
                                  IFACE_("Click: Pick Face Boundary  •  B: Pick Edge Chain  •  Esc: Cancel") :
                                  IFACE_("Click: Pick Edge Chain or Face  •  Shift-Click: Pick One Edge  •  B: Pick Face Boundary  •  Esc: Cancel"));
   }
+  else if (data.carve) {
+    ED_workspace_status_text(C, IFACE_("Enter: Carve  •  Click: Set Start or Extend Path  •  Shift-Click: Pick One Edge  •  Ctrl-Click: Replace Path  •  B: Face/Edge Pick  •  I: Invert  •  K: Keep Profile  •  Esc: Cancel"));
+  }
   else {
     ED_workspace_status_text(C, IFACE_("Enter: Apply  •  Click: Set Start or Extend Path  •  Shift-Click: Pick One Edge  •  Ctrl-Click: Replace Path  •  B: Face/Edge Pick  •  M: Output  •  R: Rake  •  F: Fan  •  N: Flip  •  S: Separate  •  D: Delete Path  •  Esc: Cancel"));
   }
@@ -1308,9 +1800,39 @@ static void sweep_status(bContext *C, const ModalData &data)
 static void refresh_preview(bContext *C, wmOperator *op, ModalData &data)
 {
   const Path &path = data.path;
+  if (data.carve && path.segments() != 0) {
+    const Settings settings(*op);
+    Sweep sweep;
+    data.preview_error = sweep_geometry(data.profile, path, settings, data.carve_section, sweep);
+    OwnedBMesh result;
+    if (data.preview_error == nullptr) {
+      result = build_carve(*data.mesh, path, data.profile, sweep, settings, data.preview_error);
+    }
+    if (result) {
+      BMEditMesh *em = BKE_editmesh_from_object(data.object);
+      if (data.shown_carve) {
+        BM_mesh_free(em->bm);
+      }
+      else {
+        data.carve_source.reset(em->bm);
+      }
+      em->bm = result.release();
+      data.shown_carve = em->bm;
+      EDBM_flag_disable_all(em, BM_ELEM_SELECT);
+      update_edit_mesh(*data.host);
+      sweep_status(C, data);
+    }
+    else {
+      restore_carve_preview(C, data);
+      ED_workspace_status_text(C, IFACE_(data.preview_error));
+    }
+    ED_region_tag_redraw(data.region);
+    return;
+  }
   if (path.segments() != 0) {
     data.preview = {};
-    if (const char *error = sweep_geometry(data.profile, path, Settings(op->ptr), data.preview.sweep))
+    if (const char *error = sweep_geometry(
+            data.profile, path, Settings(*op), data.carve_section, data.preview.sweep))
     {
       data.preview = {};
       ED_workspace_status_text(C, IFACE_(error));
@@ -1347,13 +1869,80 @@ static int hovered_anchor(const Path &path, const ViewContext &vc, const int mou
   return anchor;
 }
 
+/* While the edit mesh shows the cut, hover and path extension still use the
+ * original edges. The normal viewport selection buffer contains the result. */
+static BMEdge *carve_source_edge(const ModalData &data, const ViewContext &vc)
+{
+  const float2 mouse(vc.mval[0], vc.mval[1]);
+  float distance = math::square(12.0f * UI_SCALE_FAC);
+  BMEdge *nearest = nullptr;
+  BMIter iter;
+  BMEdge *edge;
+  BM_ITER_MESH (edge, &iter, data.mesh, BM_EDGES_OF_MESH) {
+    if (BM_elem_flag_test(edge, BM_ELEM_HIDDEN) || data.profile_edges.contains(edge)) {
+      continue;
+    }
+    float2 a, b;
+    if (ED_view3d_project_float_object(vc.region, edge->v1->co, a, V3D_PROJ_TEST_CLIP_DEFAULT) !=
+            V3D_PROJ_RET_OK ||
+        ED_view3d_project_float_object(vc.region, edge->v2->co, b, V3D_PROJ_TEST_CLIP_DEFAULT) !=
+            V3D_PROJ_RET_OK)
+    {
+      continue;
+    }
+    const float candidate = dist_squared_to_line_segment_v2(mouse, a, b);
+    if (candidate < distance) {
+      distance = candidate;
+      nearest = edge;
+    }
+  }
+  return nearest;
+}
+
+static BMFace *carve_source_face(const ModalData &data, const ViewContext &vc)
+{
+  const float2 mouse(vc.mval[0], vc.mval[1]);
+  float3 origin, direction;
+  if (!ED_view3d_win_to_ray_clipped(
+          vc.depsgraph, vc.region, vc.v3d, mouse, origin, direction, true))
+  {
+    return nullptr;
+  }
+  const float4x4 &local = data.object->world_to_object();
+  origin = math::transform_point(local, origin);
+  direction = math::transform_direction(local, direction);
+  BMFace *nearest = nullptr;
+  float distance = FLT_MAX;
+  for (const auto &tri : data.source_triangles) {
+    BMFace *face = tri[0]->f;
+    if (BM_elem_flag_test(face, BM_ELEM_HIDDEN) || data.profile.faces.as_span().contains(face)) {
+      continue;
+    }
+    float hit;
+    if (isect_ray_tri_v3(origin, direction, tri[0]->v->co, tri[1]->v->co, tri[2]->v->co,
+                        &hit, nullptr) &&
+        hit >= 0 && hit < distance)
+    {
+      distance = hit;
+      nearest = face;
+    }
+  }
+  return nearest;
+}
+
 static void pick_path(bContext *C, wmOperator *op, const wmEvent &event, const bool confirm)
 {
   ModalData &data = *static_cast<ModalData *>(op->customdata);
   ViewContext vc = ED_view3d_viewcontext_init(C, CTX_data_ensure_evaluated_depsgraph(C));
   ED_view3d_viewcontext_init_object(&vc, data.object);
+  /* Unlike depth-buffer picking, X-Ray's screen iterators read the edit mesh directly. */
+  vc.em = BKE_editmesh_from_object(data.object);
+  if (vc.em == nullptr || vc.em->bm != (data.shown_carve ? data.shown_carve : data.mesh)) {
+    return;
+  }
   vc.mval[0] = event.xy[0] - data.region->winrct.xmin;
   vc.mval[1] = event.xy[1] - data.region->winrct.ymin;
+  ED_view3d_init_mats_rv3d(data.object, vc.rv3d);
 
   data.hover = {};
   data.hover_anchor = -1;
@@ -1384,8 +1973,9 @@ static void pick_path(bContext *C, wmOperator *op, const wmEvent &event, const b
   Path candidate;
   const BMEdge *single_extension = nullptr;
   if (!data.pick_face) {
-    BMEdge *edge = EDBM_edge_find_nearest_ex(
-        &vc, &distance, nullptr, false, false, nullptr, bases, &base_index);
+    BMEdge *edge = data.shown_carve ? carve_source_edge(data, vc) :
+                                     EDBM_edge_find_nearest_ex(
+                                         &vc, &distance, nullptr, false, false, nullptr, bases, &base_index);
     if (edge != nullptr && !data.profile_edges.contains(edge)) {
       if (!choosing_path) {
         Path extended = data.path;
@@ -1403,8 +1993,9 @@ static void pick_path(bContext *C, wmOperator *op, const wmEvent &event, const b
     }
   }
   if ((choosing_path || single_edge) && candidate.verts.is_empty()) {
-    BMFace *face = EDBM_face_find_nearest_ex(
-        &vc, &distance, nullptr, true, false, false, nullptr, bases, &base_index);
+    BMFace *face = data.shown_carve ? carve_source_face(data, vc) :
+                                     EDBM_face_find_nearest_ex(
+                                         &vc, &distance, nullptr, true, false, false, nullptr, bases, &base_index);
     if (face != nullptr && !data.profile.faces.as_span().contains(face)) {
       choosing_path = true;
       BMIter iter;
@@ -1440,19 +2031,22 @@ static wmOperatorStatus sweep_invoke(bContext *C, wmOperator *op, const wmEvent 
   }
   Object *object = CTX_data_edit_object(C);
   BMesh *bm = BKE_editmesh_from_object(object)->bm;
+  const bool carve = is_carve(*op);
   if (bm->totvertsel == 0) {
-    BKE_report(op->reports, RPT_WARNING, "Select the profile before starting Extrude Along Path");
+    BKE_report(op->reports, RPT_WARNING, "Select the profile before starting a sweep");
     return OPERATOR_CANCELLED;
   }
   auto data = std::make_unique<ModalData>();
   data->object = object;
+  data->host = id_cast<Mesh *>(object->data);
   data->mesh = bm;
   data->topology_size = topology_size(*bm);
   data->area = CTX_wm_area(C);
   data->region = CTX_wm_region(C);
   data->region_type = data->region->runtime->type;
+  data->carve = carve;
   if (RNA_boolean_get(op->ptr, "from_tool")) {
-    if (bToolRef *tool = active_sweep_tool(C)) {
+    if (bToolRef *tool = active_sweep_tool(C, carve)) {
       data->from_tool = true;
       read_tool_settings(*tool, *op);
     }
@@ -1460,7 +2054,11 @@ static wmOperatorStatus sweep_invoke(bContext *C, wmOperator *op, const wmEvent 
   SelectedPath selected = preselected_path(bm);
   data->path = std::move(selected.path);
   data->excluded_selection = std::move(selected.excluded);
-  data->profile = selected_profile(bm, data->excluded_selection);
+  data->profile = selected_profile(bm, data->excluded_selection, carve);
+  if (carve) {
+    data->carve_section = prepare_carve_section(*object, data->profile);
+    data->source_triangles = Array<std::array<BMLoop *, 3>>(BKE_editmesh_from_object(object)->looptris);
+  }
   for (const ProfileEdge &edge : data->profile.edges) {
     data->profile_edges.add_new(edge.edge);
   }
@@ -1489,7 +2087,7 @@ static wmOperatorStatus sweep_invoke(bContext *C, wmOperator *op, const wmEvent 
 static wmOperatorStatus sweep_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
   ModalData &data = *static_cast<ModalData *>(op->customdata);
-  bToolRef *tool = data.from_tool ? active_sweep_tool(C) : nullptr;
+  bToolRef *tool = data.from_tool ? active_sweep_tool(C, data.carve) : nullptr;
   if (CTX_data_edit_object(C) != data.object || CTX_wm_area(C) != data.area ||
       CTX_wm_region(C) != data.region || (data.from_tool && tool == nullptr) ||
       !preview_mesh_is_current(data))
@@ -1498,9 +2096,9 @@ static wmOperatorStatus sweep_modal(bContext *C, wmOperator *op, const wmEvent *
     return OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
   }
   if (tool != nullptr) {
-    const Settings previous(op->ptr);
+    const Settings previous(*op);
     read_tool_settings(*tool, *op);
-    if (previous != Settings(op->ptr)) {
+    if (previous != Settings(*op)) {
       refresh_preview(C, op, data);
     }
   }
@@ -1550,9 +2148,22 @@ static wmOperatorStatus sweep_modal(bContext *C, wmOperator *op, const wmEvent *
       return OPERATOR_RUNNING_MODAL;
     case EVT_RETKEY:
     case EVT_PADENTER: {
-      const Settings settings(op->ptr);
+      if (data.carve) {
+        if (data.shown_carve == nullptr) {
+          BKE_report(op->reports, RPT_WARNING, data.preview_error ? data.preview_error :
+                                                                  N_("Pick a path first"));
+          return OPERATOR_RUNNING_MODAL;
+        }
+        write_path(data.mesh, op->ptr, data.path, data.excluded_selection);
+        data.shown_carve = nullptr;
+        sweep_stop(C, op);
+        return OPERATOR_FINISHED;
+      }
+      const Settings settings(*op);
       Sweep result;
-      if (const char *error = sweep_geometry(data.profile, data.path, settings, result)) {
+      if (const char *error =
+              sweep_geometry(data.profile, data.path, settings, data.carve_section, result))
+      {
         BKE_report(op->reports, RPT_WARNING, error);
         return OPERATOR_RUNNING_MODAL;
       }
@@ -1569,6 +2180,9 @@ static wmOperatorStatus sweep_modal(bContext *C, wmOperator *op, const wmEvent *
       sweep_status(C, data);
       return OPERATOR_RUNNING_MODAL;
     case EVT_MKEY:
+      if (data.carve) {
+        return OPERATOR_RUNNING_MODAL;
+      }
       RNA_enum_set(op->ptr, "output", (RNA_enum_get(op->ptr, "output") + 1) % 3);
       break;
     case EVT_RKEY:
@@ -1586,6 +2200,12 @@ static wmOperatorStatus sweep_modal(bContext *C, wmOperator *op, const wmEvent *
     case EVT_DKEY:
       toggle = "delete_path";
       break;
+    case EVT_IKEY:
+      toggle = "invert";
+      break;
+    case EVT_KKEY:
+      toggle = "keep_profile";
+      break;
     case MIDDLEMOUSE:
     case WHEELUPMOUSE:
     case WHEELDOWNMOUSE:
@@ -1600,7 +2220,7 @@ static wmOperatorStatus sweep_modal(bContext *C, wmOperator *op, const wmEvent *
       return OPERATOR_RUNNING_MODAL;
   }
 
-  if (toggle != nullptr) {
+  if (toggle != nullptr && RNA_struct_find_property(op->ptr, toggle)) {
     RNA_boolean_set(op->ptr, toggle, !RNA_boolean_get(op->ptr, toggle));
   }
   if (tool != nullptr) {
@@ -1609,6 +2229,28 @@ static wmOperatorStatus sweep_modal(bContext *C, wmOperator *op, const wmEvent *
   }
   refresh_preview(C, op, data);
   return OPERATOR_RUNNING_MODAL;
+}
+
+static void register_sweep_operator(wmOperatorType *ot)
+{
+  ot->poll = sweep_poll;
+  ot->invoke = sweep_invoke;
+  ot->exec = sweep_exec;
+  ot->modal = sweep_modal;
+  ot->cancel = sweep_stop;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  RNA_def_property_flag(RNA_def_boolean(ot->srna, "pick_on_invoke", false, "", ""), PROP_HIDDEN);
+  RNA_def_property_flag(RNA_def_string(ot->srna, "path", nullptr, 0, "", ""),
+                        PROP_HIDDEN | PROP_SKIP_SAVE);
+  RNA_def_property_flag(RNA_def_int(ot->srna, "anchor", 0, 0, INT_MAX, "", "", 0, INT_MAX),
+                        PROP_HIDDEN | PROP_SKIP_SAVE);
+  RNA_def_property_flag(RNA_def_boolean(ot->srna, "closed", false, "", ""),
+                        PROP_HIDDEN | PROP_SKIP_SAVE);
+  RNA_def_property_flag(RNA_def_boolean(ot->srna, "from_tool", false, "", ""),
+                        PROP_HIDDEN | PROP_SKIP_SAVE);
+  RNA_def_property_flag(RNA_def_string(ot->srna, "excluded_selection", nullptr, 0, "", ""),
+                        PROP_HIDDEN | PROP_SKIP_SAVE);
 }
 
 }  // namespace
@@ -1624,30 +2266,23 @@ void MESH_OT_extrude_along_path(wmOperatorType *ot)
   ot->name = "Extrude Along Path";
   ot->idname = "MESH_OT_extrude_along_path";
   ot->description = "Sweep the selected profile along an edge chain or face boundary";
-  ot->poll = sweep_poll;
-  ot->invoke = sweep_invoke;
-  ot->exec = sweep_exec;
-  ot->modal = sweep_modal;
-  ot->cancel = sweep_stop;
-  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
-
+  register_sweep_operator(ot);
   RNA_def_enum(ot->srna, "output", outputs, Faces, "Output", "Geometry created by the sweep");
   RNA_def_boolean(ot->srna, "use_rake", false, "Rake", "Use vertical profile planes on sloped paths");
   RNA_def_boolean(ot->srna, "use_fan", false, "Fan", "Continue the path's turn at the end of the sweep");
   RNA_def_boolean(ot->srna, "flip_normals", false, "Flip Normals", "Reverse the new faces");
   RNA_def_boolean(ot->srna, "separate", false, "Separate", "Put the disconnected sweep in its own object");
   RNA_def_boolean(ot->srna, "delete_path", false, "Delete Path", "Remove loose path edges after applying");
-  RNA_def_property_flag(RNA_def_boolean(ot->srna, "pick_on_invoke", false, "", ""), PROP_HIDDEN);
-  RNA_def_property_flag(RNA_def_string(ot->srna, "path", nullptr, 0, "", ""),
-                        PROP_HIDDEN | PROP_SKIP_SAVE);
-  RNA_def_property_flag(RNA_def_int(ot->srna, "anchor", 0, 0, INT_MAX, "", "", 0, INT_MAX),
-                        PROP_HIDDEN | PROP_SKIP_SAVE);
-  RNA_def_property_flag(RNA_def_boolean(ot->srna, "closed", false, "", ""),
-                        PROP_HIDDEN | PROP_SKIP_SAVE);
-  RNA_def_property_flag(RNA_def_boolean(ot->srna, "from_tool", false, "", ""),
-                        PROP_HIDDEN | PROP_SKIP_SAVE);
-  RNA_def_property_flag(RNA_def_string(ot->srna, "excluded_selection", nullptr, 0, "", ""),
-                        PROP_HIDDEN | PROP_SKIP_SAVE);
+}
+
+void MESH_OT_carve_along_path(wmOperatorType *ot)
+{
+  ot->name = "Carve Along Path";
+  ot->idname = "MESH_OT_carve_along_path";
+  ot->description = "Sweep the selected profile along an edge chain or face boundary and cut the mesh";
+  register_sweep_operator(ot);
+  RNA_def_boolean(ot->srna, "invert", false, "Invert", "Keep the other side of the swept cutter");
+  RNA_def_boolean(ot->srna, "keep_profile", false, "Keep Profile", "Keep the loose source profile");
 }
 
 }  // namespace blender

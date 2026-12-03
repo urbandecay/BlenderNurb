@@ -321,6 +321,19 @@ class VIEW3D_OT_edit_mesh_extrude_along_path(Operator):
         return bpy.ops.wm.tool_set_by_id(name="builtin.extrude_along_path")
 
 
+class VIEW3D_OT_edit_mesh_carve_along_path(Operator):
+    """Activate Carve Along Path to cut the mesh with a swept profile"""
+    bl_label = "Carve Along Path"
+    bl_idname = "view3d.edit_mesh_carve_along_path"
+
+    @classmethod
+    def poll(cls, context):
+        return VIEW3D_OT_edit_mesh_extrude_along_path.poll(context)
+
+    def execute(self, _context):
+        return bpy.ops.wm.tool_set_by_id(name="builtin.carve_along_path")
+
+
 class VIEW3D_OT_transform_gizmo_set(Operator):
     """Set the current transform gizmo"""
     bl_label = "Transform Gizmo Set"
@@ -401,6 +414,7 @@ classes = (
     VIEW3D_OT_edit_mesh_extrude_manifold_normal,
     VIEW3D_OT_edit_mesh_extrude_cursor,
     VIEW3D_OT_edit_mesh_extrude_along_path,
+    VIEW3D_OT_edit_mesh_carve_along_path,
     VIEW3D_OT_transform_gizmo_set,
     VIEW3D_FH_camera_background_image,
     VIEW3D_FH_vdb_volume,

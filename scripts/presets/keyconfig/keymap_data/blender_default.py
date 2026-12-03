@@ -6826,12 +6826,12 @@ def km_3d_view_tool_edit_mesh_extrude_region(params):
     )
 
 
-def km_3d_view_tool_edit_mesh_extrude_along_path(params):
+def km_3d_view_tool_edit_mesh_sweep_path(params, label, operator):
     return (
-        "3D View Tool: Edit Mesh, Extrude Along Path",
+        "3D View Tool: Edit Mesh, " + label,
         {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
         {"items": [
-            ("mesh.extrude_along_path", {"type": params.tool_mouse, "value": 'PRESS', "shift": -1},
+            (operator, {"type": params.tool_mouse, "value": 'PRESS', "shift": -1},
              {"properties": [("from_tool", True), ("pick_on_invoke", True)]}),
             *sketch_exit_keymap_items(),
         ]},
@@ -8035,7 +8035,8 @@ def generate_keymaps(params=None):
         km_3d_view_tool_measure(params),
         km_3d_view_tool_interactive_add(params),
         km_3d_view_tool_edit_mesh_extrude_region(params),
-        km_3d_view_tool_edit_mesh_extrude_along_path(params),
+        km_3d_view_tool_edit_mesh_sweep_path(params, "Extrude Along Path", "mesh.extrude_along_path"),
+        km_3d_view_tool_edit_mesh_sweep_path(params, "Carve Along Path", "mesh.carve_along_path"),
         km_3d_view_tool_edit_mesh_extrude_manifold(params),
         km_3d_view_tool_edit_mesh_extrude_along_normals(params),
         km_3d_view_tool_edit_mesh_extrude_individual(params),

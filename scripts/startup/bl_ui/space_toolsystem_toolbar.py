@@ -590,9 +590,9 @@ class _defs_view3d_add:
 
 class _defs_edit_mesh:
 
-    @ToolDef.from_fn
-    def extrude_along_path():
-        operator = "mesh.extrude_along_path"
+    def _path_sweep(name, label, icon, options, *, use_output=False):
+        operator = "mesh." + name
+        operator_type = "MESH_OT_" + name
 
         def on_activate(context, _tool):
             area = context.area
@@ -600,34 +600,45 @@ class _defs_edit_mesh:
             if area is None or area.type != 'VIEW_3D' or window is None:
                 return
             area.spaces.active.show_region_tool_header = True
-            if any(op.bl_idname == "MESH_OT_extrude_along_path" for op in window.modal_operators):
+            if any(op.bl_idname == operator_type for op in window.modal_operators):
                 return
             region = next((region for region in area.regions if region.type == 'WINDOW'), None)
             if region is not None:
                 with context.temp_override(region=region):
-                    if bpy.ops.mesh.extrude_along_path.poll() and context.edit_object.data.total_vert_sel:
-                        bpy.ops.mesh.extrude_along_path('INVOKE_DEFAULT', from_tool=True)
+                    invoke = getattr(bpy.ops.mesh, name)
+                    if invoke.poll() and context.edit_object.data.total_vert_sel:
+                        invoke('INVOKE_DEFAULT', from_tool=True)
 
         def draw_settings(context, layout, tool, *, extra=False):
             props = tool.operator_properties(operator)
-            if not extra:
+            if use_output and not extra:
                 layout.row(align=True).prop(props, "output", expand=True)
                 if context.region.type == 'TOOL_HEADER':
                     layout.popover("TOPBAR_PT_tool_settings_extra", text="", icon='PREFERENCES')
                     return
-            for name in ("use_rake", "use_fan", "flip_normals", "separate", "delete_path"):
-                layout.prop(props, name)
+            for option in options:
+                layout.prop(props, option)
 
         return dict(
-            idname="builtin.extrude_along_path",
-            label="Extrude Along Path",
-            icon="ops.mesh.extrude_region_move",
+            idname="builtin." + name,
+            label=label,
+            icon=icon,
             cursor='CROSSHAIR',
             operator=operator,
             on_activate=on_activate,
             keymap=(),
             draw_settings=draw_settings,
         )
+
+    extrude_along_path = ToolDef.from_dict(_path_sweep(
+        "extrude_along_path", "Extrude Along Path", "ops.mesh.extrude_region_move",
+        ("use_rake", "use_fan", "flip_normals", "separate", "delete_path"),
+        use_output=True,
+    ))
+    carve_along_path = ToolDef.from_dict(_path_sweep(
+        "carve_along_path", "Carve Along Path", "ops.mesh.knife_tool",
+        ("invert", "keep_profile"),
+    ))
 
     @ToolDef.from_fn
     def rip_region():
@@ -3269,7 +3280,10 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
             None,
             *_tools_mesh_sketch,
             *_tools_mesh_sketch_extra,
-            _defs_edit_mesh.extrude_along_path,
+            (
+                _defs_edit_mesh.extrude_along_path,
+                _defs_edit_mesh.carve_along_path,
+            ),
             None,
             _defs_edit_mesh.inset,
             _defs_edit_mesh.bevel,
