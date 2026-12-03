@@ -1680,6 +1680,335 @@ bool Session::apply(bContext *C,
   return applied;
 }
 
+static solid::Id display_source_id(const auto *element, int layer)
+{
+  const int2 &id = *static_cast<const int2 *>(BM_ELEM_CD_GET_VOID_P(element, layer));
+  return uint64_t(uint32_t(id.x)) | (uint64_t(uint32_t(id.y)) << 32);
+}
+
+static void set_display_source_id(auto *element, int layer, solid::Id id)
+{
+  *static_cast<int2 *>(BM_ELEM_CD_GET_VOID_P(element, layer)) = {
+      int32_t(uint32_t(id)), int32_t(uint32_t(id >> 32))};
+}
+
+/* The Solid result and its samples are already checked. Use the native IDs to install
+ * just the replaced planar faces and their boundaries into the current edit BMesh. */
+static bool patch_extrusion_display(
+    bContext *C,
+    Mesh &mesh,
+    const bke::solid_host::Snapshot &source,
+    const bke::solid_host::Snapshot &candidate,
+    const std::span<const solid::EditedFaceSource> face_sources,
+    const std::shared_ptr<const solid::SplineDisplayCache> &spline_cache,
+    uint64_t &revision,
+    std::string &error)
+{
+  if (!mesh.runtime->edit_mesh || mesh.key || has_appearance(mesh) || face_sources.empty() ||
+      source.selection.mode != SCE_SELECT_FACE || source.selection.faces.empty() ||
+      candidate.selection.mode != SCE_SELECT_FACE || !candidate.display_samples ||
+      !candidate.validation || !candidate.validation->matches(candidate.model))
+  {
+    return false;
+  }
+  const auto current = bke::solid_host::read(mesh, &error);
+  if (!current || current->revision != revision) {
+    return false;
+  }
+  BMesh &bm = *mesh.runtime->edit_mesh->bm;
+  const int vertex_layer = CustomData_get_offset_named(&bm.vdata, CD_PROP_INT32_2D,
+                                                       ".solid_vertex_id");
+  const int edge_layer = CustomData_get_offset_named(&bm.edata, CD_PROP_INT32_2D, ".solid_edge_id");
+  const int face_layer = CustomData_get_offset_named(&bm.pdata, CD_PROP_INT32_2D, ".solid_face_id");
+  const int patch_layer = CustomData_get_offset_named(&bm.pdata, CD_PROP_INT32_2D,
+                                                      ".solid_face_patch_id");
+  const int dot_layer = CustomData_get_offset_named(&bm.pdata, CD_PROP_BOOL, ".solid_face_dot");
+  const int normal_layer = CustomData_get_offset_named(&bm.ldata, CD_PROP_FLOAT3, "custom_normal");
+  const int blender_normals = CustomData_get_offset_named(&bm.vdata, CD_PROP_BOOL,
+                                                          ".solid_blender_normals");
+  if (vertex_layer < 0 || edge_layer < 0 || face_layer < 0 || dot_layer < 0 ||
+      candidate.display_samples->has_analytic_normals != (normal_layer >= 0))
+  {
+    return false;
+  }
+
+  const solid::IdIndex<solid::Face> old_faces(current->model->faces);
+  const solid::IdIndex<solid::Surface> old_surfaces(current->model->surfaces);
+  const solid::IdIndex<solid::Face> new_faces(candidate.model->faces);
+  const solid::IdIndex<solid::Surface> new_surfaces(candidate.model->surfaces);
+  const solid::IdIndex<solid::Edge> new_edges(candidate.model->edges);
+  const solid::IdIndex<solid::Vertex> new_vertices(candidate.model->vertices);
+  const std::unordered_set<solid::Id> selected(source.selection.faces.begin(),
+                                              source.selection.faces.end());
+  auto changed_faces = selected;
+  for (const solid::EditedFaceSource &face : face_sources) {
+    if (!selected.contains(face.source) || face.face < source.model->next_id) {
+      return false;
+    }
+    changed_faces.insert(face.face);
+  }
+
+  std::unordered_map<solid::Id, BMFace *> old_display_faces;
+  std::unordered_map<solid::Id, BMEdge *> edit_edges;
+  std::unordered_map<solid::Id, BMVert *> edit_vertices;
+  BMIter iter;
+  BMFace *face;
+  BM_ITER_MESH (face, &iter, &bm, BM_FACES_OF_MESH) {
+    const solid::Id id = display_source_id(face, face_layer);
+    if (!changed_faces.contains(id)) {
+      continue;
+    }
+    if (!old_faces.contains(id) || (patch_layer >= 0 && display_source_id(face, patch_layer) != id) ||
+        !old_display_faces.emplace(id, face).second)
+    {
+      return false;
+    }
+    const solid::Face &original = *old_faces.at(id);
+    if (original.group || !original.holes.empty() ||
+        old_surfaces.at(original.surface)->kind != solid::SurfaceKind::Plane ||
+        face->len != int(original.outer.size()))
+    {
+      return false;
+    }
+    BMIter loop_iter;
+    BMLoop *loop;
+    BM_ITER_ELEM (loop, &loop_iter, face, BM_LOOPS_OF_FACE) {
+      const solid::Id vertex = display_source_id(loop->v, vertex_layer);
+      const solid::Id edge = display_source_id(loop->e, edge_layer);
+      if (!vertex || !edge) {
+        return false;
+      }
+      edit_vertices.try_emplace(vertex, loop->v);
+      edit_edges.try_emplace(edge, loop->e);
+    }
+  }
+  for (const solid::Id id : changed_faces) {
+    if (old_faces.contains(id) != old_display_faces.contains(id)) {
+      return false;
+    }
+  }
+  /* Curved neighbors can change their sampling at a shared rim. A planar neighbor
+   * with a native straight edge keeps its existing display vertices and loops. */
+  for (const auto &[id, edge] : edit_edges) {
+    BMIter adjacent_iter;
+    BMFace *adjacent;
+    BM_ITER_ELEM (adjacent, &adjacent_iter, edge, BM_FACES_OF_EDGE) {
+      const solid::Id neighbor = display_source_id(adjacent, patch_layer >= 0 ? patch_layer :
+                                                                               face_layer);
+      if (!changed_faces.contains(neighbor) &&
+          (!new_edges.contains(id) || !old_faces.contains(neighbor) ||
+           old_surfaces.at(old_faces.at(neighbor)->surface)->kind != solid::SurfaceKind::Plane))
+      {
+        return false;
+      }
+    }
+  }
+  for (const auto &[id, vertex] : edit_vertices) {
+    if (!new_vertices.contains(id)) {
+      BMIter edge_iter;
+      BMEdge *edge;
+      BM_ITER_ELEM (edge, &edge_iter, vertex, BM_EDGES_OF_VERT) {
+        const solid::Id edge_id = display_source_id(edge, edge_layer);
+        if (!edit_edges.contains(edge_id) || new_edges.contains(edge_id)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  const solid::DisplayMesh &display = *candidate.display_samples;
+  struct Polygon {
+    solid::Id id;
+    size_t sample;
+    Vector<solid::Id, 4> vertices;
+    Vector<solid::Id, 4> edges;
+  };
+  const auto edge_key = [](int a, int b) {
+    return (uint64_t(uint32_t(std::min(a, b))) << 32) | uint32_t(std::max(a, b));
+  };
+  std::vector<Polygon> polygons;
+  std::unordered_map<solid::Id, float3> positions;
+  std::unordered_set<solid::Id> matched;
+  std::unordered_map<uint64_t, solid::Id> rims;
+  for (size_t i = 0; i < display.polygons.size(); ++i) {
+    const solid::Id id = display.face_patch[i];
+    if (!changed_faces.contains(id)) {
+      continue;
+    }
+    const auto &indices = display.polygons[i];
+    const solid::Face &native = *new_faces.at(id);
+    if (id != display.face_source[i] || native.group || !native.holes.empty() ||
+        new_surfaces.at(native.surface)->kind != solid::SurfaceKind::Plane ||
+        indices.size() != native.outer.size() || !matched.insert(id).second ||
+        (normal_layer >= 0 && display.corner_normals[i].size() != indices.size()))
+    {
+      return false;
+    }
+    Polygon &patch = polygons.emplace_back(Polygon{id, i});
+    for (size_t j = 0; j < indices.size(); ++j) {
+      const int point = indices[j];
+      const solid::Id vertex = display.vertex_source[point];
+      const solid::Vec3 p = display.positions[point];
+      if (!vertex || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+          std::abs(p.x) > FLT_MAX || std::abs(p.y) > FLT_MAX || std::abs(p.z) > FLT_MAX)
+      {
+        return false;
+      }
+      const float3 position(p.x, p.y, p.z);
+      if (vertex < source.model->next_id &&
+          (!edit_vertices.contains(vertex) || float3(edit_vertices.at(vertex)->co) != position))
+      {
+        return false;
+      }
+      patch.vertices.append(vertex);
+      positions.try_emplace(vertex, position);
+      rims.try_emplace(edge_key(point, indices[(j + 1) % indices.size()]), 0);
+    }
+  }
+  for (const solid::Id id : changed_faces) {
+    if (new_faces.contains(id) != matched.contains(id)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < display.edges.size(); ++i) {
+    const auto &edge = display.edges[i];
+    if (const auto found = rims.find(edge_key(edge[0], edge[1])); found != rims.end()) {
+      if (!display.edge_source[i] || found->second) {
+        return false;
+      }
+      found->second = display.edge_source[i];
+    }
+  }
+  for (Polygon &patch : polygons) {
+    const auto &indices = display.polygons[patch.sample];
+    for (size_t i = 0; i < indices.size(); ++i) {
+      const solid::Id edge = rims.at(edge_key(indices[i], indices[(i + 1) % indices.size()]));
+      if (!edge || (edge < source.model->next_id && !edit_edges.contains(edge))) {
+        return false;
+      }
+      patch.edges.append(edge);
+    }
+  }
+
+  /* BMesh allocates only the changed elements. Its element order may differ from the
+   * sampler's order, so publish the native source and retain the spline patch cache. */
+  bke::solid_host::Snapshot next = candidate;
+  next.display_samples.reset();
+  if (!bke::solid_host::publish(mesh, std::move(next), revision, spline_cache, &error)) {
+    return false;
+  }
+  ++revision;
+  for (const auto &[id, old_face] : old_display_faces) {
+    BM_face_kill(&bm, old_face);
+  }
+  for (const auto &[id, edge] : edit_edges) {
+    if (!new_edges.contains(id)) {
+      BM_edge_kill(&bm, edge);
+    }
+  }
+  for (const auto &[id, vertex] : edit_vertices) {
+    if (!new_vertices.contains(id)) {
+      BM_vert_kill(&bm, vertex);
+    }
+  }
+  for (const auto &[id, position] : positions) {
+    const auto it = edit_vertices.find(id);
+    if (it != edit_vertices.end()) {
+      copy_v3_v3(it->second->co, position);
+    }
+    else {
+      BMVert *vertex = BM_vert_create(&bm, position, nullptr, BM_CREATE_NOP);
+      set_display_source_id(vertex, vertex_layer, id);
+      if (blender_normals >= 0) {
+        *static_cast<bool *>(BM_ELEM_CD_GET_VOID_P(vertex, blender_normals)) = true;
+      }
+      edit_vertices.emplace(id, vertex);
+    }
+  }
+  BM_mesh_elem_hflag_disable_all(&bm, BM_ALL_NOLOOP, BM_ELEM_SELECT, false);
+  BMFace *active = nullptr;
+  for (const Polygon &patch : polygons) {
+    Vector<BMVert *, 4> vertices;
+    Vector<BMEdge *, 4> edges;
+    for (const solid::Id id : patch.vertices) {
+      vertices.append(edit_vertices.at(id));
+    }
+    for (const int i : patch.edges.index_range()) {
+      const solid::Id id = patch.edges[i];
+      const auto [entry, inserted] = edit_edges.try_emplace(id, nullptr);
+      if (inserted) {
+        BMEdge *edge = BM_edge_create(&bm,
+                                      vertices[i],
+                                      vertices[(i + 1) % vertices.size()],
+                                      nullptr,
+                                      BM_CREATE_NOP);
+        set_display_source_id(edge, edge_layer, id);
+        BM_elem_flag_enable(edge, BM_ELEM_SMOOTH);
+        entry->second = edge;
+      }
+      edges.append(entry->second);
+    }
+    face = BM_face_create(&bm, vertices.data(), edges.data(), vertices.size(), nullptr, BM_CREATE_NOP);
+    BM_elem_flag_enable(face, BM_ELEM_SMOOTH);
+    set_display_source_id(face, face_layer, patch.id);
+    if (patch_layer >= 0) {
+      set_display_source_id(face, patch_layer, patch.id);
+    }
+    *static_cast<bool *>(BM_ELEM_CD_GET_VOID_P(face, dot_layer)) = true;
+    if (normal_layer >= 0) {
+      BMLoop *loop = BM_FACE_FIRST_LOOP(face);
+      for (const solid::Vec3 normal : display.corner_normals[patch.sample]) {
+        copy_v3_v3(BM_ELEM_CD_GET_FLOAT_P(loop, normal_layer), float3(normal.x, normal.y, normal.z));
+        loop = loop->next;
+      }
+    }
+    if (std::ranges::find(candidate.selection.faces, patch.id) != candidate.selection.faces.end()) {
+      BM_face_select_set(&bm, face, true);
+      if (patch.id == candidate.selection.active) {
+        active = face;
+      }
+    }
+  }
+  BM_mesh_active_face_set(&bm, active);
+  if (active) {
+    BM_select_history_store(&bm, active);
+  }
+  bm.selectmode = SCE_SELECT_FACE;
+  mesh.runtime->edit_mesh->selectmode = SCE_SELECT_FACE;
+  CTX_data_scene(C)->toolsettings->selectmode = SCE_SELECT_FACE;
+  EDBMUpdate_Params update{};
+  update.calc_looptris = true;
+  update.calc_normals = true;
+  update.is_destructive = true;
+  EDBM_update(&mesh, &update);
+  WM_event_add_notifier(C, NC_GEOM | ND_SELECT, &mesh);
+  if (std::getenv("BLENDER_SOLID_PROFILE")) {
+    fprintf(stderr, "SOLID_EXTRUSION_PATCH faces=%zu\n", polygons.size());
+  }
+  return true;
+}
+
+bool Session::apply_extrusion(bContext *C,
+                              bke::solid_host::Snapshot candidate,
+                              std::string &error,
+                              bool reuse_topology,
+                              std::span<const solid::EditedFaceSource> face_sources)
+{
+  Mesh &mesh = *id_cast<Mesh *>(object_->data);
+  if (patch_extrusion_display(
+          C, mesh, source_, candidate, face_sources, spline_display_cache_, revision_, error))
+  {
+    local_extrusion_display_ = true;
+    display_restored_ = false;
+    return true;
+  }
+  const bool applied = apply(C, std::move(candidate), &error, reuse_topology, face_sources);
+  if (applied) {
+    local_extrusion_display_ = false;
+  }
+  return applied;
+}
+
 /* Complete rigid components and convex straight planar face translations can update the
  * visible BMesh exactly. Source construction and validation are deferred to confirmation. */
 bool Session::can_preview_affine(const solid::Affine &m) const
@@ -2569,7 +2898,8 @@ static bool apply_profile_extrusion(bContext *C,
                                     solid::PreparedExtrusion::Preview result,
                                     int selection_mode,
                                     bool reuse_topology,
-                                    std::string &error)
+                                    std::string &error,
+                                    bool local_preview = false)
 {
   auto selection = selection_for_face(*result.model, result.selection.active, selection_mode);
   bke::solid_host::Snapshot candidate{std::move(result.model),
@@ -2577,6 +2907,10 @@ static bool apply_profile_extrusion(bContext *C,
                                       session.source().revision,
                                       std::move(result.samples),
                                       std::move(result.validation)};
+  if (local_preview) {
+    return session.apply_extrusion(
+        C, std::move(candidate), error, reuse_topology, result.face_sources);
+  }
   return session.apply(C, std::move(candidate), &error, reuse_topology, result.face_sources);
 }
 
@@ -2590,7 +2924,7 @@ static bool apply_region_extrusion(bContext *C,
                                       session.source().revision,
                                       std::move(result.samples),
                                       std::move(result.validation)};
-  return session.apply(C, std::move(candidate), &error, true, result.face_sources);
+  return session.apply_extrusion(C, std::move(candidate), error, true, result.face_sources);
 }
 
 static wmOperatorStatus extrude_exec(bContext *C, wmOperator *op)
@@ -2808,7 +3142,8 @@ class ExtrusionDrag {
  public:
   static std::optional<ExtrusionDrag> create(Mesh &mesh,
                                              const solid::DisplayMesh &display,
-                                             solid::Vec3 offset)
+                                             solid::Vec3 offset,
+                                             const bool local_display)
   {
     BMesh &bm = *mesh.runtime->edit_mesh->bm;
     if (bm.selectmode != SCE_SELECT_FACE || !bm.totfacesel ||
@@ -2816,9 +3151,29 @@ class ExtrusionDrag {
     {
       return {};
     }
-    BM_mesh_elem_index_ensure(&bm, BM_VERT);
-    const auto position = [&](const BMVert *vertex) {
-      return display.positions[BM_elem_index_get(vertex)];
+    const int vertex_layer = CustomData_get_offset_named(&bm.vdata, CD_PROP_INT32_2D,
+                                                         ".solid_vertex_id");
+    std::unordered_map<solid::Id, solid::Vec3> native_positions;
+    if (local_display) {
+      if (vertex_layer < 0) {
+        return {};
+      }
+      for (size_t i = 0; i < display.vertex_source.size(); ++i) {
+        if (const solid::Id id = display.vertex_source[i]) {
+          native_positions.emplace(id, display.positions[i]);
+        }
+      }
+    }
+    else {
+      BM_mesh_elem_index_ensure(&bm, BM_VERT);
+    }
+    const auto position = [&](const BMVert *vertex) -> std::optional<solid::Vec3> {
+      if (!local_display) {
+        return display.positions[BM_elem_index_get(vertex)];
+      }
+      const auto found = native_positions.find(ed::solid_editor::display_source_id(vertex,
+                                                                                    vertex_layer));
+      return found == native_positions.end() ? std::nullopt : std::optional(found->second);
     };
     std::unordered_set<BMVert *> moving;
     BMIter iter;
@@ -2837,8 +3192,8 @@ class ExtrusionDrag {
     drag.corners_.reserve(moving.size());
     std::unordered_set<const BMFace *> walls;
     for (BMVert *vertex : moving) {
-      const solid::Vec3 p = position(vertex);
-      if (float3(vertex->co) != float3(p.x, p.y, p.z)) {
+      const auto p = position(vertex);
+      if (!p || float3(vertex->co) != float3(p->x, p->y, p->z)) {
         return {};
       }
       BMIter vertex_iter;
@@ -2854,14 +3209,17 @@ class ExtrusionDrag {
           walls.insert(face);
         }
       }
-      drag.corners_.push_back({vertex, p});
+      drag.corners_.push_back({vertex, *p});
     }
     const double sweep_length = solid::length(offset);
     const auto is_rail = [&](const BMLoop *top, const BMLoop *base) {
-      const solid::Vec3 a = position(top->v), b = position(base->v);
+      const auto a = position(top->v), b = position(base->v);
+      if (!a || !b) {
+        return false;
+      }
       const double epsilon = 128 * std::numeric_limits<double>::epsilon() *
-                             std::max({sweep_length, solid::length(a), solid::length(b)});
-      return epsilon < sweep_length * 1e-6 && solid::length(a - b - offset) <= epsilon;
+                             std::max({sweep_length, solid::length(*a), solid::length(*b)});
+      return epsilon < sweep_length * 1e-6 && solid::length(*a - *b - offset) <= epsilon;
     };
     for (const BMFace *wall : walls) {
       if (wall->len != 4) {
@@ -3070,23 +3428,15 @@ static void update(bContext *C, wmOperator *op)
   /* Extrusion distances and bevel widths usually preserve connectivity. The adapter checks it and
    * rebuilds when segment counts or the generated boundary change. */
   if (moved_cap) {
-    const View3D *view = CTX_wm_view3d(C);
-    RegionView3D *rv3d = CTX_wm_region_view3d(C);
-    if (view && rv3d && ELEM(view->shading.type, OB_SOLID, OB_WIRE) &&
-        !(rv3d->rflag & RV3D_NAVIGATING))
-    {
-      /* Use Blender's interactive viewport sampling while the cap is changing. */
-      rv3d->rflag |= RV3D_NAVIGATING;
-      data.viewport_navigating = true;
-    }
     data.valid = true;
   }
   else if (extrusion) {
     const auto samples = extrusion->samples;
     data.valid = apply_profile_extrusion(
-        C, *data.preview, std::move(*extrusion), data.selection_mode, true, data.error);
+        C, *data.preview, std::move(*extrusion), data.selection_mode, true, data.error, true);
     if (data.valid && samples) {
-      data.extrusion_drag = ExtrusionDrag::create(mesh, *samples, sweep);
+      data.extrusion_drag = ExtrusionDrag::create(
+          mesh, *samples, sweep, data.preview->has_local_extrusion_display());
     }
   }
   else if (region_extrusion) {
@@ -3094,7 +3444,8 @@ static void update(bContext *C, wmOperator *op)
     data.valid = apply_region_extrusion(
         C, *data.preview, std::move(*region_extrusion), data.error);
     if (data.valid && data.method == 0 && samples) {
-      data.extrusion_drag = ExtrusionDrag::create(mesh, *samples, sweep);
+      data.extrusion_drag = ExtrusionDrag::create(
+          mesh, *samples, sweep, data.preview->has_local_extrusion_display());
     }
   }
   else if (data.bevel && data.distance <= 0) {
@@ -3156,6 +3507,17 @@ static void update(bContext *C, wmOperator *op)
     }
     else {
       data.valid = candidate_valid;
+    }
+  }
+  if (data.valid && data.extrusion_drag && !data.viewport_navigating) {
+    const View3D *view = CTX_wm_view3d(C);
+    RegionView3D *rv3d = CTX_wm_region_view3d(C);
+    if (view && rv3d && ELEM(view->shading.type, OB_SOLID, OB_WIRE) &&
+        !(rv3d->rflag & RV3D_NAVIGATING))
+    {
+      /* Use Blender's interactive viewport sampling from the first preview. */
+      rv3d->rflag |= RV3D_NAVIGATING;
+      data.viewport_navigating = true;
     }
   }
   if (profile_bevel) {
@@ -3398,9 +3760,19 @@ static wmOperatorStatus extrude_modal(bContext *C, wmOperator *op, const wmEvent
     {
       std::string error;
       auto final = data.profile->execute(data.distance, &error);
+      if (final && data.preview->has_local_extrusion_display()) {
+        const Mesh &mesh = *id_cast<Mesh *>(data.preview->object().data);
+        const bool analytic = bke::solid_host::display_uses_analytic_normals(mesh);
+        if (auto *cache = data.preview->spline_display_cache()) {
+          final->samples = solid::tessellate_preview(*final->validation, *cache, &error, analytic);
+        }
+        else if (auto samples = solid::tessellate(*final->validation, 64, &error, analytic)) {
+          final->samples = std::make_shared<const solid::DisplayMesh>(std::move(*samples));
+        }
+      }
       if (!final ||
           !apply_profile_extrusion(
-              C, *data.preview, std::move(*final), data.selection_mode, false, error))
+              C, *data.preview, std::move(*final), data.selection_mode, false, error, true))
       {
         BKE_report(op->reports, RPT_ERROR, error.c_str());
         return OPERATOR_RUNNING_MODAL;

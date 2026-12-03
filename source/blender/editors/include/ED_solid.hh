@@ -51,6 +51,7 @@ class Session {
   bool display_preview_ = false;
   bool display_restored_ = false;
   bool reuse_spline_display_ = false;
+  bool local_extrusion_display_ = false;
   std::shared_ptr<const solid::SplineDisplayCache> source_spline_display_cache_;
   std::shared_ptr<const solid::SplineDisplayCache> spline_display_cache_;
   Session(Object &object, bke::solid_host::Snapshot source);
@@ -88,6 +89,15 @@ class Session {
              std::string *error = nullptr,
              bool reuse_topology = false,
              std::span<const solid::EditedFaceSource> face_sources = {});
+  bool apply_extrusion(bContext *C,
+                       bke::solid_host::Snapshot candidate,
+                       std::string &error,
+                       bool reuse_topology,
+                       std::span<const solid::EditedFaceSource> face_sources);
+  bool has_local_extrusion_display() const
+  {
+    return local_extrusion_display_;
+  }
   bool restore(bContext *C, std::string *error = nullptr);
   bool can_preview_affine(const solid::Affine &matrix) const;
   bool has_affine_preview() const
