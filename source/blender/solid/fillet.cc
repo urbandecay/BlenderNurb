@@ -1347,6 +1347,153 @@ std::optional<double> planar_hole_bevel_clearance(const Model &model,
       model, std::set<Id>(edges.begin(), edges.end()), faces, uses, 1e-9 * scale);
 }
 
+/* An outward-facing convex cap with perpendicular straight walls may sit on a concave
+ * body. Bound the bevel by the wall depth and the gap to the other bounded planar faces. */
+static std::optional<double> planar_cap_bevel_clearance(
+    const Model &model,
+    const Selection &selection,
+    const std::set<Id> &body_faces,
+    const std::map<Id, std::vector<Id>> &uses,
+    const double eps)
+{
+  if (selection.mode != 4 || selection.faces.size() != 1) {
+    return {};
+  }
+  const Face &cap = *face(model, selection.faces.front());
+  if (!cap.holes.empty() || cap.outer.size() < 3 || cap.outer.size() != selection.edges.size() ||
+      surface(model, cap.surface)->kind != SurfaceKind::Plane)
+  {
+    return {};
+  }
+  const auto normal = planar_loop_normal(model, cap, eps);
+  if (!normal) {
+    return {};
+  }
+  std::map<Id, Vec3> points;
+  for (const Coedge &use : cap.outer) {
+    const Edge &rim = *edge(model, use.edge);
+    const Id from = rim.vertices[use.reversed ? 1 : 0];
+    if (curve(model, rim.curve)->kind != CurveKind::Line ||
+        !points.emplace(from, vertex(model, from)->position).second)
+    {
+      return {};
+    }
+  }
+
+  double clearance = std::numeric_limits<double>::infinity();
+  std::set<Id> local_faces{cap.id};
+  std::vector<Vec3> axes{*normal};
+  const std::set<Id> selected(selection.edges.begin(), selection.edges.end());
+  for (const Coedge &use : cap.outer) {
+    const Edge &rim = *edge(model, use.edge);
+    const auto &incident = uses.at(rim.id);
+    const bool reversed = use.reversed != (cap.orientation < 0);
+    const Id from = rim.vertices[reversed ? 1 : 0], to = rim.vertices[reversed ? 0 : 1];
+    const Vec3 origin = points.at(from), direction = points.at(to) - origin;
+    if (!selected.contains(rim.id) || incident.size() != 2 || length(direction) <= eps) {
+      return {};
+    }
+    const Vec3 inside = cross(*normal, direction / length(direction));
+    for (const auto &[id, point] : points) {
+      if (id != from && id != to && dot(point - origin, inside) <= eps) {
+        return {};
+      }
+    }
+    axes.push_back(inside);
+    const Face &wall = *face(model, incident[incident[0] == cap.id ? 1 : 0]);
+    if (!local_faces.insert(wall.id).second || wall.outer.size() != 4 || !wall.holes.empty() ||
+        surface(model, wall.surface)->kind != SurfaceKind::Plane)
+    {
+      return {};
+    }
+    const auto wall_normal = planar_loop_normal(model, wall, eps);
+    if (!wall_normal || dot(*wall_normal, inside) >= -1 + 1e-10) {
+      return {};
+    }
+    int rails = 0;
+    for (const Coedge &wall_use : wall.outer) {
+      const Edge &side = *edge(model, wall_use.edge);
+      if (curve(model, side.curve)->kind != CurveKind::Line) {
+        return {};
+      }
+      if (side.id == rim.id) {
+        continue;
+      }
+      for (int end = 0; end < 2; ++end) {
+        const Id id = side.vertices[end];
+        if (id != from && id != to) {
+          continue;
+        }
+        const Vec3 rail = vertex(model, side.vertices[1 - end])->position - points.at(id);
+        const double depth = -dot(rail, *normal);
+        if (depth <= eps || length(rail + *normal * depth) > eps) {
+          return {};
+        }
+        clearance = std::min(clearance, depth);
+        ++rails;
+      }
+    }
+    if (rails != 2) {
+      return {};
+    }
+  }
+
+  struct Interval {
+    double min = std::numeric_limits<double>::infinity();
+    double max = -std::numeric_limits<double>::infinity();
+    void add(double value)
+    {
+      min = std::min(min, value);
+      max = std::max(max, value);
+    }
+  };
+  const Vec3 origin = points.begin()->second;
+  std::vector<Interval> cap_bounds(axes.size());
+  for (size_t i = 0; i < axes.size(); ++i) {
+    for (const auto &[id, point] : points) {
+      cap_bounds[i].add(dot(point - origin, axes[i]));
+    }
+  }
+  for (Id id : body_faces) {
+    if (local_faces.contains(id)) {
+      continue;
+    }
+    const Face &remote = *face(model, id);
+    if (surface(model, remote.surface)->kind != SurfaceKind::Plane) {
+      return {};
+    }
+    std::vector<Vec3> boundary;
+    const auto collect = [&](const std::vector<Coedge> &loop) {
+      for (const Coedge &use : loop) {
+        const Edge &edge = *solid::edge(model, use.edge);
+        if (curve(model, edge.curve)->kind != CurveKind::Line) {
+          return false;
+        }
+        boundary.push_back(vertex(model, edge.vertices[use.reversed ? 1 : 0])->position - origin);
+      }
+      return true;
+    };
+    if (!collect(remote.outer) || !std::ranges::all_of(remote.holes, collect)) {
+      return {};
+    }
+    /* Straight-sided planar faces lie within the convex hull of their boundary.
+     * A separating projection gives a conservative lower bound on the gap. */
+    double gap = 0;
+    for (size_t i = 0; i < axes.size(); ++i) {
+      Interval projected;
+      for (const Vec3 point : boundary) {
+        projected.add(dot(point, axes[i]));
+      }
+      gap = std::max({gap, projected.min - cap_bounds[i].max, cap_bounds[i].min - projected.max});
+    }
+    clearance = std::min(clearance, gap);
+    if (clearance <= 8 * eps) {
+      return {};
+    }
+  }
+  return clearance > 8 * eps ? std::optional(clearance - 8 * eps) : std::nullopt;
+}
+
 static std::optional<EditResult> bevel_with_local_trims(
     const Model &model,
     Selection selection,
@@ -1368,10 +1515,10 @@ static std::optional<EditResult> bevel_with_local_trims(
     return {};
   }
   selection = normalize_selection(model, std::move(selection));
-  if (subdivisions == 0 && (vertices_only || selection.mode != 2 || selection.edges.size() != 1 ||
-                            model.faces.empty()))
-  {
-    return reject("Select one straight edge between planar faces for a local chamfer");
+  const bool selected_cap = selection.mode == 4 && selection.faces.size() == 1;
+  const bool single_edge = selection.mode == 2 && selection.edges.size() == 1;
+  if (subdivisions == 0 && (vertices_only || !(single_edge || selected_cap) || model.faces.empty())) {
+    return reject("Select a straight edge or planar cap for a local chamfer");
   }
   if (model.faces.empty()) {
     if (!legacy) {
@@ -1438,6 +1585,13 @@ static std::optional<EditResult> bevel_with_local_trims(
     scale = std::max(scale, length(v.position));
   const double eps = 1e-9 * scale;
   const auto hole_clearance = planar_hole_bevel_clearance(model, selected, body_faces, uses, eps);
+  auto clearance = hole_clearance;
+  if (subdivisions == 0 && selected_cap) {
+    clearance = planar_cap_bevel_clearance(model, selection, body_faces, uses, eps);
+    if (!clearance) {
+      return reject("The cap rim does not have enough clearance for a local bevel");
+    }
+  }
   std::set<Id> affected, local_faces;
   for (Id id : selected) {
     const Edge &e = *edge(model, id);
@@ -1484,12 +1638,18 @@ static std::optional<EditResult> bevel_with_local_trims(
       return reject("Fillet cannot use a degenerate face");
     }
     normals[id] = *n;
-    if (hole_clearance) {
+    if (clearance) {
       continue;
     }
     const Vec3 origin = vertex(model, edge(model, f.outer.front().edge)->vertices[0])->position;
     const auto outside = [&](Vec3 point) { return dot(point - origin, *n) > eps; };
     if (std::ranges::any_of(body_vertices, [&](Id v) { return outside(vertex(model, v)->position); })) {
+      if (selected_cap) {
+        clearance = planar_cap_bevel_clearance(model, selection, body_faces, uses, eps);
+        if (clearance) {
+          continue;
+        }
+      }
       const std::vector<Id> component(body_faces.begin(), body_faces.end());
       if (auto outward = outward_bevel_source(model, component, eps)) {
         auto result = bevel_with_local_trims(*outward,
@@ -1533,7 +1693,7 @@ static std::optional<EditResult> bevel_with_local_trims(
                               subdivisions,
                               corner_topology,
                               eps,
-                              hole_clearance,
+                              clearance,
                               error);
 }
 
@@ -1573,6 +1733,15 @@ std::optional<EditResult> chamfer_single_planar_edge(const Model &model,
     }
     return {};
   }
+  return bevel_with_local_trims(
+      model, std::move(selection), width, 0, error, false, nullptr, CornerTopology::Quads);
+}
+
+std::optional<EditResult> chamfer_planar_cap(const Model &model,
+                                            Selection selection,
+                                            double width,
+                                            std::string *error)
+{
   return bevel_with_local_trims(
       model, std::move(selection), width, 0, error, false, nullptr, CornerTopology::Quads);
 }

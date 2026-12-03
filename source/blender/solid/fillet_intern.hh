@@ -88,6 +88,10 @@ std::optional<EditResult> chamfer_single_planar_edge(const Model &model,
                                                     Selection selection,
                                                     double width,
                                                     std::string *error);
+std::optional<EditResult> chamfer_planar_cap(const Model &model,
+                                            Selection selection,
+                                            double width,
+                                            std::string *error);
 
 /** Make an outward working copy only for a closed, convex, inward-facing planar shell. */
 std::optional<Model> outward_bevel_source(const Model &model,

@@ -2459,6 +2459,14 @@ std::optional<EditResult> chamfer(const Model &model,
           }
           return result;
         }
+        if (!vertices_only && selection.mode == 4 && selection.faces.size() == 1 &&
+            corner_style == BevelCornerStyle::Sharp)
+        {
+          std::string local_error;
+          if (auto local = chamfer_planar_cap(model, selection, width, &local_error)) {
+            return local;
+          }
+        }
         fail(error,
              "This bevel construction supports convex planar solids; concave trimming is not "
              "implemented");

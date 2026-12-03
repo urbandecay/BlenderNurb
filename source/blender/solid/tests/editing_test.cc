@@ -233,6 +233,40 @@ int main()
       {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}});
   check(std::abs(volume(cube) - 8) < 1e-12, "Fixture volume");
   {
+    Selection roof;
+    roof.mode = 4;
+    roof.faces = {cube.faces[1].id};
+    const auto tower = extrude_elements(cube, roof, {0, 0, 2}, &error);
+    check(bool(tower), error);
+    Selection lower_side;
+    lower_side.mode = 4;
+    lower_side.faces = {cube.faces[3].id};
+    const auto step = extrude_elements(tower->model, lower_side, {2, 0, 0}, &error);
+    check(bool(step), error);
+    const Face &lower_cap = *face(step->model, step->selection.active);
+    for (const int segments : {0, 1, 5}) {
+      const auto bevel = segments == 0 ?
+                             chamfer(step->model, tower->selection, .125, false, &error) :
+                             fillet(step->model, tower->selection, .125, segments, &error);
+      check(bool(bevel), "Raised cap on a stepped solid: " + error);
+      check(validate_source_body(bevel->model, bevel->selection.active, &error), error);
+      check(bevel->selection.faces.size() == size_t(4 * std::max(segments, 1)),
+            "The raised cap bevel must cover its four rim edges");
+      const Face *preserved = face(bevel->model, lower_cap.id);
+      check(preserved && preserved->surface == lower_cap.surface &&
+                std::ranges::equal(preserved->outer, lower_cap.outer, [](const Coedge &a,
+                                                                        const Coedge &b) {
+                  return a.edge == b.edge && a.reversed == b.reversed;
+                }),
+            "The raised cap bevel must preserve the lower step");
+      check(volume(bevel->model) > 0 && volume(bevel->model) < volume(step->model),
+            "The raised cap bevel must trim a closed volume");
+      if (segments > 0) {
+        check_shared_profile_joins(bevel->model);
+      }
+    }
+  }
+  {
     Model inward = cube;
     Selection cap;
     cap.mode = 4;
