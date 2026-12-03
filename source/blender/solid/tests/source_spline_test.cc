@@ -4,7 +4,9 @@
 #include "SOL_face_regions.hh"
 #include "SOL_spline.hh"
 #include "SOL_parameter_curves.hh"
+#include "extrusion.hh"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -41,6 +43,80 @@ Model fixture()
   m.faces = {{11,10,{{7,false},{8,false},{9,false}},{},1}};
   m.faces[0].outer[0].parameter_curve = std::make_shared<const Curve>(m.curves[0]);
   return m;
+}
+
+void check_extruded_duplicate()
+{
+  const Model model = fixture();
+  Selection selection;
+  selection.mode = 4;
+  selection.faces = {11};
+  const auto copied = duplicate_elements(model, selection);
+  require(bool(copied), "Could not duplicate the mapped planar face");
+  const auto profile = prepare_profile(copied->model, copied->selection);
+  require(profile && !profile->attached, "The duplicate is not an independent planar profile");
+  const auto source = ValidatedModel::create(std::make_shared<const Model>(copied->model));
+  require(bool(source), "Could not validate the duplicate's source");
+  auto prepared = PreparedExtrusion::create(*profile, *source);
+  require(bool(prepared), "Mapped planar extrusion could not be prepared");
+  for (const double distance : {.25, .5, -.25, -.625, .125}) {
+    const auto final = prepared->execute(distance);
+    const auto full = extrude(*profile, distance);
+    require(final && final->validation && final->validation->matches(final->model) && full &&
+                encode(*final->model, final->selection) == encode(full->model, full->selection),
+            "Prepared extrusion differs from full validation");
+    const auto preview = prepared->preview(distance, true);
+    require(preview && validate_source_body(*preview->model, preview->selection.active),
+            "Extruding the duplicate did not form a closed source body");
+    const Face *cap = face(*preview->model, preview->selection.active);
+    require(cap && cap->outer[0].parameter_curve == model.faces[0].outer[0].parameter_curve,
+            "Extrusion lost the duplicate's cap trim chart");
+    const Curve *curve_copy = curve(*preview->model, edge(*preview->model, cap->outer[0].edge)->curve);
+    require(curve_copy->spline && curve_copy->spline->knots == model.curves[0].spline->knots &&
+                curve_copy->spline->weights == model.curves[0].spline->weights &&
+                length(evaluate(*curve_copy, .5) -
+                       (evaluate(model.curves[0], .5) + profile->normal * distance)) < 1e-12,
+            "Extrusion changed the duplicate's exact boundary shape");
+    const auto rebuilt = tessellate(*preview->model);
+    require(rebuilt && preview->samples->positions.size() == rebuilt->positions.size() &&
+                preview->samples->polygons == rebuilt->polygons,
+            "Mapped planar drag changed the display topology");
+    for (size_t i = 0; i < rebuilt->positions.size(); ++i) {
+      require(length(preview->samples->positions[i] - rebuilt->positions[i]) < 1e-12,
+              "Mapped planar drag differs from a full surface display rebuild");
+    }
+  }
+}
+
+void check_preview_display(const Model &model)
+{
+  std::shared_ptr<const SplineDisplayCache> cache;
+  const auto check_samples = [&](const Model &source, bool normals) {
+    const auto checked = ValidatedModel::create(std::make_shared<const Model>(source));
+    require(bool(checked), "Spline preview fixture is invalid");
+    const auto expected = tessellate(*checked, 64, nullptr, normals);
+    const auto actual = tessellate_preview(*checked, cache, nullptr, normals);
+    require(expected && actual && expected->positions == actual->positions &&
+                expected->vertex_source == actual->vertex_source &&
+                expected->edges == actual->edges && expected->edge_source == actual->edge_source &&
+                expected->polygons == actual->polygons &&
+                expected->face_source == actual->face_source &&
+                expected->face_patch == actual->face_patch &&
+                expected->corner_normals == actual->corner_normals &&
+                expected->corner_parameters == actual->corner_parameters &&
+                actual->has_analytic_normals == normals,
+            "Spline preview differs from full tessellation");
+  };
+  check_samples(model, true);
+
+  Model changed = model;
+  require(append_curve(changed, *line({-2, -2, 0}, {-1, -2, 0}), 0, 1, 0, 0, false, nullptr),
+          "Could not append a wire to the spline preview fixture");
+  std::rotate(changed.vertices.begin(), changed.vertices.end() - 2, changed.vertices.end());
+  check_samples(changed, true);
+  changed.faces.front().orientation *= -1;
+  check_samples(changed, true);
+  check_samples(changed, false);
 }
 
 void check_stored_surface()
@@ -85,6 +161,7 @@ void check_stored_surface()
   m.faces.push_back(std::move(f));
   patch.poles.clear();
   require(validate_source(m), "Trimmed rational surface source failed validation");
+  check_preview_display(m);
   require(!validate(m), "Legacy editor silently accepted a spline surface");
   Selection selected;
   selected.mode = 4;
@@ -263,6 +340,7 @@ void check_stored_surface()
 int main()
 {
   check_stored_surface();
+  check_extruded_duplicate();
   std::string error;
   Model m = fixture();
   require(validate_source(m, &error), "General source failed validation");

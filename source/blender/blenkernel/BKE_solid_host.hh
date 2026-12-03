@@ -47,6 +47,7 @@ bool display_is_flat(const Mesh &mesh);
 /** Read only source identities from the edit selection; never import display coordinates. */
 std::optional<Snapshot> read_edit(const Mesh &mesh, std::string *error = nullptr);
 void sync_edit_selection(Mesh &mesh);
+std::shared_ptr<const solid::SplineDisplayCache> read_spline_display_cache(const Mesh &mesh);
 
 /** Only source snapshots may be published. Display edits cannot be imported as source.
  * Selection-only updates retain the immutable model and its display sampling cache. */
@@ -54,6 +55,11 @@ bool publish(Mesh &mesh,
              Snapshot candidate,
              uint64_t expected_revision,
              std::string *error = nullptr);
+bool publish(Mesh &mesh,
+             Snapshot candidate,
+             uint64_t expected_revision,
+             std::shared_ptr<const solid::SplineDisplayCache> spline_cache,
+             std::string *error);
 
 /** Apply a datablock transform to the independent source, then regenerate its display. */
 bool transform_mesh(Mesh &mesh, const float4x4 &matrix, std::string *error = nullptr);
@@ -66,5 +72,7 @@ OwnedMesh display_mesh(const Snapshot &source,
                        int circle_segments = 64,
                        std::string *error = nullptr,
                        bool analytic_normals = true);
+/** Rebuild the saved display and retain its spline samples for the next edit. */
+OwnedMesh display_mesh_after_read(Mesh &mesh, Snapshot source, std::string *error);
 
 }  // namespace blender::bke::solid_host

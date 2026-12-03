@@ -296,6 +296,227 @@ static bool update_display_vertices(Mesh &mesh,
   return true;
 }
 
+/* A flat bevel can keep the last published edit mesh while the width moves within the
+ * same topology. Verify the exact native geometry before touching the displayed vertices.
+ * The complete source and display are published when the user confirms. */
+class PlanarBevelPreview {
+  bke::solid_host::Snapshot base_;
+  const BMesh *bmesh_;
+  std::unordered_map<solid::Id, int> points_;
+  std::unordered_map<solid::Id, int> faces_;
+  std::unordered_set<solid::Id> sampled_edges_;
+  BMPartialUpdate *partial_ = nullptr;
+  std::vector<bool> partial_mask_;
+  std::unordered_set<solid::Id> previous_faces_;
+
+  static bool same_loop(const std::vector<solid::Coedge> &a, const std::vector<solid::Coedge> &b)
+  {
+    const auto same_use = [](const solid::Coedge &a, const solid::Coedge &b) {
+      return a.edge == b.edge && a.reversed == b.reversed &&
+             a.parameter_curve == b.parameter_curve && a.parameter_tolerance == b.parameter_tolerance;
+    };
+    if (a.size() != b.size()) {
+      return false;
+    }
+    if (a.empty()) {
+      return true;
+    }
+    const auto start = std::ranges::find_if(b, [&](const auto &use) { return same_use(a[0], use); });
+    return start != b.end() && std::equal(start, b.end(), a.begin(), same_use) &&
+           std::equal(b.begin(), start, a.end() - (start - b.begin()), same_use);
+  }
+
+ public:
+  PlanarBevelPreview(bke::solid_host::Snapshot base, const BMesh &bmesh)
+      : base_(std::move(base)), bmesh_(&bmesh)
+  {
+    const solid::DisplayMesh &samples = *base_.display_samples;
+    for (size_t i = 0; i < samples.vertex_source.size(); ++i) {
+      if (samples.vertex_source[i]) {
+        points_.emplace(samples.vertex_source[i], i);
+      }
+    }
+    for (size_t i = 0; i < samples.face_patch.size(); ++i) {
+      const auto [item, inserted] = faces_.emplace(samples.face_patch[i], i);
+      if (!inserted) {
+        item->second = -1;
+      }
+    }
+    std::unordered_set<solid::Id> single_edges;
+    for (const solid::Id id : samples.edge_source) {
+      if (!single_edges.insert(id).second) {
+        sampled_edges_.insert(id);
+      }
+    }
+  }
+
+  ~PlanarBevelPreview()
+  {
+    if (partial_) {
+      BM_mesh_partial_destroy(partial_);
+    }
+  }
+
+  bool update(bContext *C, Mesh &mesh, const solid::EditResult &candidate)
+  {
+    const solid::Model &before = *base_.model;
+    const solid::Model &after = candidate.model;
+    const solid::Selection &selection = candidate.selection;
+    if (selection.mode != base_.selection.mode || selection.active != base_.selection.active ||
+        !std::ranges::is_permutation(selection.vertices, base_.selection.vertices) ||
+        !std::ranges::is_permutation(selection.edges, base_.selection.edges) ||
+        !std::ranges::is_permutation(selection.faces, base_.selection.faces) ||
+        before.vertices.size() != after.vertices.size() ||
+        before.edges.size() != after.edges.size() || before.faces.size() != after.faces.size() ||
+        !mesh.runtime->edit_mesh || mesh.runtime->edit_mesh->bm != bmesh_)
+    {
+      return false;
+    }
+    BMesh &bm = *mesh.runtime->edit_mesh->bm;
+    const solid::DisplayMesh &samples = *base_.display_samples;
+    if (bm.totvert != samples.positions.size() || bm.totface != samples.polygons.size()) {
+      return false;
+    }
+    BM_mesh_elem_table_ensure(&bm, BM_VERT | BM_FACE);
+    const solid::IdIndex<solid::Vertex> vertices(after.vertices);
+    std::unordered_set<solid::Id> moved;
+    std::vector<std::pair<int, float3>> positions;
+    for (const solid::Vertex &v : before.vertices) {
+      if (!vertices.contains(v.id)) {
+        return false;
+      }
+      const solid::Vec3 p = vertices.at(v.id)->position;
+      if (v.position != p) {
+        moved.insert(v.id);
+      }
+      const int index = points_.at(v.id);
+      const float3 next(p.x, p.y, p.z);
+      if (!std::isfinite(next.x) || !std::isfinite(next.y) || !std::isfinite(next.z)) {
+        return false;
+      }
+      if (next != float3(BM_vert_at_index(&bm, index)->co)) {
+        positions.emplace_back(index, next);
+      }
+    }
+    const solid::IdIndex<solid::Edge> edges(after.edges);
+    const solid::IdIndex<solid::Curve> old_curves(before.curves), curves(after.curves);
+    std::unordered_set<solid::Id> changed_edges;
+    for (const solid::Edge &old : before.edges) {
+      if (!edges.contains(old.id)) {
+        return false;
+      }
+      const solid::Edge &edge = *edges.at(old.id);
+      if (old.vertices != edge.vertices) {
+        return false;
+      }
+      const solid::Curve &a = *old_curves.at(old.curve), &b = *curves.at(edge.curve);
+      if (old.start == edge.start && old.end == edge.end && a == b &&
+          !moved.contains(edge.vertices[0]) && !moved.contains(edge.vertices[1]))
+      {
+        continue;
+      }
+      if (a.kind != solid::CurveKind::Line || b.kind != solid::CurveKind::Line ||
+          sampled_edges_.contains(edge.id))
+      {
+        return false;
+      }
+      changed_edges.insert(edge.id);
+    }
+    const solid::IdIndex<solid::Face> faces(after.faces);
+    const solid::IdIndex<solid::Surface> old_surfaces(before.surfaces), surfaces(after.surfaces);
+    std::unordered_set<solid::Id> changed_faces;
+    std::vector<std::pair<int, float3>> normals;
+    for (const solid::Face &old : before.faces) {
+      if (!faces.contains(old.id)) {
+        return false;
+      }
+      const solid::Face &face = *faces.at(old.id);
+      if (old.group != face.group || old.orientation != face.orientation ||
+          !same_loop(old.outer, face.outer) ||
+          !std::ranges::equal(old.holes, face.holes, same_loop))
+      {
+        return false;
+      }
+      const solid::Surface &a = *old_surfaces.at(old.surface), &b = *surfaces.at(face.surface);
+      const auto geometry_changed = [&](const auto &loop) {
+        return std::ranges::any_of(loop, [&](const auto &use) {
+          return changed_edges.contains(use.edge);
+        });
+      };
+      const bool changed = a != b || geometry_changed(face.outer) ||
+                           std::ranges::any_of(face.holes, geometry_changed);
+      if (!changed && !previous_faces_.contains(face.id)) {
+        for (const solid::Id id : {a.curve, a.other_curve}) {
+          if (id && (!curves.contains(id) || *old_curves.at(id) != *curves.at(id))) {
+            return false;
+          }
+        }
+        continue;
+      }
+      const auto index = faces_.find(face.id);
+      if (a.kind != solid::SurfaceKind::Plane || b.kind != solid::SurfaceKind::Plane ||
+          index == faces_.end() || index->second < 0 || !face.holes.empty() ||
+          samples.polygons[index->second].size() != face.outer.size())
+      {
+        return false;
+      }
+      for (const solid::Coedge &use : face.outer) {
+        if (curves.at(edges.at(use.edge)->curve)->kind != solid::CurveKind::Line) {
+          return false;
+        }
+      }
+      solid::Vec3 normal = solid::cross(b.u, b.v);
+      const double length = solid::length(normal);
+      if (!(length > 0) || !std::isfinite(length)) {
+        return false;
+      }
+      normal = normal / length * face.orientation;
+      normals.emplace_back(index->second, float3(normal.x, normal.y, normal.z));
+      if (changed) {
+        changed_faces.insert(face.id);
+      }
+    }
+    BitVector<> mask(bm.totvert, false);
+    std::vector<bool> dirty(bm.totvert, false);
+    for (const auto &[index, position] : positions) {
+      mask[index].set();
+      dirty[index] = true;
+    }
+    if (!partial_ || dirty != partial_mask_) {
+      if (partial_) {
+        BM_mesh_partial_destroy(partial_);
+      }
+      partial_ = BM_mesh_partial_create_from_verts(bm, {true, true}, mask, int(positions.size()));
+      partial_mask_ = std::move(dirty);
+    }
+    for (const auto &[index, position] : positions) {
+      copy_v3_v3(BM_vert_at_index(&bm, index)->co, position);
+    }
+    const int normal_offset = CustomData_get_offset_named(&bm.ldata, CD_PROP_FLOAT3, "custom_normal");
+    for (const auto &[index, normal] : normals) {
+      if (normal_offset < 0) {
+        break;
+      }
+      BMFace *face = BM_face_at_index(&bm, index);
+      float3 value = normal;
+      if (!BM_elem_flag_test(face, BM_ELEM_SMOOTH)) {
+        BM_face_calc_normal(face, value);
+      }
+      BMLoop *loop = BM_FACE_FIRST_LOOP(face);
+      do {
+        copy_v3_v3(BM_ELEM_CD_GET_FLOAT_P(loop, normal_offset), value);
+      } while ((loop = loop->next) != BM_FACE_FIRST_LOOP(face));
+    }
+    previous_faces_ = std::move(changed_faces);
+    BKE_editmesh_looptris_and_normals_calc_with_partial(mesh.runtime->edit_mesh.get(), partial_);
+    EDBMUpdate_Params update{};
+    EDBM_update(&mesh, &update);
+    DEG_id_tag_update(&mesh.id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
+    WM_event_add_notifier(C, NC_GEOM | ND_DATA, &mesh);
+    return true;
+  }
+};
+
 /* Invert the affine frame of conic sweeps so a new sample of the actual surface
  * interpolates between old angular and axial coordinates rather than their chords. */
 struct CylinderUVChart {
@@ -1100,22 +1321,36 @@ static bool replace_display(bContext *C,
                             const FaceOrigins *face_origins = nullptr,
                             bke::solid_host::Snapshot *appearance_source = nullptr,
                             std::span<const solid::EditedFaceSource> edited_faces = {},
-                            std::unique_ptr<AppearanceBackup> *appearance_backup = nullptr)
+                            std::unique_ptr<AppearanceBackup> *appearance_backup = nullptr,
+                            std::shared_ptr<const solid::SplineDisplayCache> *spline_cache = nullptr)
 {
   Mesh &mesh = *id_cast<Mesh *>(object.data);
   candidate.selection = solid::normalize_selection(*candidate.model,
                                                    std::move(candidate.selection));
   const auto profile_start = std::chrono::steady_clock::now();
-  if (!candidate.validation || !candidate.validation->matches(candidate.model))
+  if (!candidate.validation || !candidate.validation->matches(candidate.model)) {
+    solid::detail::ScopedParameterCurveProofs proofs;
+    if (appearance_source && appearance_source->validation &&
+        appearance_source->validation->matches(appearance_source->model))
+    {
+      proofs.reuse_verified_spline_trims(*appearance_source->validation);
+    }
     candidate.validation = solid::ValidatedModel::create(candidate.model, error);
+  }
   if (!candidate.validation)
     return false;
   const bool analytic = bke::solid_host::display_uses_analytic_normals(mesh);
   if (!candidate.display_samples || candidate.display_samples->has_analytic_normals != analytic) {
-    auto samples = solid::tessellate(*candidate.validation, 64, error, analytic);
-    if (!samples)
+    if (spline_cache) {
+      candidate.display_samples = solid::tessellate_preview(
+          *candidate.validation, *spline_cache, error, analytic);
+    }
+    else if (auto samples = solid::tessellate(*candidate.validation, 64, error, analytic)) {
+      candidate.display_samples = std::make_shared<const solid::DisplayMesh>(std::move(*samples));
+    }
+    if (!candidate.display_samples) {
       return false;
-    candidate.display_samples = std::make_shared<const solid::DisplayMesh>(std::move(*samples));
+    }
   }
   const bool reused = reuse_topology &&
                       update_display_vertices(mesh, *candidate.display_samples, false);
@@ -1152,8 +1387,12 @@ static bool replace_display(bContext *C,
                         *display);
   }
   const auto profile_display = std::chrono::steady_clock::now();
-  if ((!reused && !display) || !bke::solid_host::publish(mesh, candidate, revision, error))
+  if ((!reused && !display) ||
+      !bke::solid_host::publish(
+          mesh, candidate, revision, spline_cache ? *spline_cache : nullptr, error))
+  {
     return false;
+  }
   ++revision;
   const auto profile_publish = std::chrono::steady_clock::now();
   if (partial_cache && reused) {
@@ -1370,7 +1609,7 @@ bool Session::apply(bContext *C,
     partial_cache_ = nullptr;
     partial_mask_.clear();
   }
-  return replace_display(C,
+  const bool applied = replace_display(C,
                          *object_,
                          std::move(next),
                          revision_,
@@ -1381,7 +1620,24 @@ bool Session::apply(bContext *C,
                          face_origins,
                          &source_,
                          candidate.face_sources,
-                         &appearance_backup_);
+                         &appearance_backup_,
+                         reuse_spline_display_ ? &spline_display_cache_ : nullptr);
+  if (applied) {
+    display_restored_ = false;
+  }
+  return applied;
+}
+
+void Session::reuse_spline_display()
+{
+  reuse_spline_display_ = std::ranges::any_of(source_.model->surfaces, [](const auto &surface) {
+    return surface.kind == solid::SurfaceKind::BSpline;
+  });
+  if (reuse_spline_display_) {
+    source_spline_display_cache_ = bke::solid_host::read_spline_display_cache(
+        *id_cast<Mesh *>(object_->data));
+    spline_display_cache_ = source_spline_display_cache_;
+  }
 }
 
 const solid::ValidatedModel *Session::validate_source(std::string *error)
@@ -1405,7 +1661,7 @@ bool Session::apply(bContext *C,
     partial_mask_.clear();
   }
   candidate.revision = revision_;
-  return replace_display(C,
+  const bool applied = replace_display(C,
                          *object_,
                          std::move(candidate),
                          revision_,
@@ -1416,7 +1672,12 @@ bool Session::apply(bContext *C,
                          nullptr,
                          &source_,
                          face_sources,
-                         &appearance_backup_);
+                         &appearance_backup_,
+                         spline_display_cache());
+  if (applied) {
+    display_restored_ = false;
+  }
+  return applied;
 }
 
 /* Complete rigid components and convex straight planar face translations can update the
@@ -1466,7 +1727,38 @@ bool Session::can_preview_affine(const solid::Affine &m) const
          std::isfinite(m.translation.y) && std::isfinite(m.translation.z);
 }
 
-static void affine_display_update(bContext *C, Mesh &mesh, const bool update_normals = true)
+static bool redraw_extrusion_view(bContext *C)
+{
+  const wmWindowManager *wm = CTX_wm_manager(C);
+  const bScreen *screen = CTX_wm_screen(C);
+  const ScrArea *area = CTX_wm_area(C);
+  ARegion *region = CTX_wm_region(C);
+  RegionView3D *rv3d = CTX_wm_region_view3d(C);
+  if (!wm || !screen || !area || !region || !rv3d || wm->windows.first != wm->windows.last) {
+    return false;
+  }
+  for (const ScrArea &other : screen->areabase) {
+    if (other.spacetype == SPACE_VIEW3D && &other != area) {
+      return false;
+    }
+  }
+  for (const ARegion &other : area->regionbase) {
+    if (other.regiontype == RGN_TYPE_WINDOW && &other != region) {
+      return false;
+    }
+  }
+  /* The evaluated edit mesh already shares the updated BMesh. Reset Workbench's
+   * accumulated image for this region without an additional depsgraph update. */
+  rv3d->rflag |= RV3D_GPULIGHT_UPDATE;
+  ED_region_tag_redraw_no_rebuild(region);
+  return true;
+}
+
+static void affine_display_update(
+    bContext *C,
+    Mesh &mesh,
+    const bool update_normals = true,
+    const eMeshBatchDirtyMode dirty = BKE_MESH_BATCH_DIRTY_RIGID_TRANSFORM)
 {
   /* Reuse evaluated geometry only when it directly shares this BMesh and
    * no modifier, dependent geometry or render engine needs geometry evaluation. */
@@ -1498,15 +1790,26 @@ static void affine_display_update(bContext *C, Mesh &mesh, const bool update_nor
     if (update_normals) {
       EDBM_mesh_normals_update(mesh.runtime->edit_mesh.get());
     }
-    mesh.tag_positions_changed();
-    evaluated->tag_positions_changed();
-    BKE_mesh_wrapper_tag_positions_changed(evaluated);
+    if (dirty == BKE_MESH_BATCH_DIRTY_EXTRUSION_CAP) {
+      mesh.tag_positions_changed_uniformly();
+      evaluated->tag_positions_changed_uniformly();
+      if (evaluated->runtime->edit_data) {
+        evaluated->runtime->edit_data->face_centers = {};
+      }
+    }
+    else {
+      mesh.tag_positions_changed();
+      evaluated->tag_positions_changed();
+      BKE_mesh_wrapper_tag_positions_changed(evaluated);
+    }
     const auto bounds = evaluated->bounds_min_max();
     object->runtime->bounds_eval = bounds;
     evaluated_object->runtime->bounds_eval = bounds;
-    const auto dirty = BKE_MESH_BATCH_DIRTY_RIGID_TRANSFORM;
     BKE_mesh_batch_cache_dirty_tag(&mesh, dirty);
     BKE_mesh_batch_cache_dirty_tag(evaluated, dirty);
+    if (dirty == BKE_MESH_BATCH_DIRTY_EXTRUSION_CAP && redraw_extrusion_view(C)) {
+      return;
+    }
     /* Workbench may reuse its completed shaded image until the depsgraph changes.
      * A transform evaluation refreshes that image without changing the object matrix
      * or re-evaluating independent geometry. A redraw notifier alone is insufficient. */
@@ -1837,7 +2140,7 @@ bool Session::restore(bContext *C, std::string *error)
     partial_cache_ = nullptr;
     partial_mask_.clear();
   }
-  if (display_restored_ && revision_ == source_.revision)
+  if (!display_preview_ && (display_restored_ || revision_ == source_.revision))
     return true;
   if (display_preview_) {
     solid::Affine identity;
@@ -1865,7 +2168,10 @@ bool Session::restore(bContext *C, std::string *error)
     display_restored_ = true;
     return true;
   }
-  return replace_display(C,
+  if (reuse_spline_display_ && source_.display_samples) {
+    spline_display_cache_ = source_spline_display_cache_;
+  }
+  const bool restored = replace_display(C,
                          *object_,
                          source_,
                          revision_,
@@ -1876,7 +2182,10 @@ bool Session::restore(bContext *C, std::string *error)
                          nullptr,
                          &source_,
                          {},
-                         &appearance_backup_);
+                         &appearance_backup_,
+                         reuse_spline_display_ ? &spline_display_cache_ : nullptr);
+  display_restored_ = restored;
+  return restored;
 }
 
 }  // namespace ed::solid_editor
@@ -1888,8 +2197,7 @@ static double3 host_point(const solid::Vec3 &p)
   return {p.x, p.y, p.z};
 }
 
-static std::optional<solid::EditResult> bevel_result(const solid::Model &model,
-                                                     solid::Selection selection,
+static std::optional<solid::EditResult> bevel_result(const bke::solid_host::Snapshot &source,
                                                      double width,
                                                      bool vertices_only,
                                                      std::string *error,
@@ -1897,10 +2205,14 @@ static std::optional<solid::EditResult> bevel_result(const solid::Model &model,
                                                      solid::CornerTopology corner_topology,
                                                      std::string *warning = nullptr)
 {
+  solid::detail::ScopedParameterCurveProofs parameter_proofs;
+  if (source.validation && source.validation->matches(source.model)) {
+    parameter_proofs.reuse_verified_spline_trims(*source.validation);
+  }
   if (subdivisions > 0) {
     return solid::fillet(
-        model,
-        std::move(selection),
+        *source.model,
+        source.selection,
         width,
         subdivisions,
         error,
@@ -1908,7 +2220,7 @@ static std::optional<solid::EditResult> bevel_result(const solid::Model &model,
         warning,
         corner_topology);
   }
-  return solid::chamfer(model, std::move(selection), width, vertices_only, error);
+  return solid::chamfer(*source.model, source.selection, width, vertices_only, error);
 }
 
 static wmOperatorStatus sketch_add_exec(bContext *C, wmOperator *op)
@@ -2008,8 +2320,10 @@ static std::optional<solid::Profile> prepare(const ed::solid_editor::Session &se
     }
   }
   solid::detail::ScopedParameterCurveProofs parameter_proofs;
+  std::optional<solid::detail::ScopedSourceValidation> validated_source;
   if (source.validation && source.validation->matches(source.model)) {
     parameter_proofs.reuse_verified_spline_trims(*source.validation);
+    validated_source.emplace(*source.validation);
   }
   return solid::prepare_profile(
       *source.model, source.selection, &error, allow_boundary_cap);
@@ -2250,6 +2564,35 @@ static void finish_sketch_extrusion(bContext *C)
   }
 }
 
+static bool apply_profile_extrusion(bContext *C,
+                                    ed::solid_editor::Session &session,
+                                    solid::PreparedExtrusion::Preview result,
+                                    int selection_mode,
+                                    bool reuse_topology,
+                                    std::string &error)
+{
+  auto selection = selection_for_face(*result.model, result.selection.active, selection_mode);
+  bke::solid_host::Snapshot candidate{std::move(result.model),
+                                      std::move(selection),
+                                      session.source().revision,
+                                      std::move(result.samples),
+                                      std::move(result.validation)};
+  return session.apply(C, std::move(candidate), &error, reuse_topology, result.face_sources);
+}
+
+static bool apply_region_extrusion(bContext *C,
+                                   ed::solid_editor::Session &session,
+                                   solid::PreparedFaceRegionExtrusion::Preview result,
+                                   std::string &error)
+{
+  bke::solid_host::Snapshot candidate{std::move(result.model),
+                                      std::move(result.selection),
+                                      session.source().revision,
+                                      std::move(result.samples),
+                                      std::move(result.validation)};
+  return session.apply(C, std::move(candidate), &error, true, result.face_sources);
+}
+
 static wmOperatorStatus extrude_exec(bContext *C, wmOperator *op)
 {
   std::string error;
@@ -2262,6 +2605,25 @@ static wmOperatorStatus extrude_exec(bContext *C, wmOperator *op)
   RNA_float_get_array(op->ptr, "offset", offset);
   const bool vector_offset = !math::is_zero(float3(offset));
   const bool normals_method = method == 1 || method == 2;
+  if (profile && !profile->attached && selection_mode == 4 && !vector_offset &&
+      ELEM(method, 0, 1))
+  {
+    const auto *source = preview->validate_source(&error);
+    const auto prepared = source ?
+                              solid::PreparedExtrusion::create(
+                                  std::move(*profile), *source, &error) :
+                              std::nullopt;
+    auto extrusion = prepared ? prepared->execute(distance_get(op), &error) : std::nullopt;
+    preview->reuse_spline_display();
+    if (!extrusion ||
+        !apply_profile_extrusion(C, *preview, std::move(*extrusion), selection_mode, false, error))
+    {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+      return OPERATOR_CANCELLED;
+    }
+    finish_sketch_extrusion(C);
+    return OPERATOR_FINISHED;
+  }
   if (preview && method == 3 && selection_mode == 4 &&
       !preview->source().selection.faces.empty())
   {
@@ -2425,18 +2787,157 @@ static wmOperatorStatus extrude_repeat_exec(bContext *C, wmOperator *op)
   return OPERATOR_FINISHED;
 }
 
+/* Reuse the tessellation when the selected caps translate along the same sweep and
+ * the surrounding display faces stretch along their existing rails. */
+class ExtrusionDrag {
+  struct Corner {
+    BMVert *vertex;
+    solid::Vec3 position;
+  };
+
+  BMesh *bmesh_;
+  std::vector<Corner> corners_;
+  solid::Vec3 initial_offset_;
+  solid::Vec3 offset_;
+
+  ExtrusionDrag(BMesh &bm, solid::Vec3 offset)
+      : bmesh_(&bm), initial_offset_(offset), offset_(offset)
+  {
+  }
+
+ public:
+  static std::optional<ExtrusionDrag> create(Mesh &mesh,
+                                             const solid::DisplayMesh &display,
+                                             solid::Vec3 offset)
+  {
+    BMesh &bm = *mesh.runtime->edit_mesh->bm;
+    if (bm.selectmode != SCE_SELECT_FACE || !bm.totfacesel ||
+        bm.totvert != display.positions.size() || bm.totface != display.polygons.size())
+    {
+      return {};
+    }
+    BM_mesh_elem_index_ensure(&bm, BM_VERT);
+    const auto position = [&](const BMVert *vertex) {
+      return display.positions[BM_elem_index_get(vertex)];
+    };
+    std::unordered_set<BMVert *> moving;
+    BMIter iter;
+    BMFace *cap;
+    BM_ITER_MESH (cap, &iter, &bm, BM_FACES_OF_MESH) {
+      if (!BM_elem_flag_test(cap, BM_ELEM_SELECT)) {
+        continue;
+      }
+      BMIter cap_iter;
+      BMVert *vertex;
+      BM_ITER_ELEM (vertex, &cap_iter, cap, BM_VERTS_OF_FACE) {
+        moving.insert(vertex);
+      }
+    }
+    ExtrusionDrag drag(bm, offset);
+    drag.corners_.reserve(moving.size());
+    std::unordered_set<const BMFace *> walls;
+    for (BMVert *vertex : moving) {
+      const solid::Vec3 p = position(vertex);
+      if (float3(vertex->co) != float3(p.x, p.y, p.z)) {
+        return {};
+      }
+      BMIter vertex_iter;
+      BMEdge *edge;
+      BM_ITER_ELEM (edge, &vertex_iter, vertex, BM_EDGES_OF_VERT) {
+        if (BM_edge_is_wire(edge)) {
+          return {};
+        }
+      }
+      BMFace *face;
+      BM_ITER_ELEM (face, &vertex_iter, vertex, BM_FACES_OF_VERT) {
+        if (!BM_elem_flag_test(face, BM_ELEM_SELECT)) {
+          walls.insert(face);
+        }
+      }
+      drag.corners_.push_back({vertex, p});
+    }
+    const double sweep_length = solid::length(offset);
+    const auto is_rail = [&](const BMLoop *top, const BMLoop *base) {
+      const solid::Vec3 a = position(top->v), b = position(base->v);
+      const double epsilon = 128 * std::numeric_limits<double>::epsilon() *
+                             std::max({sweep_length, solid::length(a), solid::length(b)});
+      return epsilon < sweep_length * 1e-6 && solid::length(a - b - offset) <= epsilon;
+    };
+    for (const BMFace *wall : walls) {
+      if (wall->len != 4) {
+        return {};
+      }
+      const BMLoop *first = BM_FACE_FIRST_LOOP(wall);
+      const BMLoop *top = first;
+      while (!(moving.contains(top->v) && !moving.contains(top->prev->v))) {
+        top = top->next;
+        if (top == first) {
+          return {};
+        }
+      }
+      if (!moving.contains(top->next->v) || moving.contains(top->next->next->v) ||
+          !is_rail(top, top->prev) || !is_rail(top->next, top->next->next))
+      {
+        return {};
+      }
+    }
+    return drag;
+  }
+
+  bool moved() const
+  {
+    return offset_ != initial_offset_;
+  }
+
+  bool update(bContext *C, Mesh &mesh, solid::Vec3 offset)
+  {
+    const double scale = solid::length(initial_offset_) * solid::length(offset);
+    if (!mesh.runtime->edit_mesh || mesh.runtime->edit_mesh->bm != bmesh_ ||
+        !std::isfinite(scale) || solid::dot(initial_offset_, offset) <= 0 ||
+        solid::length(solid::cross(initial_offset_, offset)) >
+            128 * std::numeric_limits<double>::epsilon() * scale)
+    {
+      return false;
+    }
+    if (offset == offset_) {
+      return true;
+    }
+    const solid::Vec3 delta = offset - initial_offset_;
+    for (const Corner &corner : corners_) {
+      const solid::Vec3 position = corner.position + delta;
+      if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z) ||
+          std::abs(position.x) > FLT_MAX || std::abs(position.y) > FLT_MAX ||
+          std::abs(position.z) > FLT_MAX || position == corner.position - initial_offset_)
+      {
+        return false;
+      }
+    }
+    for (const Corner &corner : corners_) {
+      const solid::Vec3 position = corner.position + delta;
+      copy_v3_v3(corner.vertex->co, float3(position.x, position.y, position.z));
+    }
+    offset_ = offset;
+    ed::solid_editor::affine_display_update(C, mesh, false, BKE_MESH_BATCH_DIRTY_EXTRUSION_CAP);
+    return true;
+  }
+};
+
 struct ExtrudeModal {
   MEM_CXX_CLASS_ALLOC_FUNCS("Solid extrusion");
   std::unique_ptr<ed::solid_editor::Session> preview;
   ARegion *region = nullptr;
   void *draw_handle_pixel = nullptr;
   std::optional<solid::PreparedExtrusion> profile;
+  std::optional<ExtrusionDrag> extrusion_drag;
   std::optional<solid::PreparedFaceRegionExtrusion> region_extrusion;
+  std::unique_ptr<ed::solid_editor::PlanarBevelPreview> planar_bevel_preview;
+  std::optional<solid::EditResult> pending_bevel;
   bool elements = false;
   bool bevel = false;
   bool vertices_only = false;
   bool normal_mouse = false;
   bool per_face_extrude = false;
+  bool viewport_navigating = false;
   bool even_offset_initial = false;
   int selection_mode = 1;
   int method = 0;
@@ -2472,6 +2973,10 @@ static void cleanup(bContext *C, wmOperator *op)
   if (data && data->draw_handle_pixel && data->region) {
     ED_region_draw_cb_exit(data->region->runtime->type, data->draw_handle_pixel);
   }
+  if (data && data->viewport_navigating && data->region && data->region->regiondata) {
+    auto &view = *static_cast<RegionView3D *>(data->region->regiondata);
+    view.rflag &= ~RV3D_NAVIGATING;
+  }
   MEM_delete(data);
   op->customdata = nullptr;
   ED_workspace_status_text(C, nullptr);
@@ -2483,7 +2988,9 @@ static void extrude_cancel(bContext *C, wmOperator *op)
   auto *data = static_cast<ExtrudeModal *>(op->customdata);
   if (data) {
     std::string error;
-    if (!data->preview->restore(C, &error)) {
+    if ((!data->bevel || data->bevel_has_valid_preview) &&
+        !data->preview->restore(C, &error))
+    {
       BKE_report(op->reports, RPT_ERROR, error.c_str());
     }
     cleanup(C, op);
@@ -2501,13 +3008,16 @@ static void update(bContext *C, wmOperator *op)
   std::optional<solid::PreparedExtrusion::Preview> extrusion;
   std::optional<solid::PreparedFaceRegionExtrusion::Preview> region_extrusion;
   std::optional<solid::EditResult> result;
-  if (!data.bevel && !data.elements) {
-    const Mesh &mesh = *id_cast<Mesh *>(data.preview->object().data);
-    extrusion = data.profile->preview(
-        data.distance, bke::solid_host::display_uses_analytic_normals(mesh), &data.error);
+  Mesh &mesh = *id_cast<Mesh *>(data.preview->object().data);
+  const solid::Vec3 sweep = data.profile ? data.profile->normal() * data.distance : data.offset;
+  const bool moved_cap = data.extrusion_drag && data.extrusion_drag->update(C, mesh, sweep);
+  if (!moved_cap && data.profile) {
+    extrusion = data.profile->preview(data.distance,
+                                      bke::solid_host::display_uses_analytic_normals(mesh),
+                                      &data.error,
+                                      data.preview->spline_display_cache());
   }
-  else if (!data.bevel && data.elements) {
-    const Mesh &mesh = *id_cast<Mesh *>(data.preview->object().data);
+  else if (!moved_cap && !data.bevel && data.elements) {
     if (source.selection.mode == 4 && !source.selection.faces.empty()) {
       if (data.method == 3) {
         result = solid::extrude_manifold(
@@ -2530,7 +3040,10 @@ static void update(bContext *C, wmOperator *op)
               source.validation ? &*source.validation : nullptr);
         if (data.region_extrusion)
           region_extrusion = data.region_extrusion->preview(
-              data.offset, bke::solid_host::display_uses_analytic_normals(mesh), &data.error);
+              data.offset,
+              bke::solid_host::display_uses_analytic_normals(mesh),
+              &data.error,
+              data.preview->spline_display_cache());
       }
     }
     else {
@@ -2542,8 +3055,7 @@ static void update(bContext *C, wmOperator *op)
     }
   }
   if (data.bevel && data.distance > 0) {
-    result = bevel_result(*source.model,
-                          source.selection,
+    result = bevel_result(source,
                           std::abs(data.distance),
                           data.vertices_only,
                           &data.error,
@@ -2557,35 +3069,78 @@ static void update(bContext *C, wmOperator *op)
   const size_t result_faces = profile_bevel && result ? result->model.faces.size() : 0;
   /* Extrusion distances and bevel widths usually preserve connectivity. The adapter checks it and
    * rebuilds when segment counts or the generated boundary change. */
-  if (extrusion) {
-    bke::solid_host::Snapshot candidate{std::move(extrusion->model),
-                                        std::move(extrusion->selection),
-                                        source.revision,
-                                        std::move(extrusion->samples),
-                                        std::move(extrusion->validation)};
-    candidate.selection = selection_for_face(
-        *candidate.model, candidate.selection.active, data.selection_mode);
-    data.valid = data.preview->apply(
-        C, std::move(candidate), &data.error, true, extrusion->face_sources);
+  if (moved_cap) {
+    const View3D *view = CTX_wm_view3d(C);
+    RegionView3D *rv3d = CTX_wm_region_view3d(C);
+    if (view && rv3d && ELEM(view->shading.type, OB_SOLID, OB_WIRE) &&
+        !(rv3d->rflag & RV3D_NAVIGATING))
+    {
+      /* Use Blender's interactive viewport sampling while the cap is changing. */
+      rv3d->rflag |= RV3D_NAVIGATING;
+      data.viewport_navigating = true;
+    }
+    data.valid = true;
+  }
+  else if (extrusion) {
+    const auto samples = extrusion->samples;
+    data.valid = apply_profile_extrusion(
+        C, *data.preview, std::move(*extrusion), data.selection_mode, true, data.error);
+    if (data.valid && samples) {
+      data.extrusion_drag = ExtrusionDrag::create(mesh, *samples, sweep);
+    }
   }
   else if (region_extrusion) {
-    bke::solid_host::Snapshot candidate{std::move(region_extrusion->model),
-                                        std::move(region_extrusion->selection),
-                                        source.revision,
-                                        std::move(region_extrusion->samples),
-                                        std::move(region_extrusion->validation)};
-    data.valid = data.preview->apply(
-        C, std::move(candidate), &data.error, true, region_extrusion->face_sources);
+    const auto samples = region_extrusion->samples;
+    data.valid = apply_region_extrusion(
+        C, *data.preview, std::move(*region_extrusion), data.error);
+    if (data.valid && data.method == 0 && samples) {
+      data.extrusion_drag = ExtrusionDrag::create(mesh, *samples, sweep);
+    }
   }
   else if (data.bevel && data.distance <= 0) {
-    data.valid = data.preview->restore(C, &data.error);
-    data.bevel_has_valid_preview = false;
-    data.bevel_limit_reached = false;
+    data.valid = !data.bevel_has_valid_preview || data.preview->restore(C, &data.error);
+    if (data.valid) {
+      data.planar_bevel_preview.reset();
+      data.pending_bevel.reset();
+      data.bevel_has_valid_preview = false;
+      data.bevel_limit_reached = false;
+    }
   }
   else {
-    const bool candidate_valid = result && data.preview->apply(
-        C, std::move(*result), &data.error, true, nullptr, nullptr, nullptr,
-        !data.bevel && source.selection.mode == 2);
+    bool candidate_valid = false;
+    if (result) {
+      Mesh &mesh = *id_cast<Mesh *>(data.preview->object().data);
+      const bool planar_bevel = data.bevel && data.subdivisions == 0 &&
+                                data.preview->spline_display_cache() &&
+                                !ed::solid_editor::has_appearance(mesh);
+      if (planar_bevel && data.planar_bevel_preview &&
+          data.planar_bevel_preview->update(C, mesh, *result))
+      {
+        data.pending_bevel = std::move(result);
+        candidate_valid = true;
+      }
+      else {
+        candidate_valid = data.preview->apply(C,
+                                              std::move(*result),
+                                              &data.error,
+                                              true,
+                                              nullptr,
+                                              nullptr,
+                                              nullptr,
+                                              !data.bevel && source.selection.mode == 2);
+        if (data.bevel && candidate_valid) {
+          data.planar_bevel_preview.reset();
+          data.pending_bevel.reset();
+          if (planar_bevel) {
+            auto displayed = bke::solid_host::read(mesh);
+            if (displayed && displayed->display_samples && mesh.runtime->edit_mesh) {
+              data.planar_bevel_preview = std::make_unique<ed::solid_editor::PlanarBevelPreview>(
+                  std::move(*displayed), *mesh.runtime->edit_mesh->bm);
+            }
+          }
+        }
+      }
+    }
     if (data.bevel && candidate_valid) {
       data.valid = true;
       data.bevel_has_valid_preview = true;
@@ -2668,7 +3223,12 @@ static void update(bContext *C, wmOperator *op)
                  data.error.c_str());
   }
   ED_workspace_status_text(C, status);
-  ED_region_tag_redraw(CTX_wm_region(C));
+  if (moved_cap) {
+    ED_region_tag_redraw_no_rebuild(CTX_wm_region(C));
+  }
+  else {
+    ED_region_tag_redraw(CTX_wm_region(C));
+  }
 }
 
 static wmOperatorStatus extrude_invoke(bContext *C, wmOperator *op, const wmEvent *event)
@@ -2679,6 +3239,8 @@ static wmOperatorStatus extrude_invoke(bContext *C, wmOperator *op, const wmEven
   std::string error;
   auto preview = ed::solid_editor::Session::begin(C, &error);
   const int method = RNA_enum_get(op->ptr, "method");
+  /* Keep the source proofs through profile construction for fallback validation. */
+  const solid::detail::ScopedParameterCurveProofs parameter_proofs;
   auto profile = preview ? prepare(*preview, error) : std::nullopt;
   if (preview && preview->source().selection.mode == 4 &&
       ((profile && profile->attached) || method == 2 || method == 3))
@@ -2691,7 +3253,9 @@ static wmOperatorStatus extrude_invoke(bContext *C, wmOperator *op, const wmEven
     return OPERATOR_CANCELLED;
   }
   auto *data = MEM_new<ExtrudeModal>(__func__);
+  preview->reuse_spline_display();
   data->preview = std::move(preview);
+  data->region = CTX_wm_region(C);
   data->elements = !profile;
   data->selection_mode = data->preview->source().selection.mode;
   data->method = method;
@@ -2741,7 +3305,9 @@ static wmOperatorStatus extrude_invoke(bContext *C, wmOperator *op, const wmEven
     }
   }
   if (profile) {
-    data->profile = solid::PreparedExtrusion::create(std::move(*profile), &error);
+    if (const auto *source = data->preview->validate_source(&error)) {
+      data->profile = solid::PreparedExtrusion::create(std::move(*profile), *source, &error);
+    }
     if (!data->profile) {
       MEM_delete(data);
       BKE_report(op->reports, RPT_ERROR, error.c_str());
@@ -2820,28 +3386,49 @@ static wmOperatorStatus extrude_modal(bContext *C, wmOperator *op, const wmEvent
     if (!data.valid) {
       return OPERATOR_RUNNING_MODAL;
     }
-    // Verify optional construction history once on confirmation. Mouse previews
-    // keep their existing cached geometry path and avoid whole-source replay.
-    if (!data.bevel && !data.elements && data.profile && data.profile->has_source_frame()) {
+    if (data.pending_bevel) {
       std::string error;
-      auto final = data.profile->evaluate(data.distance, &error);
-      if (final) {
-        final->selection = selection_for_face(
-            final->model, final->selection.active, data.selection_mode);
-      }
-      if (!final || !data.preview->apply(C, std::move(*final), &error)) {
+      if (!data.preview->apply(C, *data.pending_bevel, &error, true)) {
         BKE_report(op->reports, RPT_ERROR, error.c_str());
         return OPERATOR_RUNNING_MODAL;
       }
     }
-    else if (!data.bevel && data.elements && data.method == 0 && !data.per_face_extrude &&
-        data.region_extrusion && data.preview->source().model->affine_source)
+    if (data.profile && (data.profile->has_source_frame() ||
+                         (data.extrusion_drag && data.extrusion_drag->moved())))
+    {
+      std::string error;
+      auto final = data.profile->execute(data.distance, &error);
+      if (!final ||
+          !apply_profile_extrusion(
+              C, *data.preview, std::move(*final), data.selection_mode, false, error))
+      {
+        BKE_report(op->reports, RPT_ERROR, error.c_str());
+        return OPERATOR_RUNNING_MODAL;
+      }
+    }
+    else if (data.method == 0 && data.region_extrusion &&
+             data.preview->source().model->affine_source)
     {
       const auto &source = data.preview->source();
       std::string error;
       auto final = solid::extrude_elements(*source.model,source.selection,data.offset,&error);
       if (!final || !data.preview->apply(C,std::move(*final),&error)) {
         BKE_report(op->reports,RPT_ERROR,error.c_str());
+        return OPERATOR_RUNNING_MODAL;
+      }
+    }
+    else if (data.method == 0 && data.region_extrusion && data.extrusion_drag &&
+             data.extrusion_drag->moved())
+    {
+      std::string error;
+      const Mesh &mesh = *id_cast<Mesh *>(data.preview->object().data);
+      auto final = data.region_extrusion->preview(
+          data.offset,
+          bke::solid_host::display_uses_analytic_normals(mesh),
+          &error,
+          data.preview->spline_display_cache());
+      if (!final || !apply_region_extrusion(C, *data.preview, std::move(*final), error)) {
+        BKE_report(op->reports, RPT_ERROR, error.c_str());
         return OPERATOR_RUNNING_MODAL;
       }
     }
@@ -3247,8 +3834,7 @@ static wmOperatorStatus bevel_exec(bContext *C, wmOperator *op)
   std::string warning;
   const auto kernel_start = profile_bevel ? std::chrono::steady_clock::now() :
                                             std::chrono::steady_clock::time_point{};
-  auto result = session ? bevel_result(*session->source().model,
-                                       session->source().selection,
+  auto result = session ? bevel_result(session->source(),
                                        RNA_float_get(op->ptr, "offset"),
                                        vertices_only,
                                        &error,
@@ -3262,6 +3848,9 @@ static wmOperatorStatus bevel_exec(bContext *C, wmOperator *op)
   const size_t result_edges = profile_bevel && result ? result->model.edges.size() : 0;
   const size_t result_faces = profile_bevel && result ? result->model.faces.size() : 0;
   const size_t result_surfaces = profile_bevel && result ? result->model.surfaces.size() : 0;
+  if (result) {
+    session->reuse_spline_display();
+  }
   const bool valid = result && session->apply(C, std::move(*result), &error);
   if (profile_bevel) {
     const auto profile_end = std::chrono::steady_clock::now();
@@ -3311,8 +3900,7 @@ static wmOperatorStatus bevel_invoke(bContext *C, wmOperator *op, const wmEvent 
       RNA_enum_get(op->ptr, "corner_topology"));
   std::string warning;
   const auto kernel_start = std::chrono::steady_clock::now();
-  auto check = session ? bevel_result(*session->source().model,
-                                      session->source().selection,
+  auto check = session ? bevel_result(session->source(),
                                       RNA_float_get(op->ptr, "offset"),
                                       vertices_only,
                                       &error,
@@ -3343,6 +3931,7 @@ static wmOperatorStatus bevel_invoke(bContext *C, wmOperator *op, const wmEvent 
   if (!warning.empty())
     BKE_report(op->reports, RPT_WARNING, warning.c_str());
   auto *data = MEM_new<ExtrudeModal>(__func__);
+  session->reuse_spline_display();
   data->preview = std::move(session);
   data->bevel = true;
   data->vertices_only = vertices_only;

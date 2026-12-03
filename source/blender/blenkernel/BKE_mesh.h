@@ -53,6 +53,8 @@ enum eMeshBatchDirtyMode : int8_t {
   BKE_MESH_BATCH_DIRTY_UVEDIT_SELECT,
   /** Whole edit mesh moved rigidly; topology, selection and materials are unchanged. */
   BKE_MESH_BATCH_DIRTY_RIGID_TRANSFORM,
+  /** Only the selected extrusion cap region moved, preserving normals and tessellation. */
+  BKE_MESH_BATCH_DIRTY_EXTRUSION_CAP,
 };
 
 /* `mesh.cc` */

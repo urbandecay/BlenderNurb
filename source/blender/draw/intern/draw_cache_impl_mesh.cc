@@ -10,6 +10,7 @@
 
 #include <array>
 #include <optional>
+#include <utility>
 
 #include "MEM_guardedalloc.h"
 
@@ -55,6 +56,8 @@ namespace blender::draw {
  * \{ */
 
 #define TRIS_PER_MAT_INDEX BUFFER_LEN
+
+constexpr int selected_extrusion_region = -2;
 
 static void mesh_batch_cache_clear(MeshBatchCache &cache);
 
@@ -331,7 +334,6 @@ static void mesh_batch_cache_init(Mesh &mesh)
 
   if (cache->is_editmode == false) {
     // cache->edge_len = mesh_render_edges_len_get(mesh);
-    // cache->tri_len = mesh_render_corner_tris_len_get(mesh);
     // cache->face_len = mesh_render_faces_len_get(mesh);
     // cache->vert_len = mesh_render_verts_len_get(mesh);
   }
@@ -455,7 +457,31 @@ void DRW_mesh_batch_cache_dirty_tag(Mesh *mesh, eMeshBatchDirtyMode mode)
     case BKE_MESH_BATCH_DIRTY_SELECT_PAINT:
       discard_buffers(cache, {VBOType::PaintOverlayFlag}, {IBOType::LinesPaintMask});
       break;
+    case BKE_MESH_BATCH_DIRTY_EXTRUSION_CAP:
+      if (mesh->runtime->is_original_bmesh &&
+          mesh->runtime->wrapper_type == ME_WRAPPER_TYPE_BMESH && !cache.subdiv_cache &&
+          mesh->runtime->edit_mesh)
+      {
+        BMesh &bm = *mesh->runtime->edit_mesh->bm;
+        if (bm.totfacesel && !(bm.elem_index_dirty & (BM_LOOP | BM_FACE))) {
+          const BMFace *active = BM_mesh_active_face_get(&bm, false, true);
+          cache.pending_extrusion_cap = active && bm.totfacesel == 1 ?
+                                            BM_elem_index_get(active) :
+                                            selected_extrusion_region;
+          discard_buffers(cache,
+                          {VBOType::Tangents,
+                           VBOType::Orco,
+                           VBOType::MeshAnalysis,
+                           VBOType::SkinRoots,
+                           VBOType::EditUVStretchArea,
+                           VBOType::EditUVStretchAngle},
+                          {});
+          break;
+        }
+      }
+      [[fallthrough]];
     case BKE_MESH_BATCH_DIRTY_RIGID_TRANSFORM:
+      cache.pending_extrusion_cap = -1;
       if (cache.subdiv_cache) {
         cache.is_dirty = true;
         break;
@@ -1002,6 +1028,76 @@ static void init_empty_dummy_batch(gpu::Batch &batch)
   GPU_batch_vertbuf_add(&batch, vbo, true);
 }
 
+struct IndexedPosition {
+  int index;
+  float3 position;
+};
+
+static void update_vertex_buffer_positions(gpu::VertBuf &buffer, Span<IndexedPosition> positions)
+{
+  if (positions.is_empty()) {
+    return;
+  }
+  GPU_vertbuf_use(&buffer);
+  Vector<float3, 32> run;
+  int start = positions.first().index;
+  for (const IndexedPosition &item : positions) {
+    if (item.index != start + run.size()) {
+      GPU_vertbuf_update_sub(
+          &buffer, start * sizeof(float3), run.size() * sizeof(float3), run.data());
+      run.clear();
+      start = item.index;
+    }
+    run.append(item.position);
+  }
+  GPU_vertbuf_update_sub(
+      &buffer, start * sizeof(float3), run.size() * sizeof(float3), run.data());
+}
+
+static void update_extrusion_cap_positions(MeshBatchCache &cache, Span<BMFace *> caps)
+{
+  /* The indexed buffers share the original BMesh. Only face corners incident to the cap
+   * vertices move, and only the centers of those same faces need new face-dot positions. */
+  Set<const BMFace *, 8> faces;
+  Set<const BMVert *, 16> visited;
+  for (BMFace *cap : caps) {
+    BMIter iter;
+    BMVert *vertex;
+    BM_ITER_ELEM (vertex, &iter, cap, BM_VERTS_OF_FACE) {
+      if (!visited.add(vertex)) {
+        continue;
+      }
+      BMIter vertex_iter;
+      BMFace *face;
+      BM_ITER_ELEM (face, &vertex_iter, vertex, BM_FACES_OF_VERT) {
+        faces.add(face);
+      }
+    }
+  }
+  Vector<IndexedPosition, 32> corners;
+  Vector<IndexedPosition, 8> centers;
+  for (const BMFace *face : faces) {
+    float3 center;
+    BM_face_calc_center_median(face, center);
+    centers.append({BM_elem_index_get(face), center});
+    const BMLoop *loop = BM_FACE_FIRST_LOOP(face);
+    do {
+      corners.append({BM_elem_index_get(loop), float3(loop->v->co)});
+    } while ((loop = loop->next) != BM_FACE_FIRST_LOOP(face));
+  }
+  /* Include the fixed corners on the same walls to upload the adjacent ranges together. */
+  std::ranges::sort(corners, {}, &IndexedPosition::index);
+  std::ranges::sort(centers, {}, &IndexedPosition::index);
+  FOREACH_MESH_BUFFER_CACHE (cache, mbc) {
+    if (const auto *position = mbc->buff.vbos.lookup_ptr(VBOType::Position)) {
+      update_vertex_buffer_positions(**position, corners);
+    }
+    if (const auto *position = mbc->buff.vbos.lookup_ptr(VBOType::FaceDotPosition)) {
+      update_vertex_buffer_positions(**position, centers);
+    }
+  }
+}
+
 void DRW_mesh_batch_cache_create_requested(TaskGraph &task_graph,
                                            Object &ob,
                                            Mesh &mesh,
@@ -1017,6 +1113,31 @@ void DRW_mesh_batch_cache_create_requested(TaskGraph &task_graph,
   /* Early out */
   if (cache.batch_requested == 0) {
     return;
+  }
+
+  if (cache.pending_extrusion_cap != -1) {
+    const int face_index = std::exchange(cache.pending_extrusion_cap, -1);
+    BMesh *bm = mesh.runtime->edit_mesh ? mesh.runtime->edit_mesh->bm : nullptr;
+    if (bm && !(bm->elem_index_dirty & (BM_LOOP | BM_FACE)) && face_index < bm->totface) {
+      Vector<BMFace *, 8> caps;
+      if (face_index == selected_extrusion_region) {
+        BMIter iter;
+        BMFace *face;
+        BM_ITER_MESH (face, &iter, bm, BM_FACES_OF_MESH) {
+          if (BM_elem_flag_test(face, BM_ELEM_SELECT)) {
+            caps.append(face);
+          }
+        }
+      }
+      else {
+        BM_mesh_elem_table_ensure(bm, BM_FACE);
+        caps.append(BM_face_at_index(bm, face_index));
+      }
+      update_extrusion_cap_positions(cache, caps);
+    }
+    else {
+      DRW_mesh_batch_cache_dirty_tag(&mesh, BKE_MESH_BATCH_DIRTY_RIGID_TRANSFORM);
+    }
   }
 
   /* Sanity check. */

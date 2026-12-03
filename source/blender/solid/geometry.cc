@@ -1165,6 +1165,12 @@ detail::ScopedSourceValidation::ScopedSourceValidation(const Model &source, std:
   }
 }
 
+detail::ScopedSourceValidation::ScopedSourceValidation(const ValidatedModel &source)
+    : previous_(validated_query_source), source_(&source.model())
+{
+  validated_query_source = source_;
+}
+
 detail::ScopedSourceValidation::ScopedSourceValidation(
     const Model &source, const ScopedSourceValidation &verified)
     : previous_(validated_query_source), source_(verified.source_ == &source ? &source : nullptr)
@@ -1272,7 +1278,7 @@ static bool validate_extrusion_delta(const Profile &profile,
       if (seen_source_faces.contains(f.id) == (f.id == profile.face && profile.attached))
         goto invalid_source;
   }
-  return validate_impl(result, error, &source);
+  return validate_impl(result, error, &source, true);
 
 invalid_source:
   fail(error, "Extrusion changed trusted source geometry outside its profile face");
@@ -1645,6 +1651,41 @@ bool validate_source_body(const Model &model, Id seed, std::string *error)
   return validate_source(model, error) && validate_body_topology(model, seed, error);
 }
 
+Curve detail::translated_extrusion_curve(const Curve &curve, const Id id, const Vec3 offset)
+{
+  Curve translated = curve;
+  translated.id = id;
+  translated.origin = translated.origin + offset;
+  if (translated.kind == CurveKind::BSpline) {
+    auto spline = std::make_shared<RationalBSplineCurve>(*translated.spline);
+    for (Vec3 &pole : spline->poles) {
+      pole = pole + offset;
+    }
+    translated.spline = std::move(spline);
+  }
+  else if (translated.kind == CurveKind::RationalQuadratic) {
+    translated.u = translated.u + offset;
+    translated.v = translated.v + offset;
+  }
+  return translated;
+}
+
+bool detail::set_spline_extrusion_rim_parameters(Face &wall, const Edge &edge, std::string *error)
+{
+  const double interval = edge.end - edge.start;
+  const double inverse_interval = 1 / interval;
+  const double profile_offset = -edge.start / interval;
+  if (!std::isfinite(inverse_interval) || !std::isfinite(profile_offset)) {
+    fail(error, "Spline edge parameter range is too small for an extrusion chart");
+    return false;
+  }
+  wall.outer[0].parameter_curve = std::make_shared<const Curve>(
+      Curve{0, CurveKind::Line, {profile_offset, 0, 0}, {inverse_interval, 0, 0}});
+  wall.outer[2].parameter_curve = std::make_shared<const Curve>(
+      Curve{0, CurveKind::Line, {profile_offset, 1, 0}, {inverse_interval, 0, 0}});
+  return true;
+}
+
 static std::optional<EditResult> extrude_impl(
     const Profile &profile,
     double distance,
@@ -1681,15 +1722,6 @@ static std::optional<EditResult> extrude_impl(
   std::vector<Coedge> all = source_face->outer;
   for (const auto &hole : source_face->holes)
     all.insert(all.end(), hole.begin(), hole.end());
-  // Keep mapped geometry elsewhere in the model. The legacy sweep only
-  // constructs side walls for its supported profile borders.
-  for (const Coedge &use : all) {
-    const Curve &border = *index.curves.at(index.edges.at(use.edge)->curve);
-    if (use.parameter_curve || border.kind == CurveKind::BSpline) {
-      fail(error, "Extruding mapped or B-spline profile edges requires a general sweep");
-      return {};
-    }
-  }
   if (profile.attached && source_face->group == source_face->id) {
     fail(error, "Extrusion would remove the face group anchor");
     return {};
@@ -1716,15 +1748,9 @@ static std::optional<EditResult> extrude_impl(
       out.edges.push_back({rails[id], c, {id, vertices[id]}, 0, 1});
     }
     if (!curves.contains(e.curve)) {
-      Curve c = *index.curves.at(e.curve);
-      c.id = out.next_id++;
-      c.origin = c.origin + sweep;
-      if (c.kind == CurveKind::RationalQuadratic) {
-        c.u = c.u + sweep;
-        c.v = c.v + sweep;
-      }
-      curves[e.curve] = c.id;
-      out.curves.push_back(c);
+      const Id id = out.next_id++;
+      curves[e.curve] = id;
+      out.curves.push_back(detail::translated_extrusion_curve(*index.curves.at(e.curve), id, sweep));
     }
     if (!edges.contains(e.id)) {
       edges[e.id] = out.next_id++;
@@ -1753,6 +1779,11 @@ static std::optional<EditResult> extrude_impl(
                           {rails[e.vertices[0]], true}},
                          {},
                          sign});
+    if (boundary_curve.kind == CurveKind::BSpline &&
+        !detail::set_spline_extrusion_rim_parameters(out.faces.back(), e, error))
+    {
+      return {};
+    }
     result.face_sources.push_back({out.faces.back().id, source_face->id});
   }
   Surface support = *index.surfaces.at(source_face->surface);
@@ -1799,9 +1830,10 @@ static std::optional<EditResult> extrude_impl(
 static std::optional<EditResult> extrude_with_source(const Profile &profile,
                                                      double distance,
                                                      std::string *error,
-                                                     bool check_source)
+                                                     bool check_source,
+                                                     bool check_body = true)
 {
-  auto result = extrude_impl(profile, distance, error, check_source);
+  auto result = extrude_impl(profile, distance, error, check_source, check_body);
   if (!result || !profile.model.affine_source) {
     return result;
   }
@@ -1836,13 +1868,54 @@ std::optional<PreparedExtrusion> PreparedExtrusion::create(Profile profile, std:
   return PreparedExtrusion(std::move(profile));
 }
 
+std::optional<PreparedExtrusion> PreparedExtrusion::create(Profile profile,
+                                                          const ValidatedModel &source,
+                                                          std::string *error)
+{
+  if (!source.validate_append(profile.model)) {
+    return create(std::move(profile), error);
+  }
+  PreparedExtrusion prepared(std::move(profile));
+  if (prepared.profile_.model.faces.size() == source.model().faces.size()) {
+    // The sweep adds only planar and extrusion supports and may remove a planar cap.
+    // The retained spline faces keep their original order and verified trim bounds.
+    prepared.source_spline_bounds_ = source.spline_bounds_;
+  }
+  return prepared;
+}
+
 std::optional<EditResult> PreparedExtrusion::evaluate(double distance, std::string *error) const
 {
-  return extrude_with_source(profile_, distance, error, false);
+  auto result = extrude_with_source(profile_, distance, error, false, false);
+  if (!result || !validate_extrusion_delta(profile_, result->model, error) ||
+      !validate_body_topology(result->model, result->selection.active, error))
+  {
+    return {};
+  }
+  return result;
+}
+
+std::optional<PreparedExtrusion::Preview> PreparedExtrusion::execute(double distance,
+                                                                    std::string *error) const
+{
+  auto result = evaluate(distance, error);
+  if (!result) {
+    return {};
+  }
+  auto model = std::make_shared<const Model>(std::move(result->model));
+  auto validation = ValidatedModel::from_validated_extrusion(model, source_spline_bounds_);
+  return Preview{std::move(model),
+                 std::move(result->selection),
+                 std::move(validation),
+                 nullptr,
+                 std::move(result->face_sources)};
 }
 
 std::optional<PreparedExtrusion::Preview> PreparedExtrusion::preview(
-    double distance, bool analytic, std::string *error)
+    double distance,
+    bool analytic,
+    std::string *error,
+    std::shared_ptr<const SplineDisplayCache> *spline_cache)
 {
   /* The immutable input was validated before the modal tool started. Validate only the generated
    * delta; untouched source geometry retains its existing validation proof. */
@@ -1862,37 +1935,52 @@ std::optional<PreparedExtrusion::Preview> PreparedExtrusion::preview(
     validated_distance_signs_ |= sign_bit;
   }
   std::optional<ValidatedModel> validation =
-      ValidatedModel::from_validated_extrusion(model);
+      ValidatedModel::from_validated_extrusion(model, source_spline_bounds_);
   const Face &cap = *face(profile_.model, profile_.face);
-  bool linear = distance > 0 && cap.holes.empty() && cap.outer.size() == 4;
-  for (const Coedge &use : cap.outer)
-    linear &= curve(profile_.model, edge(profile_.model, use.edge)->curve)->kind == CurveKind::Line;
-  if (!linear || (display_cache_ && display_cache_->has_analytic_normals != analytic))
-    display_cache_.reset();
-  DisplayMesh samples;
-  /* A positive straight-quad sweep changes only its new source vertices. The side
-   * polygons have no interior samples, their normal directions stay fixed, and all
-   * zero-ID curve/surface samples belong to the unchanged original body. Other
-   * profiles and normal-method changes take the full tessellation path. */
-  if (display_cache_) {
-    samples = *display_cache_;
+  std::shared_ptr<const DisplayMesh> samples;
+  /* A planar cap with one border and its straight-sweep walls have no interior samples.
+   * Between updates with the same direction, only the cap's samples move. */
+  if (display_cache_ && display_cache_->has_analytic_normals == analytic &&
+      (distance > 0) == (sampled_distance_ > 0))
+  {
+    auto updated = std::make_shared<DisplayMesh>(*display_cache_);
     const IdIndex<Vertex> vertices(model->vertices);
-    for (size_t i = 0; i < samples.positions.size(); ++i)
-      if (samples.vertex_source[i])
-        samples.positions[i] = vertices.at(samples.vertex_source[i])->position;
+    const Vec3 delta = profile_.normal * (distance - sampled_distance_);
+    for (const int point : cap_points_) {
+      const Id id = updated->vertex_source[point];
+      updated->positions[point] = id ? vertices.at(id)->position :
+                                       updated->positions[point] + delta;
+    }
+    samples = std::move(updated);
   }
   else {
-    auto generated = tessellate(*validation, 64, error, analytic);
-    if (!generated)
+    if (spline_cache) {
+      samples = tessellate_preview(*validation, *spline_cache, error, analytic);
+    }
+    else if (auto display = tessellate(*validation, 64, error, analytic)) {
+      samples = std::make_shared<const DisplayMesh>(std::move(*display));
+    }
+    if (!samples) {
       return {};
-    samples = std::move(*generated);
-    if (linear)
-      display_cache_ = samples;
+    }
+    if (cap.holes.empty()) {
+      const auto found = std::ranges::find(samples->face_patch, result->selection.active);
+      if (found != samples->face_patch.end()) {
+        const size_t index = size_t(found - samples->face_patch.begin());
+        if (std::ranges::find(found + 1, samples->face_patch.end(), *found) ==
+            samples->face_patch.end())
+        {
+          cap_points_ = samples->polygons[index];
+          sampled_distance_ = distance;
+          display_cache_ = samples;
+        }
+      }
+    }
   }
   return Preview{std::move(model),
                  std::move(result->selection),
                  std::move(validation),
-                 std::make_shared<const DisplayMesh>(std::move(samples)),
+                 std::move(samples),
                  std::move(result->face_sources)};
 }
 
@@ -1951,9 +2039,17 @@ std::optional<EditResult> transform_selected(const Model &model,
   };
   std::string legacy_error;
   if (!validate(model, &legacy_error)) {
+    const detail::ScopedParameterCurveProofs parameter_proofs;
     if (finite(matrix.translation) && validate_source(model, error)) {
       selection = normalize_selection(model, std::move(selection));
       const bool complete = selection.vertices.size() == model.vertices.size();
+      if (!complete && (matrix.columns != Affine{}.columns || matrix.translation != Vec3{})) {
+        bool handled = false;
+        auto deformed = detail::deform_planar_subset(model, selection, matrix, error, handled);
+        if (handled) {
+          return deformed;
+        }
+      }
       if (matrix.columns != Affine{}.columns) {
         if (complete) {
           return transform_complete();

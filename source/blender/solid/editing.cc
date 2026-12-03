@@ -458,6 +458,94 @@ bool refit_linear_faces(Model &m, std::string *error)
   return install_polygons(m, replaced, polygons, false, error);
 }
 
+std::optional<EditResult> detail::deform_planar_subset(const Model &model,
+                                                       const Selection &selection,
+                                                       const Affine &matrix,
+                                                       std::string *error,
+                                                       bool &handled)
+{
+  handled = false;
+  const double determinant = dot(matrix.columns[0], cross(matrix.columns[1], matrix.columns[2]));
+  if (!(determinant > 0) || !std::isfinite(determinant)) {
+    return {};
+  }
+
+  const Set selected(selection.vertices.begin(), selection.vertices.end());
+  Set moved_edges;
+  bool partial = false;
+  for (const Edge &e : model.edges) {
+    const bool first = selected.contains(e.vertices[0]), last = selected.contains(e.vertices[1]);
+    if (first || last) {
+      if (curve(model, e.curve)->kind != CurveKind::Line) {
+        return {};
+      }
+      moved_edges.insert(e.id);
+      partial |= first != last;
+    }
+  }
+  if (!partial) {
+    return {};
+  }
+
+  Set replaced;
+  std::vector<Polygon> polygons;
+  for (const Face &f : model.faces) {
+    const auto touched = [&](const std::vector<Coedge> &loop) {
+      return std::ranges::any_of(loop, [&](const Coedge &use) {
+        return moved_edges.contains(use.edge);
+      });
+    };
+    if (!touched(f.outer) && !std::ranges::any_of(f.holes, touched)) {
+      continue;
+    }
+    if (f.group || !linear_face(model, f) ||
+        std::ranges::any_of(f.outer, [](const Coedge &use) { return bool(use.parameter_curve); }))
+    {
+      return {};
+    }
+    auto points = boundary(model, f);
+    if (f.orientation < 0) {
+      std::reverse(points.begin(), points.end());
+    }
+    replaced.insert(f.id);
+    polygons.push_back({f.id, std::move(points)});
+  }
+  if (polygons.empty()) {
+    return {};
+  }
+  handled = true;
+
+  EditResult result{model, selection};
+  Model &out = result.model;
+  out.affine_source.reset();
+  for (Vertex &v : out.vertices) {
+    if (selected.contains(v.id)) {
+      const Vec3 p = v.position;
+      v.position = matrix.columns[0] * p.x + matrix.columns[1] * p.y + matrix.columns[2] * p.z +
+                   matrix.translation;
+    }
+  }
+  const IdIndex<Vertex> vertices(out.vertices);
+  for (Edge &e : out.edges) {
+    if (!moved_edges.contains(e.id)) {
+      continue;
+    }
+    const Vec3 a = vertices.at(e.vertices[0])->position, b = vertices.at(e.vertices[1])->position;
+    if (a == b) {
+      fail(error, "The transform collapses a straight edge");
+      return {};
+    }
+    const Vec3 direction = (b - a) / (e.end - e.start);
+    /* The old support may also be used by an unmoved body. */
+    e.curve = out.next_id++;
+    out.curves.push_back({e.curve, CurveKind::Line, a - direction * e.start, direction});
+  }
+  if (!install_polygons(out, replaced, polygons, false, error) || !validate_source(out, error)) {
+    return {};
+  }
+  return result;
+}
+
 struct FaceRegionExtrusionMaps {
   std::vector<std::pair<Id, Id>> vertices;
   std::vector<std::pair<Id, Id>> curves;
@@ -750,13 +838,15 @@ static std::optional<EditResult> extrude_face_region(const Model &model,
                                 result.selection.faces.back();
   result.selection = normalize_selection(out, std::move(result.selection));
   compact_supports(out);
-  if (!validate_source(out, error))
-    return {};
 
   bool source_is_closed = true;
   for (Id id : selected_faces) {
     std::string ignored;
     source_is_closed &= validate_source_body(model, id, &ignored);
+  }
+  const detail::ScopedSourceValidation checked_result(out, error);
+  if (!checked_result.valid()) {
+    return {};
   }
   if (source_is_closed)
     for (Id id : result.selection.faces)
@@ -1455,6 +1545,7 @@ std::optional<EditResult> extrude_faces_individually(const Model &model,
 
 struct PreparedFaceRegionExtrusion::Impl {
   std::shared_ptr<const Model> source;
+  std::optional<ValidatedModel> source_validation;
   detail::ParameterCurveProofCache parameter_proofs;
   Selection source_selection;
   std::shared_ptr<const Model> template_model;
@@ -1620,10 +1711,15 @@ std::optional<PreparedFaceRegionExtrusion> PreparedFaceRegionExtrusion::create(
   auto impl = std::make_unique<Impl>();
   detail::ScopedParameterCurveProofs parameter_proofs(&impl->parameter_proofs);
   if (validation && validation->matches(model)) {
-    parameter_proofs.reuse_verified_spline_trims(*validation);
+    impl->source_validation = *validation;
   }
-  if (!model || !validate_source(*model, error))
+  else {
+    impl->source_validation = ValidatedModel::create(model, error);
+  }
+  if (!impl->source_validation) {
     return {};
+  }
+  parameter_proofs.reuse_verified_spline_trims(*impl->source_validation);
   selection = normalize_selection(*model, std::move(selection));
   if (selection.mode != 4 || selection.faces.empty()) {
     fail(error, "Select a face region to extrude");
@@ -1635,13 +1731,20 @@ std::optional<PreparedFaceRegionExtrusion> PreparedFaceRegionExtrusion::create(
 }
 
 std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion::preview(
-    Vec3 offset, bool analytic, std::string *error)
+    Vec3 offset,
+    bool analytic,
+    std::string *error,
+    std::shared_ptr<const SplineDisplayCache> *spline_cache)
 {
   if (!impl_ || !finite(offset) || !(length(offset) > 0)) {
     fail(error, "Use a nonzero finite extrusion offset");
     return {};
   }
   const detail::ScopedParameterCurveProofs parameter_proofs(&impl_->parameter_proofs);
+  const detail::ScopedSourceValidation checked_source(*impl_->source_validation);
+  /* The sweep only replaces selected non-spline faces. Retained spline trims
+   * keep the same order and share their original validation bounds. */
+  const auto &spline_bounds = impl_->source_validation->spline_bounds_;
 
   if (!impl_->template_model) {
     auto result = extrude_face_region(
@@ -1659,8 +1762,14 @@ std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion:
         cap_sources.insert(cap->group ? cap->group : cap->id);
     }
 
-    auto validation = ValidatedModel::from_validated_extrusion(impl_->template_model);
-    auto samples = tessellate(validation, 64, error, analytic);
+    auto validation = ValidatedModel::from_validated_extrusion(impl_->template_model, spline_bounds);
+    auto samples = spline_cache ? tessellate_preview(validation, *spline_cache, error, analytic) :
+                                  nullptr;
+    if (!spline_cache) {
+      if (auto display = tessellate(validation, 64, error, analytic)) {
+        samples = std::make_shared<const DisplayMesh>(std::move(*display));
+      }
+    }
     if (!samples)
       return {};
     impl_->translated_samples.assign(samples->positions.size(), false);
@@ -1670,7 +1779,7 @@ std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion:
           impl_->translated_samples[size_t(vertex)] = true;
     impl_->display_offset = offset;
     impl_->display_analytic = analytic;
-    impl_->display_cache = std::make_shared<const DisplayMesh>(std::move(*samples));
+    impl_->display_cache = std::move(samples);
     return Preview{impl_->template_model,
                    impl_->result_selection,
                    std::move(validation),
@@ -1725,7 +1834,7 @@ std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion:
   if (!validate_source(model, error))
     return {};
   auto model_ptr = std::make_shared<const Model>(std::move(model));
-  auto validation = ValidatedModel::from_validated_extrusion(model_ptr);
+  auto validation = ValidatedModel::from_validated_extrusion(model_ptr, spline_bounds);
   std::shared_ptr<const DisplayMesh> samples;
   if (impl_->display_cache && impl_->display_analytic == analytic) {
     DisplayMesh updated = *impl_->display_cache;
@@ -1843,21 +1952,9 @@ std::optional<EditResult> extrude_elements(const Model &model,
       return {};
     }
     if (!curves.contains(e.curve)) {
-      Curve shifted = c;
-      shifted.id = out.next_id++;
-      shifted.origin = shifted.origin + offset;
-      if (shifted.kind == CurveKind::BSpline) {
-        auto spline = std::make_shared<RationalBSplineCurve>(*shifted.spline);
-        for (Vec3 &pole : spline->poles)
-          pole = pole + offset;
-        shifted.spline = std::move(spline);
-      }
-      if (shifted.kind == CurveKind::RationalQuadratic) {
-        shifted.u = shifted.u + offset;
-        shifted.v = shifted.v + offset;
-      }
-      curves[e.curve] = shifted.id;
-      out.curves.push_back(shifted);
+      const Id id = out.next_id++;
+      curves[e.curve] = id;
+      out.curves.push_back(detail::translated_extrusion_curve(c, id, offset));
     }
     const Id next = out.next_id++;
     edges[id] = next;
@@ -1890,18 +1987,10 @@ std::optional<EditResult> extrude_elements(const Model &model,
                {rails[e.vertices[0]], true}},
               {},
               sign};
-    if (c.kind == CurveKind::BSpline) {
-      const double interval = e.end - e.start;
-      const double inverse_interval = 1 / interval;
-      const double profile_offset = -e.start / interval;
-      if (!std::isfinite(inverse_interval) || !std::isfinite(profile_offset)) {
-        fail(error, "Spline edge parameter range is too small for an extrusion chart");
-        return {};
-      }
-      wall.outer[0].parameter_curve = std::make_shared<const Curve>(
-          Curve{0, CurveKind::Line, {profile_offset, 0, 0}, {inverse_interval, 0, 0}});
-      wall.outer[2].parameter_curve = std::make_shared<const Curve>(
-          Curve{0, CurveKind::Line, {profile_offset, 1, 0}, {inverse_interval, 0, 0}});
+    if (c.kind == CurveKind::BSpline &&
+        !detail::set_spline_extrusion_rim_parameters(wall, e, error))
+    {
+      return {};
     }
     out.faces.push_back(std::move(wall));
     result.selection.edges.push_back(next);
@@ -2149,18 +2238,23 @@ std::optional<EditResult> chamfer(const Model &model,
                                   std::string *error,
                                   BevelCornerStyle corner_style)
 {
+  const detail::ScopedParameterCurveProofs parameter_proofs;
   const auto can_chamfer_locally = [&]() {
     return !vertices_only && selection.mode == 2 && selection.edges.size() == 1 &&
            corner_style == BevelCornerStyle::Sharp;
   };
-  if (!validate(model, error)) {
+  std::string legacy_error;
+  const bool legacy = validate(model, &legacy_error);
+  if (!legacy) {
     if (can_chamfer_locally()) {
       if (error) {
         error->clear();
       }
       return chamfer_single_planar_edge(model, std::move(selection), width, error);
     }
-    return {};
+    if (!validate_source(model, error)) {
+      return {};
+    }
   }
   selection = normalize_selection(model, std::move(selection));
   if (!std::isfinite(width) || width <= 0) {
@@ -2169,11 +2263,15 @@ std::optional<EditResult> chamfer(const Model &model,
   }
   {
     bool handled = false;
-    auto circular_cap = bevel_circular_cap(model, selection, width, 1, error, handled);
+    auto circular_cap = bevel_circular_cap(model, selection, width, 0, error, handled);
     if (handled)
       return circular_cap;
   }
   if (model.faces.empty()) {
+    if (!legacy) {
+      fail(error, legacy_error.c_str());
+      return {};
+    }
     EditResult result{model, {}};
     Model &out = result.model;
     result.selection.mode = selection.mode;
@@ -2339,12 +2437,28 @@ std::optional<EditResult> chamfer(const Model &model,
                  "missing face or remove an overlapping face";
       return {};
     }
+  if (!legacy &&
+      (std::ranges::any_of(selection.edges, [&](Id id) { return !uses.contains(id); }) ||
+       std::ranges::any_of(selection.vertices, [&](Id id) { return !body_vertices.contains(id); })))
+  {
+    fail(error, "Bevel one connected body at a time");
+    return {};
+  }
   // A global half-space construction is certified only for one convex boundary.
   const double eps = tolerance(model);
   for (const Polygon &p : polygons) {
     const Vec3 n = normals.at(p.id), a = vertex(model, p.points.front())->position;
     for (Id id : body_vertices)
       if (dot(vertex(model, id)->position - a, n) > eps) {
+        const std::vector<Id> faces(component.begin(), component.end());
+        if (auto outward = outward_bevel_source(model, faces, eps)) {
+          auto result = chamfer(*outward, std::move(selection), width, vertices_only, error,
+                                corner_style);
+          if (result) {
+            restore_inward_bevel_winding(result->model, model.next_id, faces);
+          }
+          return result;
+        }
         fail(error,
              "This bevel construction supports convex planar solids; concave trimming is not "
              "implemented");
@@ -2445,6 +2559,7 @@ std::optional<EditResult> chamfer(const Model &model,
   }
   EditResult result{model, {}};
   Model &out = result.model;
+  out.affine_source.reset();
   Set bevel_faces;
   auto apply_cut = [&](const Cut &cut) -> bool {
     std::map<Pair, Id> intersections;
@@ -2508,6 +2623,9 @@ std::optional<EditResult> chamfer(const Model &model,
       const Vec3 x = vertex(out, a)->position - center, y = vertex(out, b)->position - center;
       return std::atan2(dot(x, v), dot(x, u)) < std::atan2(dot(y, v), dot(y, u));
     });
+    // At the angular wrap, roundoff can change which vertex sorts first. Anchor the
+    // same oriented loop to a native ID so dragging a width keeps its topology stable.
+    std::rotate(points.begin(), std::min_element(points.begin(), points.end()), points.end());
     const Id id = out.next_id++;
     bevel_faces.insert(id);
     clipped.push_back({id, std::move(points)});
@@ -2537,8 +2655,11 @@ std::optional<EditResult> chamfer(const Model &model,
   if (!result.selection.faces.empty())
     result.selection.active = result.selection.faces.back();
   result.selection = normalize_selection(out, std::move(result.selection));
-  if (result.selection.faces.empty() || !validate_body(out, result.selection.faces.front(), error))
+  if (result.selection.faces.empty() ||
+      !validate_source_body(out, result.selection.faces.front(), error))
+  {
     return {};
+  }
   return result;
 }
 }  // namespace blender::solid

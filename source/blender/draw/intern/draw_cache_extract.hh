@@ -279,7 +279,8 @@ struct MeshBatchCache {
 
   /* Settings to determine if cache is invalid. */
   int edge_len;
-  int tri_len;
+  /** BMesh face index, or a sentinel for the selected region or no pending update. */
+  int pending_extrusion_cap = -1;
   int face_len;
   int vert_len;
   int mat_len;

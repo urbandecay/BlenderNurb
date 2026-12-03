@@ -13,6 +13,8 @@
 #include "straight_trim_crossing.hh"
 
 #include "BLI_delaunay_2d.hh"
+#include "BLI_task.h"
+#include "BLI_task.hh"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +28,7 @@
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace blender::solid {
 
@@ -434,36 +437,61 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_spline_display
   for (const size_t i : IndexRange(rings.size())) {
     input.face[i].extend(Span<int>(rings[i]));
   }
-  std::vector<std::pair<Vec3, Vec3>> segments;
+  struct Segment {
+    Vec3 start, end, direction;
+    double length_squared, min_y, max_y;
+  };
+  std::vector<Segment> segments;
   segments.reserve(boundary.size());
   for (const auto &[a, b] : boundary) {
-    segments.emplace_back(chart[a], chart[b]);
+    const Vec3 direction = chart[b] - chart[a];
+    const double length_squared = dot(direction, direction);
+    if (!(length_squared > 0) || !std::isfinite(length_squared)) {
+      return {};
+    }
+    // These are the extrema of the same floating-point interpolation used for clearance.
+    // Using the reconstructed endpoint keeps the row filter conservative under roundoff.
+    const auto [lo, hi] = std::minmax({chart[a].y, chart[a].y + direction.y});
+    segments.push_back({chart[a], chart[b], direction, length_squared, lo, hi});
   }
+
   const double clearance_squared = (step / 8) * (step / 8);
+  std::vector<double> crossings;
+  std::vector<const Segment *> nearby;
+  crossings.reserve(segments.size());
+  nearby.reserve(segments.size());
   for (int row = 0; row < rows; ++row) {
-    for (int column = 0; column < columns; ++column) {
-      const Vec3 p{minimum.x + (column + .5) * extent.x / columns,
-                   minimum.y + (row + .5) * extent.y / rows, 0};
-      bool inside = false, clear = true;
-      for (const auto &[a, b] : segments) {
-        if ((a.y > p.y) != (b.y > p.y) &&
-            p.x < std::lerp(a.x, b.x, (p.y - a.y) / (b.y - a.y)))
-        {
-          inside = !inside;
-        }
-        const Vec3 direction = b - a;
-        const double length_squared = dot(direction, direction);
-        if (!(length_squared > 0)) {
-          return {};
-        }
-        const double t = std::clamp(dot(p - a, direction) / length_squared, 0., 1.);
-        const Vec3 distance = p - (a + direction * t);
-        if (dot(distance, distance) <= clearance_squared) {
-          clear = false;
-          break;
-        }
+    const double y = minimum.y + (row + .5) * extent.y / rows;
+    crossings.clear();
+    nearby.clear();
+    for (const Segment &segment : segments) {
+      if ((segment.start.y > y) != (segment.end.y > y)) {
+        crossings.push_back(std::lerp(segment.start.x,
+                                      segment.end.x,
+                                      (y - segment.start.y) / (segment.end.y - segment.start.y)));
       }
-      if (inside && clear) {
+      const double dy = y - std::clamp(y, segment.min_y, segment.max_y);
+      if (dy * dy <= clearance_squared) {
+        nearby.push_back(&segment);
+      }
+    }
+    std::ranges::sort(crossings);
+    auto crossing = crossings.begin();
+    for (int column = 0; column < columns; ++column) {
+      const Vec3 p{minimum.x + (column + .5) * extent.x / columns, y, 0};
+      while (crossing != crossings.end() && *crossing <= p.x) {
+        ++crossing;
+      }
+      if ((crossings.end() - crossing) % 2 == 0) {
+        continue;
+      }
+      const bool clear = std::ranges::none_of(nearby, [&](const Segment *segment) {
+        const double t = std::clamp(
+            dot(p - segment->start, segment->direction) / segment->length_squared, 0., 1.);
+        const Vec3 distance = p - (segment->start + segment->direction * t);
+        return dot(distance, distance) <= clearance_squared;
+      });
+      if (clear) {
         samples.push_back(p);
       }
     }
@@ -1015,12 +1043,119 @@ static void share_extrusion_rim_samples(const Model &model,
   }
 }
 
+struct SplineDisplayCache {
+  /* Shared edge sampling depends on adjacent faces. Match the final chart inputs, including
+   * the actual parameters chosen for each rim, before reusing a tessellated face. */
+  struct Rim {
+    Id edge;
+    std::array<Id, 2> endpoints;
+    double start, end;
+    bool reversed;
+    std::shared_ptr<const Curve> chart;
+    std::vector<double> parameters;
+    std::vector<int> points;
+
+    bool same_sampling(const Rim &other) const
+    {
+      return edge == other.edge && endpoints == other.endpoints && start == other.start &&
+             end == other.end && reversed == other.reversed && chart == other.chart &&
+             parameters == other.parameters && points.size() == other.points.size();
+    }
+  };
+  struct Patch {
+    std::shared_ptr<const RationalBSplineSurface> surface;
+    int orientation;
+    std::vector<std::vector<Rim>> loops;
+    size_t first_point, last_point;
+    size_t first_polygon, last_polygon;
+
+    bool same_sampling(const Patch &other) const
+    {
+      return surface == other.surface && orientation == other.orientation &&
+             std::ranges::equal(loops, other.loops, [](const auto &loop, const auto &other_loop) {
+               return std::ranges::equal(loop, other_loop, &Rim::same_sampling);
+             });
+    }
+  };
+  int resolution = 0;
+  std::unordered_map<Id, Patch> patches;
+  std::shared_ptr<const DisplayMesh> samples;
+};
+
+static SplineDisplayCache::Patch spline_display_patch(const Face &face,
+                                                        const Surface &surface,
+                                                        const IdIndex<Edge> &edges,
+                                                        const DisplayPaths &paths,
+                                                        const EdgeParameters &edge_parameters,
+                                                        const DisplayMesh &mesh)
+{
+  SplineDisplayCache::Patch patch{
+      surface.spline, face.orientation, {}, mesh.positions.size(), 0, mesh.polygons.size(), 0};
+  const auto add_loop = [&](const std::vector<Coedge> &loop) {
+    auto &rims = patch.loops.emplace_back();
+    rims.reserve(loop.size());
+    for (const Coedge &use : loop) {
+      const Edge &edge = *edges.at(use.edge);
+      const auto parameters = edge_parameters.find(use.edge);
+      rims.push_back({edge.id,
+                      edge.vertices,
+                      edge.start,
+                      edge.end,
+                      use.reversed,
+                      use.parameter_curve,
+                      parameters != edge_parameters.end() ? parameters->second :
+                                                            std::vector<double>{},
+                      paths.at(use.edge)});
+    }
+  };
+  add_loop(face.outer);
+  for (const auto &hole : face.holes) {
+    add_loop(hole);
+  }
+  return patch;
+}
+
+static void replay_spline_display_patch(const SplineDisplayCache::Patch &old,
+                                         const SplineDisplayCache::Patch &patch,
+                                         const DisplayMesh &samples,
+                                         std::vector<int> &remap,
+                                         const Face &face,
+                                         const auto &point,
+                                         const auto &append_polygon)
+{
+  for (size_t i = 0; i < patch.loops.size(); ++i) {
+    const auto &loop = patch.loops[i];
+    for (size_t j = 0; j < loop.size(); ++j) {
+      const auto &from = old.loops[i][j].points;
+      const auto &to = loop[j].points;
+      for (size_t k = 0; k < from.size(); ++k) {
+        remap[from[k]] = to[k];
+      }
+    }
+  }
+  for (size_t i = old.first_point; i < old.last_point; ++i) {
+    remap[i] = point(samples.positions[i], 0);
+  }
+  for (size_t i = old.first_polygon; i < old.last_polygon; ++i) {
+    std::vector<int> polygon = samples.polygons[i];
+    for (int &index : polygon) {
+      assert(remap[index] >= 0);
+      index = remap[index];
+    }
+    // The cached polygons already have the final winding and oriented normals.
+    append_polygon(std::move(polygon), samples.corner_normals[i], face,
+                   samples.corner_parameters[i]);
+  }
+}
+
 static std::optional<DisplayMesh> tessellate_impl(const Model &model,
                                                   int segments,
                                                   std::string *error,
                                                   bool calculate_normals,
                                                   bool refine_planar_rims,
-                                                  bool &retry_planar_rims)
+                                                  bool &retry_planar_rims,
+                                                  const SplineDisplayCache *previous,
+                                                  SplineDisplayCache *cache)
 {
   const bool log_breakdown = std::getenv("BLENDER_BEVEL_PROFILE") != nullptr;
   segments = std::clamp(segments, 8, 4096);
@@ -1057,6 +1192,19 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
   std::array<size_t, size_t(SurfaceKind::BSpline) + 1> source_faces_by_kind{};
   std::array<size_t, size_t(SurfaceKind::BSpline) + 1> display_faces_by_kind{};
   const int spline_resolution = std::clamp(segments / 4, 4, 32);
+  if (cache) {
+    cache->patches.clear();
+    cache->resolution = spline_resolution;
+  }
+  if (previous && (previous->resolution != spline_resolution ||
+                   previous->samples->has_analytic_normals != calculate_normals))
+  {
+    previous = nullptr;
+  }
+  std::vector<int> cached_points;
+  if (previous) {
+    cached_points.resize(previous->samples->positions.size(), -1);
+  }
   const double cone_angle_step = 2 * std::numbers::pi / std::max(1, segments);
   const bool has_spline = std::any_of(model.surfaces.begin(), model.surfaces.end(), [](const Surface &s) {
     return s.kind == SurfaceKind::BSpline;
@@ -1067,25 +1215,52 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
     if (log_breakdown) {
       source_faces_by_kind[size_t(face_surface.kind)]++;
     }
-    std::array<Id, 2> compact_rails{};
+    std::array<Id, 4> compact_rails{};
     if (face_surface.kind == SurfaceKind::BSpline) {
       const auto &spline = *face_surface.spline;
       const int ruling = spline.v_degree == 1 && spline.v_count == 2 ? 1 :
                          spline.u_degree == 1 && spline.u_count == 2 ? 0 : -1;
-      if (ruling >= 0) {
+      const bool curved_section = spline.v_degree == 2 && spline.v_count == 3 &&
+                                  spline.u_degree <= 2 && spline.u_count == spline.u_degree + 1;
+      if (ruling >= 0 || curved_section) {
         if (const auto rectangle = spline_display_rectangle(f, edges)) {
-          spline_rectangles.emplace(f.id, *rectangle);
-          const std::array<Id, 2> rails{rectangle->sides[ruling]->edge,
-                                        rectangle->sides[ruling + 2]->edge};
-          const auto straight = [&](Id id) {
-            const Curve &curve = *curves.at(edges.at(id)->curve);
-            return curve.kind == CurveKind::Line || detail::affine_spline_carrier(curve).has_value();
-          };
-          if (std::ranges::all_of(rails, straight)) {
-            compact_rails = rails;
-            const int segments = spline_ruling_segments(spline, ruling);
-            for (Id edge : rails) {
-              spline_rails[edge] = std::max(spline_rails[edge], segments);
+          if (ruling >= 0) {
+            spline_rectangles.emplace(f.id, *rectangle);
+            const std::array<Id, 2> rails{rectangle->sides[ruling]->edge,
+                                          rectangle->sides[ruling + 2]->edge};
+            const auto straight = [&](Id id) {
+              const Curve &curve = *curves.at(edges.at(id)->curve);
+              return curve.kind == CurveKind::Line ||
+                     detail::affine_spline_carrier(curve).has_value();
+            };
+            if (std::ranges::all_of(rails, straight)) {
+              const int count = spline_ruling_segments(spline, ruling);
+              for (int i = 0; i < 2; ++i) {
+                compact_rails[i] = rails[i];
+                spline_rails[rails[i]] = std::max(spline_rails[rails[i]], count);
+              }
+            }
+          }
+          if (curved_section) {
+            const auto full_arc_weight = [&](const Id id) -> double {
+              const Edge &edge = *edges.at(id);
+              const Curve &curve = *curves.at(edge.curve);
+              return curve.kind == CurveKind::RationalQuadratic &&
+                             edge.start == 0 && edge.end == 1 && curve.w.x == 1 && curve.w.z == 1 ?
+                         curve.w.y : 0;
+            };
+            const Id first = rectangle->sides[1]->edge, last = rectangle->sides[3]->edge;
+            const double weight = full_arc_weight(first);
+            if (weight > 0 && weight < 1 && weight == full_arc_weight(last)) {
+              /* The two sides share the same rational arc span. Sample a fillet
+               * made of shorter spans at the same angular density as a single span. */
+              spline_rectangles.emplace(f.id, *rectangle);
+              const int count = std::max(2, int(std::ceil(2 * std::acos(weight) / cone_angle_step)));
+              compact_rails[2] = first;
+              compact_rails[3] = last;
+              for (const Id id : {first, last}) {
+                spline_rails[id] = std::max(spline_rails[id], count);
+              }
             }
           }
         }
@@ -1096,8 +1271,8 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
       for (const Coedge &use : loop) {
         edge_groups[use.edge].push_back(f.group ? f.group : f.id);
         const CurveKind kind = curves.at(edges.at(use.edge)->curve)->kind;
-        if (has_spline && face_surface.kind != SurfaceKind::Plane && use.edge != compact_rails[0] &&
-            use.edge != compact_rails[1])
+        if (has_spline && face_surface.kind != SurfaceKind::Plane &&
+            std::ranges::find(compact_rails, use.edge) == compact_rails.end())
         {
           full_spline_sampling.insert(use.edge);
         }
@@ -1276,17 +1451,10 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
   }
   const size_t boundary_sample_count = mesh.positions.size();
   std::optional<std::vector<std::vector<Id>>> boundary_face_owners;
-  auto polygon = [&](std::vector<int> points,
-                     std::vector<Vec3> normals,
-                     const Face &f,
-                     std::vector<SurfaceUV> parameters = {}) {
-    if (f.orientation < 0) {
-      std::reverse(points.begin(), points.end());
-      std::reverse(normals.begin(), normals.end());
-      std::reverse(parameters.begin(), parameters.end());
-      for (auto &n : normals)
-        n = n * -1;
-    }
+  const auto append_polygon = [&](std::vector<int> points,
+                                  std::vector<Vec3> normals,
+                                  const Face &f,
+                                  std::vector<SurfaceUV> parameters) {
     if (!parameters.empty() && mesh.corner_parameters.empty()) {
       mesh.corner_parameters.resize(mesh.polygons.size());
     }
@@ -1303,6 +1471,110 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
       display_faces_by_kind[size_t(surfaces.at(f.surface)->kind)]++;
     }
   };
+  const auto polygon = [&](std::vector<int> points,
+                           std::vector<Vec3> normals,
+                           const Face &f,
+                           std::vector<SurfaceUV> parameters = {}) {
+    if (f.orientation < 0) {
+      std::reverse(points.begin(), points.end());
+      std::reverse(normals.begin(), normals.end());
+      std::reverse(parameters.begin(), parameters.end());
+      for (auto &n : normals) {
+        n = n * -1;
+      }
+    }
+    append_polygon(std::move(points), std::move(normals), f, std::move(parameters));
+  };
+  const auto sample_spline_face = [&](const Face &face,
+                                       const RationalBSplineSurface &spline,
+                                       const auto &append_point,
+                                       const auto &append_face,
+                                       std::string *message) {
+    const auto &rectangles = std::as_const(spline_rectangles);
+    const auto rectangle = rectangles.find(face.id);
+    if (rectangle != rectangles.end() &&
+        tessellate_spline_rectangle(face,
+                                    rectangle->second,
+                                    spline,
+                                    edges,
+                                    paths,
+                                    edge_parameters,
+                                    calculate_normals,
+                                    append_point,
+                                    append_face))
+    {
+      return true;
+    }
+    const SurfaceDomain domain{{spline.u_knots[spline.u_degree], spline.v_knots[spline.v_degree]},
+                               {spline.u_knots[spline.u_count], spline.v_knots[spline.v_count]}};
+    const auto sample = [&](SurfaceUV uv) {
+      return evaluate_spline(spline, uv[0], uv[1], message);
+    };
+    return tessellate_mapped_face(face,
+                                  domain,
+                                  sample,
+                                  edges,
+                                  paths,
+                                  edge_parameters,
+                                  spline_resolution,
+                                  calculate_normals,
+                                  append_point,
+                                  append_face,
+                                  message,
+                                  /*cone_angle_step=*/0,
+                                  /*prefer_grid=*/true);
+  };
+  struct SplineFaceSamples {
+    struct Polygon {
+      std::vector<int> points;
+      std::vector<Vec3> normals;
+      std::vector<SurfaceUV> parameters;
+    };
+    size_t face_index;
+    std::vector<Vec3> points;
+    std::vector<Polygon> polygons;
+    std::string error;
+    bool complete = false;
+  };
+  // Each chart has its own interior and shares the already computed spatial rim.
+  // Sample them independently and append by source face order for stable indices.
+  std::vector<SplineFaceSamples> spline_faces;
+  if (!cache && BLI_task_scheduler_num_threads() > 1) {
+    constexpr size_t max_buffered_faces = 128;
+    for (size_t i = 0; i < model.faces.size(); ++i) {
+      if (surfaces.at(model.faces[i].surface)->kind == SurfaceKind::BSpline) {
+        spline_faces.push_back({i});
+        if (spline_faces.size() > max_buffered_faces) {
+          spline_faces.clear();
+          break;
+        }
+      }
+    }
+    if (spline_faces.size() < 8) {
+      spline_faces.clear();
+    }
+    threading::parallel_for(IndexRange(spline_faces.size()), 1, [&](IndexRange range) {
+      for (const int64_t i : range) {
+        SplineFaceSamples &result = spline_faces[i];
+        const Face &face = model.faces[result.face_index];
+        const auto &spline = *surfaces.at(face.surface)->spline;
+        const auto append_point = [&](Vec3 p, Id) {
+          result.points.push_back(p);
+          return -int(result.points.size());
+        };
+        const auto append_face = [&](std::vector<int> points,
+                                     std::vector<Vec3> normals,
+                                     const Face &,
+                                     std::vector<SurfaceUV> parameters) {
+          result.polygons.push_back(
+              {std::move(points), std::move(normals), std::move(parameters)});
+        };
+        result.complete = sample_spline_face(
+            face, spline, append_point, append_face, &result.error);
+      }
+    });
+  }
+  auto next_spline = spline_faces.begin();
   for (const auto &f : model.faces) {
     const auto &s = *surfaces.at(f.surface);
     bool compact_cylinder = false;
@@ -1331,23 +1603,48 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
     }
     if (s.kind == SurfaceKind::BSpline) {
       const auto &spline = *s.spline;
-      const auto rectangle = spline_rectangles.find(f.id);
-      if (rectangle != spline_rectangles.end() &&
-          tessellate_spline_rectangle(f, rectangle->second, spline, edges, paths,
-                                      edge_parameters, calculate_normals, point, polygon))
-      {
-        continue;
+      std::optional<SplineDisplayCache::Patch> patch;
+      bool sampled = false;
+      if (cache) {
+        patch = spline_display_patch(f, s, edges, paths, edge_parameters, mesh);
+        if (previous) {
+          const auto old = previous->patches.find(f.id);
+          if (old != previous->patches.end() && patch->same_sampling(old->second)) {
+            replay_spline_display_patch(
+                old->second, *patch, *previous->samples, cached_points, f, point, append_polygon);
+            sampled = true;
+          }
+        }
       }
-      const SurfaceDomain domain{{spline.u_knots[spline.u_degree], spline.v_knots[spline.v_degree]},
-                                 {spline.u_knots[spline.u_count], spline.v_knots[spline.v_count]}};
-      const auto sample = [&](SurfaceUV uv) {
-        return evaluate_spline(spline, uv[0], uv[1], error);
-      };
-      if (!tessellate_mapped_face(f, domain, sample, edges, paths, edge_parameters,
-                                  spline_resolution, calculate_normals, point, polygon, error,
-                                  /*cone_angle_step=*/0, /*prefer_grid=*/true))
-      {
+      if (next_spline != spline_faces.end()) {
+        SplineFaceSamples &result = *next_spline++;
+        if (!result.complete) {
+          if (error) {
+            *error = std::move(result.error);
+          }
+          return {};
+        }
+        const int first_point = int(mesh.positions.size());
+        for (const Vec3 &p : result.points) {
+          point(p, 0);
+        }
+        for (auto &face : result.polygons) {
+          for (int &index : face.points) {
+            if (index < 0) {
+              index = first_point - index - 1;
+            }
+          }
+          polygon(std::move(face.points), std::move(face.normals), f, std::move(face.parameters));
+        }
+        sampled = true;
+      }
+      if (!sampled && !sample_spline_face(f, spline, point, polygon, error)) {
         return {};
+      }
+      if (patch) {
+        patch->last_point = mesh.positions.size();
+        patch->last_polygon = mesh.polygons.size();
+        cache->patches.emplace(f.id, std::move(*patch));
       }
     }
     else if (s.kind == SurfaceKind::Plane) {
@@ -2126,13 +2423,17 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
 static std::optional<DisplayMesh> tessellate_checked(const Model &model,
                                                       int segments,
                                                       std::string *error,
-                                                      bool calculate_normals)
+                                                      bool calculate_normals,
+                                                      const SplineDisplayCache *previous = nullptr,
+                                                      SplineDisplayCache *cache = nullptr)
 {
   bool retry = false;
   std::string message;
-  auto mesh = tessellate_impl(model, segments, &message, calculate_normals, false, retry);
+  auto mesh = tessellate_impl(
+      model, segments, &message, calculate_normals, false, retry, previous, cache);
   if (!mesh && retry) {
-    mesh = tessellate_impl(model, segments, &message, calculate_normals, true, retry);
+    mesh = tessellate_impl(
+        model, segments, &message, calculate_normals, true, retry, previous, cache);
   }
   if (!mesh && error) {
     *error = std::move(message);
@@ -2152,6 +2453,23 @@ std::optional<DisplayMesh> tessellate(const ValidatedModel &model, int segments,
                                       std::string *error, bool calculate_normals)
 {
   return tessellate_checked(model.model(), segments, error, calculate_normals);
+}
+
+std::shared_ptr<const DisplayMesh> tessellate_preview(
+    const ValidatedModel &model,
+    std::shared_ptr<const SplineDisplayCache> &cache,
+    std::string *error,
+    const bool calculate_normals)
+{
+  auto next = std::make_shared<SplineDisplayCache>();
+  auto mesh = tessellate_checked(model.model(), 64, error, calculate_normals, cache.get(), next.get());
+  if (!mesh) {
+    return nullptr;
+  }
+  auto samples = std::make_shared<const DisplayMesh>(std::move(*mesh));
+  next->samples = samples;
+  cache = std::move(next);
+  return samples;
 }
 
 static void order_display_points(DisplayMesh &result)

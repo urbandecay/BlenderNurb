@@ -31,6 +31,7 @@ struct Runtime {
   std::optional<solid::ValidatedModel> validation;
   std::shared_ptr<const solid::Model> model;
   std::shared_ptr<const solid::DisplayMesh> display_samples;
+  std::shared_ptr<const solid::SplineDisplayCache> spline_display_cache;
   solid::Selection selection;
   std::string error;
 };
@@ -152,6 +153,11 @@ std::optional<Snapshot> read(const Mesh &mesh, std::string *error)
                   mesh.solid_storage->revision,
                   runtime.display_samples,
                   runtime.validation};
+}
+
+std::shared_ptr<const solid::SplineDisplayCache> read_spline_display_cache(const Mesh &mesh)
+{
+  return mesh.solid_storage ? ensure(*mesh.solid_storage).spline_display_cache : nullptr;
 }
 
 std::optional<Snapshot> read_edit(const Mesh &mesh, std::string *error)
@@ -310,6 +316,15 @@ void sync_edit_selection(Mesh &mesh)
 
 bool publish(Mesh &mesh, Snapshot candidate, uint64_t expected, std::string *error)
 {
+  return publish(mesh, std::move(candidate), expected, nullptr, error);
+}
+
+bool publish(Mesh &mesh,
+             Snapshot candidate,
+             uint64_t expected,
+             std::shared_ptr<const solid::SplineDisplayCache> spline_cache,
+             std::string *error)
+{
   if (!mesh.solid_storage || mesh.solid_storage->revision != expected || !candidate.model ||
       expected == std::numeric_limits<uint64_t>::max())
   {
@@ -325,8 +340,12 @@ bool publish(Mesh &mesh, Snapshot candidate, uint64_t expected, std::string *err
     if (!candidate.validation)
       return false;
   }
-  if (candidate.model != runtime.model || candidate.display_samples)
-    runtime.display_samples = candidate.display_samples;
+  if (candidate.model != runtime.model ||
+      (candidate.display_samples && candidate.display_samples != runtime.display_samples))
+  {
+    runtime.display_samples = std::move(candidate.display_samples);
+    runtime.spline_display_cache = std::move(spline_cache);
+  }
   runtime.model = std::move(candidate.model);
   runtime.validation = std::move(candidate.validation);
   runtime.selection = solid::normalize_selection(*runtime.model, std::move(candidate.selection));
@@ -420,7 +439,9 @@ bool set_display_shading(Mesh &mesh, const bool smooth, std::string *error, cons
       if (!generated)
         return false;
       samples = std::make_shared<const solid::DisplayMesh>(std::move(*generated));
-      ensure(*mesh.solid_storage).display_samples = samples;
+      Runtime &runtime = ensure(*mesh.solid_storage);
+      runtime.display_samples = samples;
+      runtime.spline_display_cache.reset();
     }
     size_t corners = 0;
     for (const auto &polygon : samples->corner_normals)
@@ -592,6 +613,29 @@ OwnedMesh display_mesh(const Snapshot &source,
     custom_normals.finish();
   }
   return mesh;
+}
+
+OwnedMesh display_mesh_after_read(Mesh &mesh, Snapshot source, std::string *error)
+{
+  if (!source.validation ||
+      std::ranges::none_of(source.model->surfaces, [](const solid::Surface &surface) {
+        return surface.kind == solid::SurfaceKind::BSpline;
+      }))
+  {
+    return display_mesh(source, 64, error);
+  }
+  std::shared_ptr<const solid::SplineDisplayCache> cache;
+  source.display_samples = solid::tessellate_preview(*source.validation, cache, error);
+  if (!source.display_samples) {
+    return nullptr;
+  }
+  auto display = display_mesh(source, 64, error);
+  if (display) {
+    Runtime &runtime = ensure(*mesh.solid_storage);
+    runtime.display_samples = std::move(source.display_samples);
+    runtime.spline_display_cache = std::move(cache);
+  }
+  return display;
 }
 
 }  // namespace blender::bke::solid_host

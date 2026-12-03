@@ -88,6 +88,13 @@ std::optional<EditResult> chamfer_single_planar_edge(const Model &model,
                                                     Selection selection,
                                                     double width,
                                                     std::string *error);
+
+/** Make an outward working copy only for a closed, convex, inward-facing planar shell. */
+std::optional<Model> outward_bevel_source(const Model &model,
+                                          std::span<const Id> component,
+                                          double tolerance);
+/** Keep the authored winding on the original component and the bevel faces made from it. */
+void restore_inward_bevel_winding(Model &result, Id first_new_id, std::span<const Id> component);
 std::optional<EditResult> fillet_vertices(const Model &model,
                                          Selection selection,
                                          double width,

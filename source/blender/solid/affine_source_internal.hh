@@ -42,6 +42,12 @@ std::optional<EditResult> translate_source_components(const Model &model,
                                                       Selection selection,
                                                       Vec3 delta,
                                                       std::string *error);
+/** Refit just the straight planar faces touched by a partial transform. */
+std::optional<EditResult> deform_planar_subset(const Model &model,
+                                               const Selection &selection,
+                                               const Affine &matrix,
+                                               std::string *error,
+                                               bool &handled);
 /** Preserve a verified frame while sweeping vertices/edges by a proved vector. */
 std::optional<EditResult> extrude_affine_elements(
     const Model &model,const Selection &normalized,Vec3 offset);

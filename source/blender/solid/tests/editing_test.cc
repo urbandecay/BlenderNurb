@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <numbers>
 #include <set>
 
 using namespace blender::solid;
@@ -133,6 +134,92 @@ static double volume(const Model &m)
 }
 int main()
 {
+  {
+    std::string error;
+    for (const bool elliptical : {false, true}) {
+      Model sketch;
+      const double x = elliptical ? 1.6 : 1;
+      const Vec3 a{-x, -1, 0}, b{x, -1, 0}, c{x, 0, 0}, d{-x, 0, 0};
+      const auto add = [&](const Curve &carrier, double end, Id from, Id to) {
+        check(append_curve(sketch, carrier, 0, end, from, to, false, nullptr, &error), error);
+      };
+      add(*line(a, b), 1, 0, 0);
+      const auto first = sketch.edges.back().vertices;
+      add(*line(b, c), 1, first[1], 0);
+      if (elliptical) {
+        const Vec3 weights{1, std::sqrt(.5), 1}, top{0, 1, 0};
+        add({0, CurveKind::RationalQuadratic, c, {x, 1, 0}, top, weights},
+            1, sketch.edges.back().vertices[1], 0);
+        add({0, CurveKind::RationalQuadratic, top, {-x, 1, 0}, d, weights},
+            1, sketch.edges.back().vertices[1], 0);
+      }
+      else {
+        const auto arc = circle({}, c, {0, 0, 1}, &error);
+        check(bool(arc), error);
+        add(*arc, std::numbers::pi, sketch.edges.back().vertices[1], 0);
+      }
+      add(*line(d, a), 1, sketch.edges.back().vertices[1], first[0]);
+      Selection boundary;
+      boundary.mode = 2;
+      for (const Edge &edge : sketch.edges) {
+        boundary.edges.push_back(edge.id);
+      }
+      const auto profile = prepare_profile(sketch, boundary, &error);
+      check(bool(profile), error);
+      for (const double depth : {2., -2.}) {
+        const auto prism = extrude(*profile, depth, &error);
+        check(bool(prism), error);
+        for (const Id cap : {profile->face, prism->selection.active}) {
+          Selection selection;
+          selection.mode = 4;
+          selection.faces = {cap};
+          selection.active = cap;
+          const auto flat = chamfer(prism->model, selection, .125, false, &error);
+          const auto rounded = fillet(prism->model, selection, .125, 3, &error);
+          check(bool(flat) && bool(rounded), "Mixed profile end bevel: " + error);
+          check(flat->selection.faces.size() == sketch.edges.size() &&
+                    rounded->selection.faces.size() == 3 * sketch.edges.size(),
+                "An extruded mixed profile bevel must cover the whole end rim");
+          if (elliptical) {
+            const auto first_step = fillet(prism->model, selection, .125, 1, &error);
+            check(bool(first_step), "First rounded cap segment: " + error);
+            for (const auto *result : {&*first_step, &*rounded}) {
+              for (const Id id : result->selection.faces) {
+                const Face &band = *face(result->model, id);
+                const auto &patch = *surface(result->model, band.surface);
+                check(patch.kind == SurfaceKind::BSpline && patch.spline->v_degree == 2,
+                      "A rounded cap needs a quadratic fillet across each band");
+                const Edge &boundary = *edge(result->model, band.outer[1].edge);
+                const Curve &profile = *curve(result->model, boundary.curve);
+                const Vec3 chord = (evaluate(profile, 0) + evaluate(profile, 1)) * .5;
+                check(profile.kind == CurveKind::RationalQuadratic &&
+                          length(evaluate(profile, .5) - chord) > 1e-5,
+                      "The fillet profile must curve between its segment borders");
+              }
+            }
+            const Model &fillet_model = first_step->model;
+            const Face &band = *face(fillet_model, first_step->selection.faces.front());
+            const Coedge &use = band.outer[1];
+            const Edge &rail = *edge(fillet_model, use.edge);
+            Surface changed = *surface(fillet_model, band.surface);
+            auto deformed = std::make_shared<RationalBSplineSurface>(*changed.spline);
+            deformed->poles[2 * deformed->u_count - 1].z += .025;
+            changed.spline = std::move(deformed);
+            check(check_parameter_curve(*curve(fillet_model, rail.curve),
+                                        *use.parameter_curve,
+                                        changed,
+                                        rail,
+                                        use.parameter_tolerance)
+                          .status != ParameterCurveStatus::Verified,
+                  "A fillet boundary with matching endpoints and a displaced middle must fail");
+          }
+          check(bool(tessellate(flat->model, 64, &error)) &&
+                    bool(tessellate(rounded->model, 64, &error)),
+                "Mixed profile bevel display: " + error);
+        }
+      }
+    }
+  }
   std::string error;
   const Model cube = polyhedron(
       {{-1, -1, -1},
@@ -145,6 +232,53 @@ int main()
        {-1, 1, 1}},
       {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}});
   check(std::abs(volume(cube) - 8) < 1e-12, "Fixture volume");
+  {
+    Model inward = cube;
+    Selection cap;
+    cap.mode = 4;
+    cap.faces = {cube.faces[1].id};
+    for (Face &f : inward.faces) {
+      f.orientation *= -1;
+    }
+    for (const int segments : {0, 1, 3}) {
+      const auto bevel = [&](const Model &source) {
+        return segments == 0 ? chamfer(source, cap, .125, false, &error) :
+                               fillet(source, cap, .125, segments, &error);
+      };
+      const auto normal = bevel(cube), reversed = bevel(inward);
+      check(normal && reversed && validate_source_body(reversed->model, reversed->selection.active),
+            "Bevel the selected rim of a convex inward shell: " + error);
+      check(std::abs(volume(normal->model) + volume(reversed->model)) < 1e-12,
+            "Bevel must keep the inward shell's winding and trim the same volume");
+    }
+
+    const auto spline = bspline_curve(
+        {2, {0, 0, 0, 1, 1, 1}, {{4, 0, 0}, {5, 1, 0}, {6, 0, 0}}, {1, .75, 1}}, &error);
+    check(bool(spline), error);
+    check(append_curve(inward, *spline, 0, 1, 0, 0, false, nullptr, &error), error);
+    const Edge wire = inward.edges.back();
+    const Id support = curve(inward, wire.curve)->id;
+    const auto result = chamfer(inward, cap, .125, false, &error);
+    check(result && validate_source_body(result->model, result->selection.active),
+          "An unrelated spline must not block beveling an inward shell: " + error);
+    Affine move;
+    move.translation = {.1, -.2, .25};
+    const auto moved = transform_selected(inward, cap, move, &error);
+    check(moved && validate_source_body(moved->model, cap.faces.front()),
+          "An unrelated spline must not block moving a box face: " + error);
+    const Selection selected = normalize_selection(inward, cap);
+    for (const Id id : selected.vertices) {
+      check(vertex(moved->model, id)->position == vertex(inward, id)->position + move.translation,
+            "The box face did not follow the requested movement");
+    }
+    check(*curve(moved->model, support) == *curve(inward, support) &&
+              edge(moved->model, wire.id)->vertices == wire.vertices &&
+              vertex(moved->model, wire.vertices[0])->position ==
+                  vertex(inward, wire.vertices[0])->position &&
+              vertex(moved->model, wire.vertices[1])->position ==
+                  vertex(inward, wire.vertices[1])->position,
+          "Moving a box face changed the unrelated spline");
+  }
   {
     // Curved Boolean results retain native spatial curves and a map for each
     // incident face. Copying a shell must preserve those maps and shared edges.
@@ -954,6 +1088,28 @@ int main()
         "Bevel of an open face must refuse to claim it is a closed body");
   check(error.find("1 attached face") != std::string::npos,
         "Open-edge error must name the problem");
+  {
+    Model mixed = cube;
+    const auto spline = bspline_curve(
+        {2, {0, 0, 0, 1, 1, 1}, {{4, 0, 0}, {5, 1, 0}, {6, 0, 0}}, {1, .75, 1}}, &error);
+    check(bool(spline), error);
+    check(append_curve(mixed, *spline, 0, 1, 0, 0, false, nullptr, &error), error);
+    const Edge wire = mixed.edges.back();
+    const auto plain = chamfer(cube, loose_face_selection, .125, false, &error);
+    const auto beveled = chamfer(mixed, loose_face_selection, .125, false, &error);
+    check(bool(plain) && bool(beveled), error);
+    check(beveled->selection.faces.size() == 4 &&
+              validate_source_body(beveled->model, beveled->selection.active, &error),
+          "A disconnected spline must not prevent beveling the four sides of a planar face");
+    check(beveled->model.faces.size() == plain->model.faces.size() &&
+              std::abs(volume(beveled->model) - volume(plain->model)) < 1e-12,
+          "The spline changed the beveled cube");
+    const Edge *kept = edge(beveled->model, wire.id);
+    check(kept && kept->curve == wire.curve && kept->vertices == wire.vertices &&
+              kept->start == wire.start && kept->end == wire.end &&
+              curve(beveled->model, kept->curve)->spline == spline->spline,
+          "Bevel changed the unrelated spline");
+  }
   for (unsigned mask = 1; mask < (1u << cube.edges.size()); ++mask) {
     Selection s;
     s.mode = 2;

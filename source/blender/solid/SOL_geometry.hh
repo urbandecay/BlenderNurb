@@ -289,6 +289,7 @@ namespace detail {
 class ScopedSourceValidation {
  public:
   explicit ScopedSourceValidation(const Model &source, std::string *error = nullptr);
+  explicit ScopedSourceValidation(const ValidatedModel &source);
   /** Share the proof with a worker that only reads the same source during its lifetime. */
   ScopedSourceValidation(const Model &source, const ScopedSourceValidation &verified);
   ~ScopedSourceValidation();
@@ -312,10 +313,14 @@ class ValidatedModel {
                             std::string *error,
                             std::vector<double> *spline_bounds) const;
   explicit ValidatedModel(std::shared_ptr<const Model> model) : model_(std::move(model)) {}
-  static ValidatedModel from_validated_extrusion(std::shared_ptr<const Model> model)
+  static ValidatedModel from_validated_extrusion(
+      std::shared_ptr<const Model> model,
+      std::shared_ptr<const std::vector<double>> spline_bounds = {})
   {
     assert(model);
-    return ValidatedModel(std::move(model));
+    ValidatedModel validated(std::move(model));
+    validated.spline_bounds_ = std::move(spline_bounds);
+    return validated;
   }
   friend class PreparedExtrusion;
   friend class PreparedFaceRegionExtrusion;
@@ -415,6 +420,14 @@ std::optional<DisplayMesh> tessellate(const ValidatedModel &model,
                                       int circle_segments = 64,
                                       std::string *error = nullptr,
                                       bool calculate_normals = true);
+
+struct SplineDisplayCache;
+/** Reuse spline face samples across successive previews with identical chart boundaries. */
+std::shared_ptr<const DisplayMesh> tessellate_preview(
+    const ValidatedModel &model,
+    std::shared_ptr<const SplineDisplayCache> &cache,
+    std::string *error = nullptr,
+    bool calculate_normals = true);
 
 /** Extend matching 64-segment samples after a certified append edit. */
 std::optional<DisplayMesh> tessellate_appended(const Model &source,

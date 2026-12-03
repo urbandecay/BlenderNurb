@@ -514,7 +514,7 @@ static void mesh_blend_read_after_liblink(BlendLibReader * /*reader*/, ID *id)
     return;
   }
   std::string error;
-  const auto source = bke::solid_host::read(*mesh, &error);
+  auto source = bke::solid_host::read(*mesh, &error);
   if (!source) {
     CLOG_WARN(&LOG,
               "Failed to read analytic solid source for mesh '%s': %s",
@@ -522,7 +522,7 @@ static void mesh_blend_read_after_liblink(BlendLibReader * /*reader*/, ID *id)
               error.c_str());
     return;
   }
-  auto display = bke::solid_host::display_mesh(*source, 64, &error);
+  auto display = bke::solid_host::display_mesh_after_read(*mesh, std::move(*source), &error);
   if (!display) {
     CLOG_WARN(&LOG,
               "Failed to rebuild analytic solid display mesh '%s': %s",

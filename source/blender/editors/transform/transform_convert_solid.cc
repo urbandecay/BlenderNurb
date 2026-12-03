@@ -18,6 +18,7 @@
 #include "DNA_object_types.h"
 #include "ED_solid.hh"
 #include "MEM_guardedalloc.h"
+#include "SOL_parameter_curves.hh"
 #include "transform.hh"
 #include "transform_convert.hh"
 
@@ -63,6 +64,7 @@ void create_solid(bContext *C, TransInfo *t)
     BKE_report(t->reports, RPT_ERROR, error.c_str());
     return;
   }
+  session->reuse_spline_display();
   auto *data = MEM_new<SolidTransform>(__func__);
   data->session = std::move(session);
   auto &tc = t->data_container[0];
@@ -227,6 +229,10 @@ void recalc_solid(TransInfo *t)
       BKE_report(t->reports, RPT_ERROR, error.c_str());
       t->state = TRANS_CANCEL;
       continue;
+    }
+    solid::detail::ScopedParameterCurveProofs parameter_proofs;
+    if (source.validation && source.validation->matches(source.model)) {
+      parameter_proofs.reuse_verified_spline_trims(*source.validation);
     }
     auto candidate = solid::transform_selected(*source.model, source.selection, matrix, &error);
     const bool complete = source.selection.vertices.size() == source.model->vertices.size();

@@ -11,11 +11,565 @@
 #include <map>
 #include <numbers>
 #include <set>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace blender::solid {
 namespace {
+
+/** Recover the circle of a rational quadratic and check its complete homogeneous polynomial. */
+std::optional<Curve> rational_circle(const Curve &curve, const Edge &edge, double epsilon)
+{
+  const auto circle = circle_through(evaluate(curve, edge.start),
+                                     evaluate(curve, (edge.start + edge.end) * .5),
+                                     evaluate(curve, edge.end));
+  if (!circle) {
+    return {};
+  }
+  const double radius = length(circle->u);
+  const std::array<Vec3, 3> poles{curve.origin - circle->origin,
+                                curve.u - circle->origin,
+                                curve.v - circle->origin};
+  const double weight_scale = std::max({curve.w.x, curve.w.y, curve.w.z});
+  const std::array<double, 3> weights{curve.w.x / weight_scale,
+                                      2 * (curve.w.y / weight_scale),
+                                      curve.w.z / weight_scale};
+  std::array<double, 5> residual{}, scale{};
+  for (int i = 0; i < 3; ++i) {
+    for (int j = 0; j < 3; ++j) {
+      const double weight = weights[i] * weights[j];
+      residual[i + j] += weight * (dot(poles[i], poles[j]) - radius * radius);
+      scale[i + j] += weight;
+    }
+  }
+  for (int i = 0; i < 5; ++i) {
+    if (!std::isfinite(residual[i]) || std::abs(residual[i]) > epsilon * radius * scale[i]) {
+      return {};
+    }
+  }
+  return circle;
+}
+
+/** Recover ellipse axes from the homogeneous control triangle of a bounded arc. */
+std::optional<std::array<Vec3, 2>> ellipse_axes(const Curve &curve)
+{
+  if (curve.kind == CurveKind::Conic) {
+    return std::array{curve.u, curve.v};
+  }
+  if (curve.kind != CurveKind::RationalQuadratic) {
+    return {};
+  }
+  const double cosine = curve.w.y / std::sqrt(static_cast<long double>(curve.w.x) * curve.w.z);
+  if (!(cosine > 0 && cosine < 1)) {
+    return {};
+  }
+  const double sine_squared = 1 - cosine * cosine;
+  return std::array{((curve.u - curve.origin) + (curve.u - curve.v)) *
+                        (cosine / (2 * sine_squared)),
+                    (curve.v - curve.origin) / (2 * std::sqrt(sine_squared))};
+}
+
+/* Offset the end of a straight extrusion whose convex profile mixes lines and circular arcs.
+ * A shared affine frame also handles elliptical arcs left by a common planar deformation.
+ * Parallel offsets in that frame keep the arc parameters at tangent joins, so each bevel strip
+ * has an exact ruled carrier. The straight corners intersect the two offset lines. */
+std::optional<EditResult> bevel_mixed_extrusion_cap(const Model &model,
+                                                   const Selection &selection,
+                                                   const double width,
+                                                   const int subdivisions,
+                                                   std::string *error,
+                                                   bool &handled)
+{
+  if (selection.faces.size() != 1) {
+    return {};
+  }
+  const Face &cap = *face(model, selection.faces.front());
+  const Surface &plane = *surface(model, cap.surface);
+  if (plane.kind != SurfaceKind::Plane || !cap.holes.empty() ||
+      cap.outer.size() < 2 || selection.edges.size() != cap.outer.size())
+  {
+    return {};
+  }
+  const auto kind = [&](const Coedge &use) { return curve(model, edge(model, use.edge)->curve)->kind; };
+  if (!std::ranges::any_of(cap.outer, [&](const Coedge &use) {
+        return kind(use) == CurveKind::Line;
+      }) ||
+      !std::ranges::any_of(cap.outer, [&](const Coedge &use) {
+        return kind(use) == CurveKind::Conic || kind(use) == CurveKind::RationalQuadratic;
+      }))
+  {
+    return {};
+  }
+  const Vec3 axis = cross(plane.u, plane.v) / length(cross(plane.u, plane.v));
+  const Vec3 inward = axis * -double(cap.orientation);
+  const double eps = 1e-9 * std::max({1., length(plane.origin), length(plane.u), length(plane.v)});
+  Vec3 chart_u = plane.u / length(plane.u);
+  Vec3 chart_v = cross(axis, chart_u);
+  for (const Coedge &use : cap.outer) {
+    const Curve &curve = *solid::curve(model, edge(model, use.edge)->curve);
+    const auto axes = ellipse_axes(curve);
+    if (!axes) {
+      continue;
+    }
+    const auto [u, v] = *axes;
+    const double lu = length(u), lv = length(v);
+    if (std::abs(lu - lv) <= eps && std::abs(dot(u, v)) <= eps * std::max(lu, lv)) {
+      continue;
+    }
+    const double area = dot(cross(u, v), axis);
+    if (!(std::abs(area) > eps * eps)) {
+      return {};
+    }
+    const double scale = std::sqrt(std::abs(area));
+    chart_u = u / scale;
+    chart_v = v / (area < 0 ? -scale : scale);
+    break;
+  }
+  const double area = dot(cross(chart_u, chart_v), axis);
+  const Vec3 dual_u = cross(chart_v, axis) / area, dual_v = cross(axis, chart_u) / area;
+  const auto chart_vector = [&](const Vec3 v) {
+    return Vec3{dot(dual_u, v), dot(dual_v, v), dot(axis, v)};
+  };
+  const auto chart_point = [&](const Vec3 p) { return chart_vector(p - plane.origin); };
+  const auto from_chart = [&](const Vec3 p) {
+    return chart_u * p.x + chart_v * p.y + axis * p.z;
+  };
+  const Vec3 chart_normal{0, 0, 1};
+  struct Border {
+    const Edge *edge;
+    const Curve *curve;
+    const Face *wall;
+    int wall_slot;
+    Vec3 head_inward, tail_inward;
+    Vec3 center;
+    double radius;
+    double angle;
+  };
+  std::vector<Border> borders;
+  std::unordered_map<Id, Id> rails;
+  std::unordered_set<Id> wall_ids, cap_edges;
+  double height = 0;
+  for (const Coedge &use : cap.outer) {
+    const Edge &edge = *solid::edge(model, use.edge);
+    const Curve &curve = *solid::curve(model, edge.curve);
+    const bool rational = curve.kind == CurveKind::RationalQuadratic;
+    const bool arc = curve.kind == CurveKind::Conic || rational;
+    if ((!arc && curve.kind != CurveKind::Line) || use.parameter_curve ||
+        !cap_edges.insert(edge.id).second)
+    {
+      return {};
+    }
+    Vec3 center;
+    double radius = 0, angle = 0;
+    Curve chart = curve;
+    chart.origin = chart_point(curve.origin);
+    chart.u = rational ? chart_point(curve.u) : chart_vector(curve.u);
+    chart.v = rational ? chart_point(curve.v) : chart_vector(curve.v);
+    if (rational) {
+      const auto circle = rational_circle(chart, edge, eps);
+      if (!circle) {
+        return {};
+      }
+      center = circle->origin;
+      radius = length(circle->u);
+      const Vec3 start = (evaluate(chart, edge.start) - center) / radius;
+      const Vec3 end = (evaluate(chart, edge.end) - center) / radius;
+      angle = std::atan2(length(cross(start, end)), dot(start, end));
+    }
+    else if (arc) {
+      center = chart.origin;
+      radius = length(chart.u);
+      angle = std::abs(edge.end - edge.start);
+    }
+    if (arc && (!(radius > eps) || !(angle > 0) ||
+                (!rational && (std::abs(radius - length(chart.v)) > eps ||
+                               std::abs(dot(chart.u, chart.v)) > eps * radius)) ||
+                angle > std::numbers::pi + 1e-8))
+    {
+      return {};
+    }
+    const Face *wall = nullptr;
+    int slot = -1;
+    for (const Face &f : model.faces) {
+      if (f.id == cap.id) {
+        continue;
+      }
+      if (std::ranges::any_of(f.holes, [&](const auto &loop) {
+            return std::ranges::find(loop, edge.id, &Coedge::edge) != loop.end();
+          }))
+      {
+        return {};
+      }
+      const auto found = std::ranges::find(f.outer, edge.id, &Coedge::edge);
+      if (found != f.outer.end()) {
+        if (wall) {
+          return {};
+        }
+        wall = &f;
+        slot = int(found - f.outer.begin());
+      }
+    }
+    if (!wall || !wall_ids.insert(wall->id).second || !wall->holes.empty() ||
+        wall->outer.size() != 4 || (slot != 0 && slot != 2) ||
+        std::ranges::any_of(wall->outer, [](const Coedge &use) { return bool(use.parameter_curve); }))
+    {
+      return {};
+    }
+    const Surface &support = *surface(model, wall->surface);
+    if (support.kind != (arc ? SurfaceKind::Extrusion : SurfaceKind::Plane)) {
+      return {};
+    }
+    const Edge &opposite = *solid::edge(model, wall->outer[2 - slot].edge);
+    const Curve &opposite_curve = *solid::curve(model, opposite.curve);
+    if (opposite_curve.kind != curve.kind || opposite.start != edge.start ||
+        opposite.end != edge.end)
+    {
+      return {};
+    }
+    for (int i = 0; i < 2; ++i) {
+      const Id id = edge.vertices[i], far = opposite.vertices[i];
+      const Vec3 direction = vertex(model, far)->position - vertex(model, id)->position;
+      if (height == 0) {
+        height = dot(direction, inward);
+      }
+      if (!(height > eps) || length(direction - inward * height) > eps) {
+        return {};
+      }
+      const auto on_rail = [&](const Coedge &use) {
+        const Edge &rail = *solid::edge(model, use.edge);
+        return ((rail.vertices[0] == id && rail.vertices[1] == far) ||
+                (rail.vertices[0] == far && rail.vertices[1] == id)) &&
+               solid::curve(model, rail.curve)->kind == CurveKind::Line;
+      };
+      const int rail_slot = on_rail(wall->outer[1]) ? 1 : on_rail(wall->outer[3]) ? 3 : -1;
+      if (rail_slot < 0) {
+        return {};
+      }
+      const Id rail_id = wall->outer[rail_slot].edge;
+      if (const auto [entry, inserted] = rails.emplace(id, rail_id);
+          !inserted && entry->second != rail_id)
+      {
+        return {};
+      }
+    }
+    const Vec3 pole_shift = rational ? inward * height : Vec3{};
+    if (arc && (length(opposite_curve.origin - curve.origin - inward * height) > eps ||
+                length(opposite_curve.u - curve.u - pole_shift) > eps ||
+                length(opposite_curve.v - curve.v - pole_shift) > eps ||
+                (rational && opposite_curve.w != curve.w) ||
+                length(support.u - inward * (slot == 0 ? height : -height)) > eps))
+    {
+      return {};
+    }
+    const double sense = (edge.end - edge.start) * (use.reversed ? -1 : 1);
+    const auto normal_at = [&](double t) {
+      const Vec3 direction = tangent(chart, t) * sense;
+      return cross(chart_normal, direction / length(direction));
+    };
+    const Vec3 head = normal_at(use.reversed ? edge.end : edge.start);
+    const Vec3 tail = normal_at(use.reversed ? edge.start : edge.end);
+    if (arc) {
+      const Vec3 p = evaluate(chart, use.reversed ? edge.end : edge.start);
+      if (length((center - p) / radius - head) > 1e-7) {
+        return {};
+      }
+    }
+    borders.push_back(
+        {&edge, &curve, wall, slot, head, tail, plane.origin + from_chart(center), radius, angle});
+  }
+  if (std::ranges::any_of(selection.vertices, [&](Id id) { return !rails.contains(id); }))
+  {
+    return {};
+  }
+  std::unordered_map<Id, Vec3> offsets;
+  double turning = 0;
+  for (size_t i = 0; i < borders.size(); ++i) {
+    const Border &previous = borders[(i + borders.size() - 1) % borders.size()];
+    const Border &next = borders[i];
+    const double cosine = dot(previous.tail_inward, next.head_inward);
+    const double sine = dot(cross(previous.tail_inward, next.head_inward), chart_normal);
+    if (sine < -1e-7 || cosine < -1 + 1e-8 ||
+        ((previous.radius || next.radius) &&
+         length(previous.tail_inward - next.head_inward) > 1e-7))
+    {
+      return {};
+    }
+    turning += std::atan2(sine, cosine);
+    turning += next.angle;
+    const Coedge &use = cap.outer[i];
+    const Id v = next.edge->vertices[use.reversed ? 1 : 0];
+    if (!offsets.emplace(v, from_chart((previous.tail_inward + next.head_inward) / (1 + cosine)))
+             .second)
+    {
+      return {};
+    }
+  }
+  if (std::abs(turning - 2 * std::numbers::pi) > 1e-6) {
+    return {};
+  }
+  for (const Edge &edge : model.edges) {
+    for (Id v : edge.vertices) {
+      if (rails.contains(v) && edge.id != rails.at(v) && !cap_edges.contains(edge.id)) {
+        return {};
+      }
+    }
+  }
+  handled = true;
+  const auto reject = [&](const char *message) -> std::optional<EditResult> {
+    if (error) {
+      *error = message;
+    }
+    return {};
+  };
+  if (width >= height - eps || std::ranges::any_of(borders, [&](const Border &border) {
+        return border.radius && width >= border.radius - eps;
+      }))
+  {
+    return reject("Bevel width exceeds the height or radius of the extruded end");
+  }
+  if (!validate_source_body(model, cap.id, error)) {
+    return {};
+  }
+
+  EditResult result{model, {}};
+  Model &out = result.model;
+  out.affine_source.reset();
+  const int steps = std::max(subdivisions, 1);
+  const bool rounded = subdivisions > 0 &&
+                       std::ranges::none_of(borders, [](const Border &border) {
+                         return border.curve->kind == CurveKind::Conic ||
+                                (border.curve->kind == CurveKind::RationalQuadratic &&
+                                 (std::min(border.edge->start, border.edge->end) < 0 ||
+                                  std::max(border.edge->start, border.edge->end) > 1));
+                       });
+  const auto lookup = [](auto &items, Id id) -> auto & {
+    return *std::ranges::find(items, id, &std::remove_reference_t<decltype(items.front())>::id);
+  };
+  struct Station {
+    std::unordered_map<Id, Id> vertices;
+    std::vector<Id> edges, curves;
+  };
+  std::vector<Station> stations(steps + 1);
+  for (int i = 0; i <= steps; ++i) {
+    Station &station = stations[i];
+    const double angle = std::numbers::pi * .5 * double(i) / steps;
+    const double offset = width * (1 - std::cos(angle));
+    const double inset = width * (1 - std::sin(angle));
+    /* Generate vertices in boundary order so redo and display sampling retain stable IDs. */
+    for (size_t j = 0; j < borders.size(); ++j) {
+      const Id v = borders[j].edge->vertices[cap.outer[j].reversed ? 1 : 0];
+      const Vec3 p = vertex(model, v)->position + inward * inset + offsets.at(v) * offset;
+      const Id id = i == 0 ? v : out.next_id++;
+      station.vertices.emplace(v, id);
+      if (i == 0) {
+        lookup(out.vertices, id).position = p;
+      }
+      else {
+        out.vertices.push_back({id, p});
+      }
+    }
+    for (const Border &border : borders) {
+      Edge edge = *border.edge;
+      edge.vertices = {station.vertices.at(edge.vertices[0]), station.vertices.at(edge.vertices[1])};
+      const Vec3 a = vertex(out, edge.vertices[0])->position;
+      const Vec3 b = vertex(out, edge.vertices[1])->position;
+      Curve curve = *border.curve;
+      curve.id = out.next_id++;
+      if (border.radius) {
+        const double factor = 1 - offset / border.radius;
+        if (curve.kind == CurveKind::RationalQuadratic) {
+          const auto point = [&](const Vec3 p) {
+            return border.center + (p - border.center) * factor + inward * inset;
+          };
+          curve.origin = point(curve.origin);
+          curve.u = point(curve.u);
+          curve.v = point(curve.v);
+        }
+        else {
+          curve.origin = curve.origin + inward * inset;
+          curve.u = curve.u * factor;
+          curve.v = curve.v * factor;
+        }
+      }
+      else {
+        const Vec3 previous = vertex(model, border.edge->vertices[1])->position -
+                              vertex(model, border.edge->vertices[0])->position;
+        if (dot(b - a, previous) <= eps * length(previous)) {
+          return reject("Bevel width collapses a straight edge of the extruded end");
+        }
+        curve.u = (b - a) / (edge.end - edge.start);
+        curve.origin = a - curve.u * edge.start;
+      }
+      out.curves.push_back(curve);
+      edge.curve = curve.id;
+      if (i == 0) {
+        lookup(out.edges, edge.id) = edge;
+        if (border.radius) {
+          Face &wall = lookup(out.faces, border.wall->id);
+          Surface support = *surface(model, border.wall->surface);
+          support.id = out.next_id++;
+          support.u = support.u + inward * (border.wall_slot == 2 ? width : -width);
+          if (border.wall_slot == 0) {
+            support.curve = curve.id;
+          }
+          wall.surface = support.id;
+          out.surfaces.push_back(support);
+        }
+      }
+      else {
+        edge.id = out.next_id++;
+        out.edges.push_back(edge);
+      }
+      station.edges.push_back(edge.id);
+      station.curves.push_back(curve.id);
+    }
+  }
+  for (const auto &[vertex_id, rail_id] : rails) {
+    Edge &rail = lookup(out.edges, rail_id);
+    const Vec3 a = vertex(out, rail.vertices[0])->position;
+    const Vec3 b = vertex(out, rail.vertices[1])->position;
+    const Vec3 direction = (b - a) / (rail.end - rail.start);
+    rail.curve = out.next_id++;
+    out.curves.push_back({rail.curve, CurveKind::Line, a - direction * rail.start, direction});
+  }
+  Face &new_cap = lookup(out.faces, cap.id);
+  for (size_t i = 0; i < borders.size(); ++i) {
+    new_cap.outer[i].edge = stations.back().edges[i];
+  }
+  for (int i = 0; i < steps; ++i) {
+    const Station &lower = stations[i], &upper = stations[i + 1];
+    const double half_angle = std::numbers::pi / (4 * steps);
+    const double middle = (2 * i + 1) * half_angle;
+    const double weight = std::cos(half_angle);
+    const double middle_offset = width * (1 - std::cos(middle) / weight);
+    const double middle_inset = width * (1 - std::sin(middle) / weight);
+    const auto middle_point = [&](Vec3 original, Vec3 offset) {
+      return original + offset * middle_offset + inward * middle_inset;
+    };
+    std::unordered_map<Id, Id> step_rails;
+    for (size_t j = 0; j < borders.size(); ++j) {
+      const Id v = borders[j].edge->vertices[cap.outer[j].reversed ? 1 : 0];
+      const Id a = lower.vertices.at(v), b = upper.vertices.at(v);
+      const Vec3 origin = vertex(out, a)->position;
+      const Id curve = out.next_id++;
+      const Id edge = out.next_id++;
+      const Vec3 end = vertex(out, b)->position;
+      if (rounded) {
+        const Vec3 control = middle_point(vertex(model, v)->position, offsets.at(v));
+        out.curves.push_back(
+            {curve, CurveKind::RationalQuadratic, origin, control, end, {1, weight, 1}});
+      }
+      else {
+        out.curves.push_back({curve, CurveKind::Line, origin, end - origin});
+      }
+      out.edges.push_back({edge, curve, {a, b}, 0, 1});
+      step_rails.emplace(v, edge);
+    }
+    for (size_t j = 0; j < borders.size(); ++j) {
+      const Border &border = borders[j];
+      const auto [a, b] = border.edge->vertices;
+      Surface support;
+      support.id = out.next_id++;
+      std::vector<Coedge> loop{{lower.edges[j], false},
+                              {step_rails.at(b), false},
+                              {upper.edges[j], true},
+                              {step_rails.at(a), true}};
+      if (rounded) {
+        /* Both the rim and the rounding profile are rational Bézier curves. Their
+         * product gives an exact fillet, including the first wheel step. */
+        const bool curved = border.curve->kind == CurveKind::RationalQuadratic;
+        const double sense = border.edge->end > border.edge->start ? 1 : -1;
+        const double u0 = sense * border.edge->start, u1 = sense * border.edge->end;
+        RationalBSplineSurface patch;
+        patch.u_degree = curved ? 2 : 1;
+        patch.u_count = patch.u_degree + 1;
+        patch.v_degree = 2;
+        patch.v_count = 3;
+        patch.v_knots = {0, 0, 0, 1, 1, 1};
+        const double first = curved ? std::min(0., sense) : u0;
+        const double last = curved ? std::max(0., sense) : u1;
+        patch.u_knots.assign(patch.u_count, first);
+        patch.u_knots.insert(patch.u_knots.end(), patch.u_count, last);
+        if (curved) {
+          const Curve &base = *border.curve;
+          const Curve &start = *curve(out, lower.curves[j]), &end = *curve(out, upper.curves[j]);
+          const auto control = [&](Vec3 p) {
+            return middle_point(p, (border.center - p) / border.radius);
+          };
+          const std::array<std::array<Vec3, 3>, 3> rows{{
+              {start.origin, start.u, start.v},
+              {control(base.origin), control(base.u), control(base.v)},
+              {end.origin, end.u, end.v},
+          }};
+          for (int row = 0; row < 3; ++row) {
+            for (int i = 0; i < 3; ++i) {
+              const int column = sense > 0 ? i : 2 - i;
+              patch.poles.push_back(rows[row][column]);
+              patch.weights.push_back(base.w[column] * (row == 1 ? weight : 1));
+            }
+          }
+        }
+        else {
+          patch.poles = {vertex(out, lower.vertices.at(a))->position,
+                         vertex(out, lower.vertices.at(b))->position,
+                         middle_point(vertex(model, a)->position, offsets.at(a)),
+                         middle_point(vertex(model, b)->position, offsets.at(b)),
+                         vertex(out, upper.vertices.at(a))->position,
+                         vertex(out, upper.vertices.at(b))->position};
+          patch.weights = {1, 1, weight, weight, 1, 1};
+        }
+        auto surface = bspline_surface(patch, error);
+        if (!surface) {
+          return {};
+        }
+        surface->id = support.id;
+        support = std::move(*surface);
+        const auto map = [](Vec3 origin, Vec3 direction) {
+          return std::make_shared<const Curve>(Curve{0, CurveKind::Line, origin, direction});
+        };
+        loop[0].parameter_curve = map({}, {sense, 0, 0});
+        loop[1].parameter_curve = map({u1, 0, 0}, {0, 1, 0});
+        loop[2].parameter_curve = map({0, 1, 0}, {sense, 0, 0});
+        loop[3].parameter_curve = map({u0, 0, 0}, {0, 1, 0});
+      }
+      else if (border.radius) {
+        support.kind = SurfaceKind::Ruled;
+        support.curve = lower.curves[j];
+        support.other_curve = upper.curves[j];
+        support.start = border.edge->start;
+        support.end = border.edge->end;
+      }
+      else {
+        support.origin = vertex(out, lower.vertices.at(a))->position;
+        support.u = vertex(out, lower.vertices.at(b))->position - support.origin;
+        support.v = vertex(out, upper.vertices.at(a))->position - support.origin;
+      }
+      const int orientation = border.wall->orientation *
+                              (border.wall->outer[border.wall_slot].reversed ? 1 : -1);
+      const Id face = out.next_id++;
+      out.surfaces.push_back(support);
+      out.faces.push_back({face, support.id, std::move(loop), {}, orientation});
+      result.selection.faces.push_back(face);
+      result.face_sources.push_back({face, cap.id});
+    }
+  }
+  result.selection.mode = 4;
+  result.selection.active = result.selection.faces.front();
+  result.selection = normalize_selection(out, std::move(result.selection));
+  result.selection.mode = selection.mode;
+  if (selection.mode == 1) {
+    result.selection.active = result.selection.vertices.front();
+  }
+  else if (selection.mode == 2) {
+    result.selection.active = result.selection.edges.front();
+  }
+  result.selection = normalize_selection(out, std::move(result.selection));
+  if (!validate_source_body(out, cap.id, error)) {
+    return {};
+  }
+  return result;
+}
 
 /** Fillet a planar circular end of an analytic extrusion. The ordinary edge fillet works from
  * three planar faces at every selected-edge endpoint; a circular cylinder end has one curved
@@ -177,7 +731,7 @@ std::optional<EditResult> fillet_circular_cap(const Model &model,
       return {};
   handled = true;
   std::string body_error;
-  if (!validate_body(model, cap.id, &body_error)) {
+  if (!validate_source_body(model, cap.id, &body_error)) {
     if (error)
       *error = body_error;
     return {};
@@ -434,7 +988,7 @@ std::optional<EditResult> fillet_circular_cap(const Model &model,
     result.selection.active = result.selection.edges.front();
   result.selection = normalize_selection(out, std::move(result.selection));
   const Id seed_face = walls.begin()->second.face;
-  if (!validate_body(out, seed_face, error))
+  if (!validate_source_body(out, seed_face, error))
     return {};
   return result;
 }
@@ -449,8 +1003,15 @@ std::optional<EditResult> bevel_circular_cap(const Model &model,
                                              bool &handled)
 {
   handled = false;
-  if (selection.faces.size() <= 1)
-    return fillet_circular_cap(model, selection, width, subdivisions, error, handled);
+  if (selection.faces.size() == 1) {
+    auto mixed = bevel_mixed_extrusion_cap(model, selection, width, subdivisions, error, handled);
+    if (handled) {
+      return mixed;
+    }
+  }
+  if (selection.faces.size() <= 1) {
+    return fillet_circular_cap(model, selection, width, std::max(subdivisions, 1), error, handled);
+  }
 
   std::vector<Id> cap_ids;
   std::unordered_set<Id> adjacent_walls;
@@ -460,7 +1021,8 @@ std::optional<EditResult> bevel_circular_cap(const Model &model,
     single.faces = {face_id};
     single = normalize_selection(model, std::move(single));
     bool face_handled = false;
-    auto probe = fillet_circular_cap(model, single, width, subdivisions, error, face_handled);
+    auto probe = fillet_circular_cap(model, single, width, std::max(subdivisions, 1), error,
+                                    face_handled);
     if (face_handled) {
       handled = true;
       if (!probe)
@@ -500,7 +1062,7 @@ std::optional<EditResult> bevel_circular_cap(const Model &model,
     single = normalize_selection(result.model, std::move(single));
     bool face_handled = false;
     auto beveled = fillet_circular_cap(
-        result.model, single, width, subdivisions, error, face_handled);
+        result.model, single, width, std::max(subdivisions, 1), error, face_handled);
     if (!face_handled || !beveled)
       return {};
     std::unordered_set<Id> previous;
@@ -521,7 +1083,7 @@ std::optional<EditResult> bevel_circular_cap(const Model &model,
   else if (selection.mode == 2)
     result.selection.active = result.selection.edges.front();
   result.selection = normalize_selection(result.model, std::move(result.selection));
-  if (!validate_body(result.model, cap_ids.front(), error))
+  if (!validate_source_body(result.model, cap_ids.front(), error))
     return {};
   return result;
 }
@@ -543,6 +1105,85 @@ static std::optional<Vec3> planar_loop_normal(const Model &model, const Face &f,
     return {};
   }
   return area * (double(f.orientation) / magnitude);
+}
+
+std::optional<Model> outward_bevel_source(const Model &model,
+                                          const std::span<const Id> component,
+                                          const double tolerance)
+{
+  struct Plane {
+    Vec3 point, inward;
+  };
+  struct Uses {
+    int count = 0;
+    int sense = 0;
+  };
+  std::vector<Plane> planes;
+  std::map<Id, Uses> edge_uses;
+  std::set<Id> vertices;
+  for (const Id id : component) {
+    const Face &f = *face(model, id);
+    if (surface(model, f.surface)->kind != SurfaceKind::Plane || !f.holes.empty()) {
+      return {};
+    }
+    const auto normal = planar_loop_normal(model, f, tolerance);
+    if (!normal) {
+      return {};
+    }
+    for (const Coedge &use : f.outer) {
+      const Edge &border = *edge(model, use.edge);
+      if (curve(model, border.curve)->kind != CurveKind::Line) {
+        return {};
+      }
+      auto &uses = edge_uses[border.id];
+      ++uses.count;
+      uses.sense += f.orientation * (use.reversed ? -1 : 1);
+      vertices.insert(border.vertices.begin(), border.vertices.end());
+    }
+    const Id first = edge(model, f.outer.front().edge)->vertices[0];
+    planes.push_back({vertex(model, first)->position, *normal});
+  }
+  if (planes.empty() || std::ranges::any_of(edge_uses, [](const auto &entry) {
+        return entry.second.count != 2 || entry.second.sense != 0;
+      }))
+  {
+    return {};
+  }
+  /* Every point must lie on the positive side of every oriented plane, with material
+   * away from each plane. A concave, open or flat boundary cannot pass this test. */
+  for (const Plane &plane : planes) {
+    bool has_interior = false;
+    for (const Id id : vertices) {
+      const double distance = dot(vertex(model, id)->position - plane.point, plane.inward);
+      if (distance < -tolerance) {
+        return {};
+      }
+      has_interior |= distance > tolerance;
+    }
+    if (!has_interior) {
+      return {};
+    }
+  }
+
+  Model source = model;
+  source.affine_source.reset();
+  for (Face &f : source.faces) {
+    if (std::ranges::find(component, f.id) != component.end()) {
+      f.orientation *= -1;
+    }
+  }
+  return source;
+}
+
+void restore_inward_bevel_winding(Model &result,
+                                  const Id first_new_id,
+                                  const std::span<const Id> component)
+{
+  for (Face &f : result.faces) {
+    if (f.id >= first_new_id || std::ranges::find(component, f.id) != component.end()) {
+      f.orientation *= -1;
+    }
+  }
 }
 
 static std::map<Id, std::vector<Id>> bevel_edge_uses(const Model &model)
@@ -738,7 +1379,7 @@ static std::optional<EditResult> bevel_with_local_trims(
     }
     return fillet_wire_vertices(model, std::move(selection), width, subdivisions, error);
   }
-  if (legacy && subdivisions > 0) {
+  if (subdivisions > 0) {
     bool handled = false;
     auto circular_cap = bevel_circular_cap(
         model, selection, width, subdivisions, error, handled);
@@ -849,6 +1490,21 @@ static std::optional<EditResult> bevel_with_local_trims(
     const Vec3 origin = vertex(model, edge(model, f.outer.front().edge)->vertices[0])->position;
     const auto outside = [&](Vec3 point) { return dot(point - origin, *n) > eps; };
     if (std::ranges::any_of(body_vertices, [&](Id v) { return outside(vertex(model, v)->position); })) {
+      const std::vector<Id> component(body_faces.begin(), body_faces.end());
+      if (auto outward = outward_bevel_source(model, component, eps)) {
+        auto result = bevel_with_local_trims(*outward,
+                                              std::move(selection),
+                                              width,
+                                              subdivisions,
+                                              error,
+                                              vertices_only,
+                                              warning,
+                                              corner_topology);
+        if (result) {
+          restore_inward_bevel_winding(result->model, model.next_id, component);
+        }
+        return result;
+      }
       return reject("Fillet currently supports convex bodies at the selected edge");
     }
     if (!legacy) {

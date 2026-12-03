@@ -50,6 +50,9 @@ class Session {
   solid::Affine display_matrix_;
   bool display_preview_ = false;
   bool display_restored_ = false;
+  bool reuse_spline_display_ = false;
+  std::shared_ptr<const solid::SplineDisplayCache> source_spline_display_cache_;
+  std::shared_ptr<const solid::SplineDisplayCache> spline_display_cache_;
   Session(Object &object, bke::solid_host::Snapshot source);
 
  public:
@@ -64,6 +67,11 @@ class Session {
   const bke::solid_host::Snapshot &source() const
   {
     return source_;
+  }
+  void reuse_spline_display();
+  std::shared_ptr<const solid::SplineDisplayCache> *spline_display_cache()
+  {
+    return reuse_spline_display_ ? &spline_display_cache_ : nullptr;
   }
   bool apply(bContext *C,
              solid::EditResult candidate,
