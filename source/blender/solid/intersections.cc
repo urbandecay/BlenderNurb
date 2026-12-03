@@ -9,13 +9,89 @@
 #include "native_endpoint_jet.hh"
 
 #include <algorithm>
+#include <bit>
+#include <cfloat>
+#include <cfenv>
+#include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <numbers>
 #include <utility>
 
 namespace blender::solid {
+
+long double detail::exact::fused_product_sum(long double a, long double b, long double c)
+{
+#if defined(__x86_64__) && defined(__SIZEOF_INT128__) && LDBL_MANT_DIG == 64 && \
+    LDBL_MAX_EXP == 16384 && defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  struct Parts {
+    uint64_t mantissa;
+    uint16_t bits;
+    int exponent() const { return bits & 0x7fff; }
+    bool normal() const
+    {
+      return exponent() != 0 && exponent() != 0x7fff && (mantissa >> 63) != 0;
+    }
+  };
+  constexpr int exponent_bias = 16383;
+  const auto decode = [](long double value) {
+    Parts parts;
+    std::memcpy(&parts.mantissa, &value, sizeof(parts.mantissa));
+    std::memcpy(&parts.bits, reinterpret_cast<const char *>(&value) + sizeof(parts.mantissa),
+                sizeof(parts.bits));
+    return parts;
+  };
+  const auto exact_cancellation = [&](Parts first, Parts second, Parts third)
+      -> std::optional<long double> {
+    const bool opposite = ((first.bits ^ second.bits ^ third.bits) & 0x8000) != 0;
+    if (!opposite || !first.normal() || !second.normal() || !third.normal()) {
+      return {};
+    }
+    const int shift = third.exponent() - first.exponent() - second.exponent() +
+                      exponent_bias + 63;
+    if (shift < 63 || shift > 65 ||
+        (shift == 65 && third.mantissa != (uint64_t(1) << 63))) {
+      return {};
+    }
+    using Wide = unsigned __int128;
+    const Wide product = Wide(first.mantissa) * second.mantissa;
+    const Wide third_at_scale = Wide(third.mantissa) << shift;
+    // The one possible 129-bit value is exactly 2^128.
+    const bool subtraction_negative = shift == 65 || product < third_at_scale;
+    const Wide magnitude = subtraction_negative ? third_at_scale - product :
+                                                  product - third_at_scale;
+    if (magnitude == 0) {
+      return std::fegetround() == FE_DOWNWARD ? -0.0L : 0.0L;
+    }
+    if (magnitude > UINT64_MAX) {
+      return {};
+    }
+    const uint64_t residual = uint64_t(magnitude);
+    const int leading = std::countl_zero(residual);
+    const int exponent = first.exponent() + second.exponent() - exponent_bias - 63 - leading;
+    if (exponent <= 0 || exponent >= 0x7fff) {
+      return {};
+    }
+    const bool product_negative = ((first.bits ^ second.bits) & 0x8000) != 0;
+    const uint16_t sign_exponent = uint16_t(exponent |
+                                          (product_negative != subtraction_negative ? 0x8000 : 0));
+    const uint64_t mantissa = residual << leading;
+    long double exact = 0;
+    std::memcpy(&exact, &mantissa, sizeof(mantissa));
+    std::memcpy(reinterpret_cast<char *>(&exact) + sizeof(mantissa), &sign_exponent,
+                sizeof(sign_exponent));
+    return exact;
+  };
+  if (const auto exact = exact_cancellation(decode(a), decode(b), decode(c))) {
+    return *exact;
+  }
+#endif
+  return std::fma(a, b, c);
+}
+
 namespace {
 
 bool finite(const Vec3 p)
@@ -77,7 +153,7 @@ bool expansion_scale(Expansion &value, const long double factor)
     {
       return false;
     }
-    if (!expansion_add(result, std::fma(term, factor, -product)) ||
+    if (!expansion_add(result, detail::exact::fused_product_sum(term, factor, -product)) ||
         !expansion_add(result, product))
     {
       return false;

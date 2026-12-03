@@ -114,8 +114,11 @@ class ScopedParameterCurveProofs {
  public:
   ScopedParameterCurveProofs();
   explicit ScopedParameterCurveProofs(ParameterCurveProofCache *saved);
+  /** Start a worker's own cache with a snapshot of the completed proofs. */
+  explicit ScopedParameterCurveProofs(const ParameterCurveProofCache &completed);
   ~ScopedParameterCurveProofs();
 
+  void copy_completed_proofs(ParameterCurveProofCache &destination) const;
   /** Seed this operation with the immutable model's completed spline trim proofs. */
   void reuse_verified_spline_trims(const ValidatedModel &source);
   /** Carry proofs through a translation if the bounded pole roundoff fits the old tolerance. */
@@ -123,7 +126,7 @@ class ScopedParameterCurveProofs {
                                      const Model &translated,
                                      Vec3 offset);
 
-  /** Move and Rotate can check independent transformed trim maps on worker threads. */
+  /** Check independent trim maps on worker threads in the current operation. */
   void enable_parallel_spline_validation();
 
   ScopedParameterCurveProofs(const ScopedParameterCurveProofs &) = delete;
@@ -135,9 +138,26 @@ class ScopedParameterCurveProofs {
   std::unique_ptr<Cache> owned_;
 
   friend void precheck_source_spline_trims(const Model &);
-  friend bool verify_source_parameter_curve(
-      const Curve &, const Curve &, const Surface &, const Edge &, double, const Curve *, const Curve *, double *);
+  friend ParameterCurveCheck check_cached_parameter_curve(const Curve &,
+                                                          const Curve &,
+                                                          const Surface &,
+                                                          const Edge &,
+                                                          double,
+                                                          const Curve *,
+                                                          const Curve *,
+                                                          size_t);
 };
+
+/** Reuse a completed correspondence proof when it covers the requested interval
+ * and tolerance. New verification remains bounded by max_visits. */
+ParameterCurveCheck check_cached_parameter_curve(const Curve &spatial,
+                                                 const Curve &parameter,
+                                                 const Surface &surface,
+                                                 const Edge &edge,
+                                                 double tolerance,
+                                                 const Curve *profile,
+                                                 const Curve *other_profile,
+                                                 size_t max_visits);
 
 /** Populate an opted-in scope's proof cache after checking spatial curve and surface records. */
 void precheck_source_spline_trims(const Model &model);

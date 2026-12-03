@@ -15238,7 +15238,7 @@ std::optional<detail::SplinePlaneFaceCuts> collect_closed_spline_sweep_contacts(
         bool found = false;
         for (; pair != plane_cache->pairs.end() && pair->first[0] == receiving_face && !found; ++pair) {
           work.visit();
-          for (const IntersectionCurve &cut : pair->second.section.cuts) {
+          for (const IntersectionCurve &cut : pair->second.cuts) {
             work.visit();
             if (cut.source_edge == rim) {
               const Edge &original = *edge(source, rim);

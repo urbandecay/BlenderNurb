@@ -24,6 +24,12 @@ std::optional<Model> section_surface_components(const Model &source,
                                                 std::span<const Id> first,
                                                 std::span<const Id> second,
                                                 std::string *error = nullptr);
+std::optional<Model> section_surface_components(const Model &source,
+                                                std::span<const Id> first,
+                                                std::span<const Id> second,
+                                                std::string *error,
+                                                BooleanBackend backend,
+                                                bool &r_used_smlib);
 
 /** Partition a closed target with a finite open sheet. Each native cut edge
  * must pair with a cap from the cutter, and every result shell is closed.

@@ -150,6 +150,15 @@ int main()
             std::abs(seed.point.position.x) <= 1e-9 &&
             std::abs(seed.point.position.z) <= 1e-9,
             "Automatic search seed lost provenance or left its known intersection");
+  const auto proposal = detail::find_surface_intersection_proposal(xy, yz, search_options);
+  require(proposal.status == SurfaceSearchStatus::Partial && proposal.traces.size() == 1 &&
+              proposal.processed_candidates < automatic.processed_candidates &&
+              proposal.cover.status == SurfaceCandidateStatus::Unresolved &&
+              proposal.cover.visited < automatic.cover.visited &&
+              proposal.seeds.front().candidate == automatic.seeds.front().candidate &&
+              proposal.traces.front().points.front().position ==
+                  automatic.traces.front().points.front().position,
+          "First proposal changed the original trace or finished the candidate cover");
   const auto far_plane = native(plane({0, 0, 5}), {{-1, -1}, {1, 1}});
   require(search_surface_intersections(xy, far_plane, search_options).status ==
               SurfaceSearchStatus::Separated, "Automatic search did not prove separated charts");
@@ -333,6 +342,29 @@ int main()
   const auto narrow = subchart.bounds(subchart.domain);
   require(narrow && narrow->min.x > .5 && narrow->min.z > 0 && narrow->max.z < 2,
           "Bounds stayed at the whole control net inside one spline span");
+  RationalBSplineSurface rescaled_rational = rational;
+  rescaled_rational.u_knots = {-5, -5, -5, -1, -1, -1};
+  rescaled_rational.v_knots = {2, 2, 18, 18};
+  const SurfaceDomain narrow_rational{{-4.25, 6}, {-4, 10}};
+  const auto restricted = detail::bound_small_bezier_patch_hull(rescaled_rational,
+                                                                narrow_rational);
+  require(restricted && restricted->min.x > .5 && restricted->max.x < 1 &&
+              restricted->min.z > 0 && restricted->max.z < 2,
+          "Restricted rational control net did not tighten the original patch bounds");
+  for (int u = 0; u <= 8; ++u) {
+    for (int v = 0; v <= 8; ++v) {
+      const auto p = evaluate_spline(
+          rescaled_rational,
+          std::lerp(narrow_rational.min[0], narrow_rational.max[0], u / 8.),
+          std::lerp(narrow_rational.min[1], narrow_rational.max[1], v / 8.));
+      require(bool(p), "Could not sample the rescaled rational patch");
+      for (int axis = 0; axis < 3; ++axis) {
+        require(restricted->min[axis] <= p->position[axis] &&
+                    p->position[axis] <= restricted->max[axis],
+                "Sample escaped the restricted rational control net");
+      }
+    }
+  }
   auto one_box = search_options;
   one_box.max_box_visits = 1;
   const auto rejected = search_surface_intersections(subchart, rational_plane, one_box);

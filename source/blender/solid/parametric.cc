@@ -91,6 +91,7 @@ SurfaceUV native_uv(const SurfaceDomain &d, double u, double v)
 }
 struct Pair {
   SurfaceIntersectionPoint point;
+  Vec3 difference;
   std::array<Vec3, 4> jacobian;
 };
 std::optional<Pair> sample_pair(const ParametricSurface &a,
@@ -106,7 +107,8 @@ std::optional<Pair> sample_pair(const ParametricSurface &a,
     return {};
   Pair p;
   // Keep one support point, not an average which lies on neither support.
-  p.point = {auv, buv, av->position, length(av->position - bv->position)};
+  p.difference = av->position - bv->position;
+  p.point = {auv, buv, av->position, length(p.difference)};
   p.jacobian = {av->u_derivative * (a.domain.max[0] - a.domain.min[0]),
                 av->v_derivative * (a.domain.max[1] - a.domain.min[1]),
                 bv->u_derivative * -(b.domain.max[0] - b.domain.min[0]),
@@ -202,27 +204,28 @@ Corrected correct(const ParametricSurface &a,
                   Q q,
                   const Q &anchor,
                   const Q &constraint,
-                  const SurfaceTraceOptions &o)
+                  const SurfaceTraceOptions &o,
+                  std::optional<Pair> sample = std::nullopt)
 {
+  if (!sample) {
+    sample = sample_pair(a, b, q);
+  }
+  if (!sample) {
+    return {SurfaceSolveStatus::NoConvergence};
+  }
   for (int iteration = 0; iteration < o.max_iterations; ++iteration) {
-    const auto p = sample_pair(a, b, q);
-    if (!p)
-      return {SurfaceSolveStatus::NoConvergence};
+    const Pair &p = *sample;
     const double r4 = inner(subtract(q, anchor), constraint);
-    if (p->point.residual <= o.distance_tolerance && std::abs(r4) <= 1e-12) {
-      if (!direction(*p, o))
+    if (p.point.residual <= o.distance_tolerance && std::abs(r4) <= 1e-12) {
+      if (!direction(p, o))
         return {SurfaceSolveStatus::Singular};
-      return {SurfaceSolveStatus::Converged, q, *p};
+      return {SurfaceSolveStatus::Converged, q, p};
     }
-    const auto av = a.evaluate(p->point.first), bv = b.evaluate(p->point.second);
-    if (!av || !bv)
-      return {SurfaceSolveStatus::NoConvergence};
-    const Vec3 r = av->position - bv->position;
     std::array<std::array<double, 5>, 4> matrix{};
     for (int row = 0; row < 3; ++row) {
       for (int col = 0; col < 4; ++col)
-        matrix[row][col] = p->jacobian[col][row];
-      matrix[row][4] = -r[row];
+        matrix[row][col] = p.jacobian[col][row];
+      matrix[row][4] = -p.difference[row];
     }
     for (int col = 0; col < 4; ++col)
       matrix[3][col] = constraint[col];
@@ -231,7 +234,7 @@ Corrected correct(const ParametricSurface &a,
     if (!delta)
       return {SurfaceSolveStatus::Singular};
     // Residuals in both spaces must improve together, using their requested accuracies.
-    const double score = std::max(p->point.residual / o.distance_tolerance,
+    const double score = std::max(p.point.residual / o.distance_tolerance,
                                   std::abs(r4) / 1e-12);
     bool accepted = false;
     for (double damping = 1; damping >= 1.0 / 65536; damping *= .5) {
@@ -248,6 +251,7 @@ Corrected correct(const ParametricSurface &a,
                                             1e-12);
       if (next_score < score) {
         q = next;
+        sample = np;
         accepted = true;
         break;
       }
@@ -279,7 +283,7 @@ Corrected seed(const ParametricSurface &a,
   const auto t = direction(*p, o);
   if (!t)
     return {SurfaceSolveStatus::Singular};
-  return correct(a, b, q, q, *t, o);
+  return correct(a, b, q, q, *t, o, *p);
 }
 SurfaceTraceEnd end_status(SurfaceSolveStatus s)
 {

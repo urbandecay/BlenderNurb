@@ -1149,9 +1149,34 @@ bool validate(const Model &m, std::string *error)
   return validate_impl(m, error);
 }
 
+static thread_local const Model *validated_query_source = nullptr;
+
 bool validate_source(const Model &m, std::string *error)
 {
-  return validate_impl(m, error, nullptr, true);
+  return validated_query_source == &m || validate_impl(m, error, nullptr, true);
+}
+
+detail::ScopedSourceValidation::ScopedSourceValidation(const Model &source, std::string *error)
+    : previous_(validated_query_source),
+      source_(validate_source(source, error) ? &source : nullptr)
+{
+  if (source_) {
+    validated_query_source = source_;
+  }
+}
+
+detail::ScopedSourceValidation::ScopedSourceValidation(
+    const Model &source, const ScopedSourceValidation &verified)
+    : previous_(validated_query_source), source_(verified.source_ == &source ? &source : nullptr)
+{
+  if (source_) {
+    validated_query_source = source_;
+  }
+}
+
+detail::ScopedSourceValidation::~ScopedSourceValidation()
+{
+  validated_query_source = previous_;
 }
 
 bool detail::validate_source_spline_bounds(const Model &model,

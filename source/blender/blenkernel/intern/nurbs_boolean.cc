@@ -750,7 +750,8 @@ solid::BooleanResult solve_native_operands(solid::Model &original,
         face.orientation = -face.orientation;
       }
     }
-    auto solved = solid::boolean_bodies_result(oriented, first, second, operation);
+    auto solved = solid::boolean_bodies_result(
+        oriented, first, second, operation, false, solid::BooleanBackend::Automatic);
     if (!solved.succeeded()) {
       return {};
     }
@@ -767,8 +768,11 @@ solid::BooleanResult solve_native_operands(solid::Model &original,
       return std::move(*solved);
     }
   }
+  const auto backend = first_sense && second_sense && *first_sense > 0 && *second_sense > 0 ?
+                           solid::BooleanBackend::Automatic :
+                           solid::BooleanBackend::Native;
   auto solved = initial ? std::move(*initial) :
-                          solid::boolean_bodies_result(original, first, second, operation);
+                          solid::boolean_bodies_result(original, first, second, operation, false, backend);
   if (!check_outward_first && solved.status == solid::BooleanStatus::Failed &&
       solved.diagnostics.path == solid::BooleanPath::AnalyticRegions)
   {
@@ -1119,7 +1123,8 @@ std::optional<TopologyEditResult> solve_solid_components(
     const bool keep_cutter,
     std::string *r_error,
     solid::BooleanReplay *r_failure,
-    const bool prefer_alternate_chart)
+    const bool prefer_alternate_chart,
+    bool *r_accelerated_split = nullptr)
 try {
   if (target.faces.is_empty() || cutter.faces.is_empty()) {
     throw std::runtime_error("Select two closed NURBS bodies for the Solid Boolean");
@@ -1179,7 +1184,20 @@ try {
           !native_operands_may_face_inward(
               original, first, second, target.orientation, cutter.orientation))
       {
-        auto pair = solid::split_closed_bodies_results(original, first, second);
+        const auto orientation = [&](const BooleanOperand operand,
+                                     const std::vector<solid::Id> &ids) {
+          return operand.orientation ? operand.orientation :
+                                       solid::classify_shell_orientation(original, ids);
+        };
+        const bool accelerate = r_accelerated_split && solid::has_smlib_boolean() &&
+                                orientation(target, first) == 1 &&
+                                orientation(cutter, second) == 1;
+        auto pair = solid::split_closed_bodies_results(
+            original, first, second, /*preserve_source_faces=*/false,
+            accelerate ? solid::BooleanBackend::Automatic : solid::BooleanBackend::Native);
+        if (r_accelerated_split) {
+          *r_accelerated_split = pair[0].diagnostics.path == solid::BooleanPath::SMLib;
+        }
         if (pair[0].succeeded()) {
           split_intersection.emplace(std::move(pair[1]));
         }
@@ -1374,10 +1392,13 @@ std::optional<TopologyEditResult> split_solid_with_sheet(const NurbsGeometry &so
   return result;
 }
 
-std::optional<TopologyEditResult> section_components(const NurbsGeometry &source,
-                                                    const BooleanOperand first,
-                                                    const BooleanOperand second,
-                                                    std::string *r_error)
+static std::optional<TopologyEditResult> section_components_with_backend(
+    const NurbsGeometry &source,
+    const BooleanOperand first,
+    const BooleanOperand second,
+    const solid::BooleanBackend backend,
+    bool &r_accelerated,
+    std::string *r_error)
 try {
   Vector<int64_t> selected;
   selected.extend(first.faces);
@@ -1389,7 +1410,8 @@ try {
   const solid::Model original = import_faces(source, *closure);
   const std::vector<solid::Id> first_faces(first.faces.begin(), first.faces.end());
   const std::vector<solid::Id> second_faces(second.faces.begin(), second.faces.end());
-  const auto wire = solid::section_surface_components(original, first_faces, second_faces, r_error);
+  const auto wire = solid::section_surface_components(
+      original, first_faces, second_faces, r_error, backend, r_accelerated);
   if (!wire) {
     return {};
   }
@@ -1414,6 +1436,21 @@ catch (const std::exception &error) {
     *r_error = error.what();
   }
   return {};
+}
+
+std::optional<TopologyEditResult> section_components(const NurbsGeometry &source,
+                                                    const BooleanOperand first,
+                                                    const BooleanOperand second,
+                                                    std::string *r_error)
+{
+  bool accelerated = false;
+  auto result = section_components_with_backend(
+      source, first, second, solid::BooleanBackend::Automatic, accelerated, r_error);
+  if (!result && accelerated) {
+    result = section_components_with_backend(
+        source, first, second, solid::BooleanBackend::Native, accelerated, r_error);
+  }
+  return result;
 }
 
 std::optional<TopologyEditResult> stitch_solid(const NurbsGeometry &source,
@@ -1706,8 +1743,14 @@ std::optional<TopologyEditResult> split_solid_components(const NurbsGeometry &so
 {
   constexpr solid::BooleanOperation operations[] = {solid::BooleanOperation::Subtract,
                                                     solid::BooleanOperation::Intersect};
-  return solve_solid_components(
-      source, target, cutter, operations, keep_cutter, r_error, r_failure, false);
+  bool accelerated = false;
+  auto result = solve_solid_components(
+      source, target, cutter, operations, keep_cutter, r_error, r_failure, false, &accelerated);
+  if (!result && accelerated) {
+    result = solve_solid_components(
+        source, target, cutter, operations, keep_cutter, r_error, r_failure, false);
+  }
+  return result;
 }
 
 }  // namespace blender::bke::nurbs

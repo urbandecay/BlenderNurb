@@ -115,6 +115,35 @@ double volume(const Model &m)
 int main()
 {
   {
+    Model source;
+    std::vector<std::vector<Id>> shells;
+    shells.push_back(append(source, box({})));
+    shells.push_back(append(source, box({4, 0, 0})));
+    shells.push_back(append(source, box({.75, 0, -.5})));
+    shells.push_back(append(source, box({-4, 0, 0})));
+    const auto separate = classify_cavity_shell_owners(source, shells, 2);
+    check(separate && separate->size() == shells.size() &&
+              (*separate)[0].index == 0 && (*separate)[1].index == 1 &&
+              (*separate)[2].index == 2 && (*separate)[3].index == 3,
+          "Crossing and separate shells must stay independent of the selected operands");
+
+    Model profile;
+    std::string error;
+    const auto selected = append_rectangle_sketch(profile, .4, {0, 0, .75});
+    const auto input = prepare_profile(profile, selected, &error);
+    check(bool(input), error);
+    auto cavity = extrude(*input, .5, &error);
+    check(bool(cavity), error);
+    for (Face &face : cavity->model.faces) {
+      face.orientation = -face.orientation;
+    }
+    shells.push_back(append(source, std::move(cavity->model)));
+    const auto enclosed = classify_cavity_shell_owners(source, shells, 2, &error);
+    check(enclosed && enclosed->size() == shells.size() && (*enclosed)[4].index == 0 &&
+              (*enclosed)[4].orientation == -1 && (*enclosed)[0].orientation == 1,
+          "A wholly enclosed inward shell must belong to its selected outer shell: " + error);
+  }
+  {
     Model profile_model;
     Selection selected;
     std::string error;

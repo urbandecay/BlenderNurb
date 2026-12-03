@@ -9,6 +9,16 @@
 namespace blender::solid::detail {
 struct PreparedAnalyticRegions;
 
+/** Count the multi-span trim controls that contribute to bounded chart search work. */
+void count_operand_spline_trim_controls(const Face &face, size_t &count);
+
+/** Allocate shared discovery work according to the size of the authored operands. */
+void scale_operand_pair_work(PlanarQuadricBatchOptions &options,
+                             std::array<size_t, 2> face_counts,
+                             std::array<size_t, 2> spline_counts,
+                             size_t trim_controls,
+                             bool has_spline_support);
+
 /** The two results of a closed-body Split use the same authored operands and
  * proof policy. A private retry can have different geometry and always proves
  * its own regions. */

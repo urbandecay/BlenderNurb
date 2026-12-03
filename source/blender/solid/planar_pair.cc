@@ -21,6 +21,8 @@
 #include "spline_sweep.hh"
 #include "straight_trim_crossing.hh"
 
+#include "BLI_threads.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -2677,7 +2679,12 @@ std::vector<std::optional<IndependentSplinePair>> collect_spline_pairs_in_parall
     const std::map<Id, std::set<Id>> *coplanar_edges = nullptr) try
 {
   const size_t count = pairs.size();
-  const size_t workers = std::min<size_t>({4, count, std::thread::hardware_concurrency()});
+  const size_t hardware_threads = std::thread::hardware_concurrency();
+  const int thread_override = BLI_system_num_threads_override_get();
+  const size_t available_threads = thread_override > 0 ?
+                                       std::min(hardware_threads, size_t(thread_override)) :
+                                       hardware_threads;
+  const size_t workers = std::min<size_t>({8, count, available_threads});
   if (count < 4 || workers < 2 || options.max_surface_box_visits / count < 8192) {
     return {};
   }
@@ -2707,12 +2714,20 @@ std::vector<std::optional<IndependentSplinePair>> collect_spline_pairs_in_parall
   if (!lock.owns_lock()) {
     return {};
   }
+  const detail::ScopedParameterCurveProofs source_proofs;
+  const detail::ScopedSourceValidation validated_source(source);
+  if (!validated_source.valid()) {
+    return {};
+  }
+  detail::ParameterCurveProofCache completed_proofs;
+  source_proofs.copy_completed_proofs(completed_proofs);
   std::vector<std::optional<IndependentSplinePair>> results(count);
   std::atomic_size_t next = 0;
   std::atomic_bool failed = false;
   const auto collect = [&]() {
     try {
-      const detail::ScopedParameterCurveProofs parameter_proofs;
+      const detail::ScopedParameterCurveProofs parameter_proofs(completed_proofs);
+      const detail::ScopedSourceValidation validation(source, validated_source);
       const detail::ScopedSplineFaceTrims face_trims(source);
       while (!failed.load(std::memory_order_relaxed)) {
         const size_t index = next.fetch_add(1, std::memory_order_relaxed);
@@ -2794,6 +2809,7 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
   auto key = [&](const auto &pair) { return std::pair{pair.plane_face,curved_face(pair)}; };
   std::set<std::pair<Id, Id>> coplanar;
   std::set<std::pair<Id, Id>> plane_sweeps;
+  std::set<std::pair<Id, Id>> spline_pairs;
   std::set<std::pair<Id, Id>> matching_sweeps;
   if (allow_analytic) {
     for (const auto &pair : ordered) {
@@ -2803,13 +2819,14 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
       if (!first || !second) {
         continue;
       }
-      if (first->kind == SurfaceKind::BSpline && second->kind == SurfaceKind::BSpline &&
-          first->spline->u_count > size_t(first->spline->u_degree + 1))
-      {
-        const auto a = detail::uniform_axis_aligned_spline_sweep(*first);
-        const auto b = detail::uniform_axis_aligned_spline_sweep(*second);
-        if (a && b && detail::have_same_spline_sweep_profile(*first, *a, *second, *b)) {
-          matching_sweeps.insert(key(pair));
+      if (first->kind == SurfaceKind::BSpline && second->kind == SurfaceKind::BSpline) {
+        spline_pairs.insert(key(pair));
+        if (first->spline->u_count > size_t(first->spline->u_degree + 1)) {
+          const auto a = detail::uniform_axis_aligned_spline_sweep(*first);
+          const auto b = detail::uniform_axis_aligned_spline_sweep(*second);
+          if (a && b && detail::have_same_spline_sweep_profile(*first, *a, *second, *b)) {
+            matching_sweeps.insert(key(pair));
+          }
         }
       }
       if (first->kind != SurfaceKind::Plane) {
@@ -2831,14 +2848,16 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
       }
     }
   }
-  // Discover coplanar interfaces first. Plane cuts can establish native
-  // rims for adjoining curves, including caps between identical sweeps.
+  // Discover coplanar interfaces first. Complete the plane/spline pairs
+  // before two spline faces need to reuse their boundary crossings.
   std::sort(ordered.begin(), ordered.end(), [&](const auto &a, const auto &b) {
     const auto left = key(a), right = key(b);
-    return std::tuple{!coplanar.contains(left), matching_sweeps.contains(left), left.first,
-                      !plane_sweeps.contains(left), left.second} <
-           std::tuple{!coplanar.contains(right), matching_sweeps.contains(right), right.first,
-                      !plane_sweeps.contains(right), right.second};
+    return std::tuple{!coplanar.contains(left), spline_pairs.contains(left),
+                      matching_sweeps.contains(left), left.first, !plane_sweeps.contains(left),
+                      left.second} <
+           std::tuple{!coplanar.contains(right), spline_pairs.contains(right),
+                      matching_sweeps.contains(right), right.first, !plane_sweeps.contains(right),
+                      right.second};
   });
   for (size_t i = 0; i < ordered.size(); ++i)
     if (!ordered[i].plane_face || !curved_face(ordered[i]) ||
@@ -3018,12 +3037,14 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
               if (used_parallel_collection && index >= parallel_until &&
                   independent_spline_pair(pair))
               {
-                // These consecutive pairs only read earlier planar cuts.
-                // Finish their discovery before a later plane pair can
-                // add to the cache or establish a new shared rim.
+                // These consecutive pairs only read completed planar cuts.
                 const auto pending = std::span<const Pair>(ordered).subspan(index);
-                const size_t count = std::ranges::find_if_not(pending, independent_spline_pair) -
-                                     pending.begin();
+                // Leave enough of the shared budget per pair for its trim proof.
+                const size_t batch_size = std::clamp(
+                    regular_chart_work / 8192, size_t(4), size_t(24));
+                const auto batch = pending.first(std::min(pending.size(), batch_size));
+                const size_t count = std::ranges::find_if_not(batch, independent_spline_pair) -
+                                     batch.begin();
                 parallel_start = index;
                 parallel_until = index + count;
                 parallel_sections = collect_spline_pairs_in_parallel(
@@ -3087,8 +3108,7 @@ std::optional<IntersectionGraphResult> collect_planar_quadric_graph_batch(
         }();
         if (!spline_pair && !section.events.empty() && !section.cuts.empty()) {
           const std::array key{curved_face(pair), pair.plane_face};
-          plane_cache.pairs.emplace(key,
-                                   detail::SplinePlanePairCache::Entry{pair.charts[1], section});
+          plane_cache.pairs.emplace(key, section);
         }
         mapped.events = std::move(section.events);
         has_spline_events |= !mapped.events.empty();
@@ -3372,7 +3392,8 @@ std::optional<IntersectionGraphResult> build_analytic_graph_batch(
       !options.max_intervals || options.max_intervals > 4096)
     throw std::runtime_error("Invalid analytic graph pair batch or interval budget");
   std::string message;
-  if (!validate_source(source,&message)) throw std::runtime_error(message);
+  const detail::ScopedSourceValidation validation(source, &message);
+  if (!validation.valid()) throw std::runtime_error(message);
   std::vector<PlanarQuadricFacePair> normalized;
   for (const auto &pair : pairs) {
     auto ids = pair.faces; auto charts = pair.charts;

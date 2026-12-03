@@ -60,7 +60,7 @@ Interval product(long double a, long double b)
   if (b == 1) return Interval(a);
   const long double value = a*b;
   if (std::isfinite(value) && std::abs(value) >= exact_product_floor &&
-      std::fma(a,b,-value) == 0 &&
+      detail::exact::fused_product_sum(a, b, -value) == 0 &&
       (value != 0 || a == 0 || b == 0))
   {
     return Interval(value);
@@ -70,13 +70,25 @@ Interval product(long double a, long double b)
 Interval operator*(Interval a, Interval b)
 {
   if (a.zero() || b.zero()) return Interval(0);
-  const std::array<Interval,4> values{product(a.lo,b.lo),product(a.lo,b.hi),
-                                      product(a.hi,b.lo),product(a.hi,b.hi)};
-  Interval result = values[0];
-  for (const auto &v : values) {
-    result.lo = std::min(result.lo,v.lo); result.hi = std::max(result.hi,v.hi);
+  if (a.point() && b.point()) return product(a.lo, b.lo);
+  // On each fixed-sign quadrant only two corner products can be extrema.
+  const auto bounds = [](long double al, long double bl, long double ah, long double bh) {
+    return Interval(product(al, bl).lo, product(ah, bh).hi);
+  };
+  if (a.lo >= 0) {
+    if (b.lo >= 0) return bounds(a.lo, b.lo, a.hi, b.hi);
+    if (b.hi <= 0) return bounds(a.hi, b.lo, a.lo, b.hi);
+    return bounds(a.hi, b.lo, a.hi, b.hi);
   }
-  return result;
+  if (a.hi <= 0) {
+    if (b.lo >= 0) return bounds(a.lo, b.hi, a.hi, b.lo);
+    if (b.hi <= 0) return bounds(a.hi, b.hi, a.lo, b.lo);
+    return bounds(a.lo, b.hi, a.lo, b.lo);
+  }
+  if (b.lo >= 0) return bounds(a.lo, b.hi, a.hi, b.hi);
+  if (b.hi <= 0) return bounds(a.hi, b.lo, a.lo, b.lo);
+  return {std::min(product(a.lo, b.hi).lo, product(a.hi, b.lo).lo),
+          std::max(product(a.lo, b.lo).hi, product(a.hi, b.hi).hi)};
 }
 Interval quotient(long double a, long double b)
 {
@@ -85,7 +97,7 @@ Interval quotient(long double a, long double b)
   if (a == b) return Interval(1);
   const long double value = a/b;
   if (std::isfinite(value) && std::abs(a) >= exact_product_floor &&
-      std::abs(value) >= exact_product_floor && std::fma(-value,b,a) == 0 &&
+      std::abs(value) >= exact_product_floor && detail::exact::fused_product_sum(-value, b, a) == 0 &&
       (value != 0 || a == 0))
   {
     return Interval(value);
@@ -97,13 +109,13 @@ Interval operator/(Interval a, Interval b)
   if (b.lo <= 0 && b.hi >= 0) {
     throw Failure{SplinePlaneStatus::Unresolved,"Spline/plane interval denominator is unresolved"};
   }
-  const std::array<Interval,4> values{quotient(a.lo,b.lo),quotient(a.lo,b.hi),
-                                      quotient(a.hi,b.lo),quotient(a.hi,b.hi)};
-  Interval result = values[0];
-  for (const auto &v : values) {
-    result.lo = std::min(result.lo,v.lo); result.hi = std::max(result.hi,v.hi);
+  if (a.point() && b.point()) return quotient(a.lo, b.lo);
+  if (b.hi < 0) {
+    a = {-a.hi, -a.lo};
+    b = {-b.hi, -b.lo};
   }
-  return result;
+  return {quotient(a.lo, a.lo < 0 ? b.lo : b.hi).lo,
+          quotient(a.hi, a.hi < 0 ? b.hi : b.lo).hi};
 }
 Interval mix(Interval a, Interval b, Interval fraction)
 {

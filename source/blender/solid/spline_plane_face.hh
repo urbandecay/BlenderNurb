@@ -59,11 +59,7 @@ struct SplinePlaneFaceCuts {
 
 /** Complete sections already collected in the current immutable source graph. */
 struct SplinePlanePairCache {
-  struct Entry {
-    SurfaceDomain chart;
-    SplinePlaneFaceCuts section;
-  };
-  std::map<std::array<Id, 2>, Entry> pairs;
+  std::map<std::array<Id, 2>, SplinePlaneFaceCuts> pairs;
 };
 
 /** Retain original border IDs for one shared graph transaction across pairs.

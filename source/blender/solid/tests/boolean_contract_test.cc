@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "SOL_boolean.hh"
 #include "SOL_classify.hh"
+#include "SOL_sheet_split.hh"
 #include "SOL_spline.hh"
 #include "analytic_operand_internal.hh"
 
@@ -899,6 +900,94 @@ static void check_filleted_box_booleans()
   }
 }
 
+static void check_aligned_rounded_solids()
+{
+  Model source = box();
+  Selection edges;
+  edges.mode = 2;
+  for (const Edge &edge : source.edges) {
+    edges.edges.push_back(edge.id);
+  }
+  std::string error;
+  const auto rounded = fillet(source, edges, .25, 3, &error);
+  require(bool(rounded), "Could not build the aligned rounded solid: " + error);
+  source = rounded->model;
+  const auto first = face_ids(source);
+  Affine shift;
+  shift.translation = {0, .625, 0};
+  const auto copy = apply_affine_source(source, std::span(&shift, 1), &error);
+  require(bool(copy), "Could not translate the rounded solid: " + error);
+  const auto second = append(source, *copy);
+  const auto original = encode(source, {});
+  // Integrate the inner box, six slabs, twelve quarter-cylinder strips,
+  // and eight ball octants. The overlap changes only the inner Y length.
+  const auto rounded_volume = [](const double y) {
+    constexpr double x = 1.5, z = 1.5, r = .25;
+    return x * y * z + 2 * r * (x * y + y * z + z * x) + std::numbers::pi * r * r * (x + y + z) +
+           4 * std::numbers::pi * r * r * r / 3;
+  };
+  const double overlap = rounded_volume(1.5 - .625);
+  const double remainder = rounded_volume(1.5) - overlap;
+  const auto check = [&](const BooleanResult &result, double expected, double low, double high) {
+    require(result.succeeded() && !result.model->faces.empty(),
+            "Aligned rounded-solid Boolean failed: " + result.message);
+    require(result.face_sources.size() == result.model->faces.size(),
+            "Aligned rounded-solid Boolean lost source face assignments");
+    const auto payload = encode(*result.model, {});
+    const auto reopened = decode(payload.data(), payload.size(), &error);
+    require(bool(reopened), "Could not reopen the aligned rounded-solid result: " + error);
+    const Model &model = reopened->model;
+    require(validate_source_body(model, model.faces.front().id, &error),
+            "Aligned rounded-solid Boolean opened the shell: " + error);
+    require(std::ranges::any_of(model.surfaces,
+                                [](const Surface &s) { return s.kind == SurfaceKind::Sphere; }) &&
+                std::ranges::any_of(model.surfaces,
+                                    [](const Surface &s) { return s.kind == SurfaceKind::Ruled; }),
+            "Aligned rounded-solid Boolean lost the analytic fillet supports");
+    const auto mesh = tessellate(model, 128, &error, false);
+    require(bool(mesh) && !mesh->positions.empty(),
+            "Aligned rounded-solid display failed: " + error);
+    double measured = 0;
+    for (const auto &polygon : mesh->polygons) {
+      const Vec3 a = mesh->positions[polygon.front()];
+      for (size_t j = 1; j + 1 < polygon.size(); ++j) {
+        measured += dot(a, cross(mesh->positions[polygon[j]], mesh->positions[polygon[j + 1]])) /
+                    6;
+      }
+    }
+    const auto limits = std::ranges::minmax_element(mesh->positions, {}, &Vec3::y);
+    require(std::abs(measured - expected) < .005 && std::abs(limits.min->y - low) < 1e-9 &&
+                std::abs(limits.max->y - high) < 1e-9,
+            "Aligned rounded-solid Boolean kept incorrect material");
+  };
+  check(
+      run(source, first, second, BooleanOperation::Union), rounded_volume(1.5 + .625), -1, 1.625);
+  check(run(source, first, second, BooleanOperation::Subtract), remainder, -1, -.125);
+  check(run(source, second, first, BooleanOperation::Subtract), remainder, .75, 1.625);
+  check(run(source, first, second, BooleanOperation::Intersect), overlap, -.375, 1);
+  const auto split = split_closed_bodies_results(source, first, second);
+  check(split[0], remainder, -1, -.125);
+  check(split[1], overlap, -.375, 1);
+  const auto section = section_surface_components(source, first, second, &error);
+  require(section && section->faces.empty() && !section->edges.empty(),
+          "Aligned rounded-solid Section did not return wire curves: " + error);
+  std::map<Id, int> incidence;
+  std::array<int, 2> station_edges{};
+  for (const Edge &edge : section->edges) {
+    ++incidence[edge.vertices[0]];
+    ++incidence[edge.vertices[1]];
+    const double a = vertex(*section, edge.vertices[0])->position.y;
+    const double b = vertex(*section, edge.vertices[1])->position.y;
+    require(std::abs(a - b) < 1e-12 && (std::abs(a + .125) < 1e-12 || std::abs(a - .75) < 1e-12),
+            "Aligned rounded-solid Section left an overlap boundary");
+    ++station_edges[a > 0];
+  }
+  require(station_edges[0] > 0 && station_edges[1] > 0 &&
+              std::ranges::all_of(incidence, [](const auto &item) { return item.second == 2; }),
+          "Aligned rounded-solid Section left open wire ends");
+  require(encode(source, {}) == original, "Aligned rounded-solid Boolean changed its source");
+}
+
 static void check_ruled_wall_with_distinct_weights()
 {
   auto source = swept_polynomial_profile(CurveKind::RationalQuadratic, false);
@@ -1657,6 +1746,7 @@ int main()
   check_rotated_spline_wall_booleans(.5);
   check_rounded_sweep_isoline();
   check_filleted_box_booleans();
+  check_aligned_rounded_solids();
   check_ruled_wall_with_distinct_weights();
 
   check_transverse_curved_boolean(.9210609948463373, .38941834031369832);

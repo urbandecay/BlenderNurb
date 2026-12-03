@@ -50,7 +50,15 @@ enum class BooleanStatus {
   NumericalUncertainty,
   Failed
 };
-enum class BooleanPath { None, EmptyOperand, Planar, CurvedPlanar, PlanarRegions, AnalyticRegions };
+enum class BooleanPath {
+  None,
+  EmptyOperand,
+  Planar,
+  CurvedPlanar,
+  PlanarRegions,
+  AnalyticRegions,
+  SMLib,
+};
 enum class BooleanStage {
   InputValidation,
   OperandValidation,
@@ -104,6 +112,16 @@ BooleanResult boolean_bodies_result(const Model &source,
                                     std::span<const Id> second,
                                     BooleanOperation operation,
                                     bool preserve_source_faces = false);
+/** Choose the backend at the operator boundary. Automatic may use a compiled
+ * accelerator after native input checks and still requires native output checks. */
+enum class BooleanBackend { Native, Automatic };
+bool has_smlib_boolean();
+BooleanResult boolean_bodies_result(const Model &source,
+                                    std::span<const Id> first,
+                                    std::span<const Id> second,
+                                    BooleanOperation operation,
+                                    bool preserve_source_faces,
+                                    BooleanBackend backend);
 /** Difference and Intersection against the same closed operands in that order.
  * The first result must succeed before the Intersection is attempted. Both
  * pieces receive the same validation as separate Boolean operations. */
@@ -111,6 +129,11 @@ std::array<BooleanResult, 2> split_closed_bodies_results(const Model &source,
                                                          std::span<const Id> first,
                                                          std::span<const Id> second,
                                                          bool preserve_source_faces = false);
+std::array<BooleanResult, 2> split_closed_bodies_results(const Model &source,
+                                                         std::span<const Id> first,
+                                                         std::span<const Id> second,
+                                                         bool preserve_source_faces,
+                                                         BooleanBackend backend);
 struct NativeFaceAssembly {
   Model model;
   /** Connected boundary components by shared edge identity; cavity ownership and

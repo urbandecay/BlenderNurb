@@ -5,6 +5,7 @@
 #include "SOL_edge_partition.hh"
 #include "SOL_surface_search.hh"
 #include "SOL_uv_arrangement.hh"
+#include "exact_predicates.hh"
 #include "regular_surface_cuts.hh"
 #include "spline_chart_boundary.hh"
 #include "spline_plane_face.hh"
@@ -342,12 +343,49 @@ void check_rational_bezier_correspondence()
               checked.max_bound <= tolerance,
           "A rational parameter curve and its exact lift failed the coefficient proof");
 
+  if constexpr (std::numeric_limits<long double>::digits >
+                std::numeric_limits<double>::digits)
+  {
+    constexpr double tight = 1e-15;
+    const auto refined = check_parameter_curve(*spatial, *map, *support, edge, tight);
+    require(refined.status == ParameterCurveStatus::Verified && refined.visited == 1 &&
+                refined.max_bound <= tight,
+            "The interval proof missed a rational lift at a tight tolerance");
+  }
+
   data.poles[1].z = .125;
   const auto changed = bspline_curve(data);
   require(changed &&
               check_parameter_curve(*changed, *map, *support, edge, tolerance).status !=
                   ParameterCurveStatus::Verified,
           "The parameter curve proof missed a changed interior with matching endpoints");
+}
+
+void check_high_degree_bezier_correspondence()
+{
+  const auto support = bspline_surface(
+      {1, 1, {0, 0, 1, 1}, {0, 0, 1, 1}, 2, 2,
+       {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 1}}, {1, 1, 1, 1}});
+  const auto map = bspline_curve({1, {0, 0, 1, 1}, {{0, 0, 0}, {1, 1, 0}}, {1, 1}});
+  // The diagonal lift (t, t, t^2) remains identical after degree elevation.
+  constexpr int degree = 10;
+  RationalBSplineCurve elevated;
+  elevated.degree = degree;
+  elevated.knots.resize(degree + 1, 0);
+  elevated.knots.resize(2 * (degree + 1), 1);
+  for (int i = 0; i <= degree; ++i) {
+    elevated.poles.push_back({double(i) / degree,
+                              double(i) / degree,
+                              double(i * (i - 1)) / (degree * (degree - 1))});
+    elevated.weights.push_back(1);
+  }
+  const auto spatial = bspline_curve(elevated);
+  require(support && map && spatial, "Could not create the degree-elevated correspondence fixture");
+  const Edge edge{0, 0, {}, 0, 1};
+  const auto proof =
+      check_parameter_curve(*spatial, *map, *support, edge, 1e-12, nullptr, nullptr, 1);
+  require(proof.status == ParameterCurveStatus::Verified && proof.visited == 1,
+          "A degree-elevated trim within the residual degree budget required subdivision");
 }
 
 void check_piecewise_bezier_correspondence()
@@ -773,6 +811,26 @@ void check_surface_intersection_patches()
               original_trim, reversed_map, trim_owner, {.499, .501}, root_chart),
           "Trim roots with opposite crossing directions were treated as one junction");
 
+  auto diagonal_support = *flat_spline->spline;
+  diagonal_support.poles = {{-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {1, 0, 0}};
+  const auto diagonal = bspline_surface(diagonal_support);
+  require(bool(diagonal), "Could not create the rotated target chart");
+  const Surface vertical{0, SurfaceKind::Plane, {0, 0, -1}, {0, 0, 2}, {1, 0, 0}};
+  const Curve vertical_map{0, CurveKind::Line, {}, {1, 0, 0}};
+  constexpr double rim_shift = 1e-8;
+  const Curve shifted_trim{0, CurveKind::Line, {rim_shift, rim_shift, -1}, {0, 0, 2}};
+  const SurfacePatch narrow_diagonal{*diagonal,
+                                    {{.5 - rim_shift / 4, .5 - rim_shift / 16},
+                                     {.5 + 5 * rim_shift / 4, .5 + rim_shift / 16}}};
+  require(detail::prove_common_trim_surface_root(
+              shifted_trim, vertical_map, vertical, {.499, .501}, narrow_diagonal),
+          "A shared rim displacement incorrectly widened the perpendicular chart coordinate");
+  SurfacePatch beside_diagonal = narrow_diagonal;
+  beside_diagonal.domain.max[1] = .5 - rim_shift / 32;
+  require(!detail::prove_common_trim_surface_root(
+              shifted_trim, vertical_map, vertical, {.499, .501}, beside_diagonal),
+          "A shared rim crossing was accepted outside its target chart");
+
   Surface first_cylinder{0, SurfaceKind::Cylinder, {}, {1, 0, 0}, {0, 1, 0}};
   first_cylinder.w = {0, 0, 1};
   Surface second_cylinder = first_cylinder;
@@ -829,6 +887,41 @@ void check_surface_intersection_patches()
               mapped_roots->front().chart.min[1] <= 2.0 / 3 &&
               2.0 / 3 <= mapped_roots->front().chart.max[1],
           "Could not isolate a root of the true surface lift along a saved UV trim");
+
+  const Curve affine_trim{0, CurveKind::Line, {0, .5, 0}, {1, 0, 0}};
+  work = 1;
+  const auto clear_trim = bound_mapped_spline_surface_roots(
+      affine_trim, {0, .25}, *lifted_chart, flat_chart, work);
+  require(clear_trim && clear_trim->empty(),
+          "Disjoint affine trim hulls should resolve without tracing roots");
+  work = 4096;
+  const auto crossing_trim = bound_mapped_spline_surface_roots(
+      affine_trim, {0, 1}, *lifted_chart, flat_chart, work);
+  require(crossing_trim && crossing_trim->size() == 1 &&
+              crossing_trim->front().parameter[0] <= .5 &&
+              .5 <= crossing_trim->front().parameter[1],
+          "Checking the affine trim hulls discarded a real transverse root");
+
+  auto weighted_rim = lift;
+  weighted_rim.weights = {1, .5, 1, 1, 2, 1};
+  weighted_rim.poles[2].z = .5;
+  weighted_rim.poles[5].z = 1.25;
+  const auto weighted_rim_surface = bspline_surface(weighted_rim);
+  auto wider_flat = *flat_spline->spline;
+  for (Vec3 &pole : wider_flat.poles) {
+    pole.y = 3 * pole.y - 1;
+  }
+  const auto wider_flat_surface = bspline_surface(wider_flat);
+  require(weighted_rim_surface && wider_flat_surface, "Could not prepare weighted clamped trims");
+  for (const double boundary : {0.0, 1.0}) {
+    const Curve edge_map{0, CurveKind::Line, {0, boundary, 0}, {1, 0, 0}};
+    work = 4096;
+    const auto root = bound_mapped_spline_surface_roots(
+        edge_map, {0, 1}, *weighted_rim_surface, {*wider_flat_surface, {}}, work);
+    require(root && root->size() == 1 && root->front().parameter[0] <= .5 &&
+                .5 <= root->front().parameter[1],
+            "A weighted clamped trim lost its transverse root");
+  }
 
   const auto rim_owner = bspline_surface(
       {1, 1, {0, 0, 1, 2, 2}, {0, 0, 1, 1}, 3, 2,
@@ -1376,13 +1469,107 @@ static void check_spline_boundary_continuation()
           "The continued rational span lost its unique inward intersection");
 }
 
+static void check_swept_quadratic_trim_exclusion()
+{
+  const RationalBSplineSurface sweep{
+      2, 1, {2, 2, 2, 5, 5, 5}, {-1, -1, 3, 3}, 3, 2,
+      {{0, 0, 0}, {1, 0, 0}, {1, 1, 0},
+       {.5, .25, 2}, {1.5, .25, 2}, {1.5, .25 + 1 + 1.0 / 256, 2}},
+      {1, 1, 1, 1, 1, 1}};
+  const auto support = bspline_surface(sweep);
+  require(bool(support), "Could not prepare the swept quadratic fixture");
+  const SurfacePatch target{*support, {{2, -1}, {5, 3}}};
+  const auto segment = [](Vec3 a, Vec3 b) {
+    return bspline_curve({1, {0, 0, 1, 1}, {a, b}, {1, 1}});
+  };
+  const auto clear = segment({.5, .25, 0}, {1, .5, 2});
+  const auto hit = evaluate_spline(sweep, 3.5, 1);
+  require(clear && hit, "Could not prepare the swept trim fixtures");
+  const auto excludes = detail::make_spline_sweep_trim_exclusion(*clear, target, nullptr,
+                                                                nullptr, -1);
+  require(excludes && excludes(0, 1), "Failed to exclude a trim inside the sweep's control hull");
+
+  const Vec3 transverse{.0625, 0, 0};
+  const auto crossing = segment(hit->position - transverse, hit->position + transverse);
+  require(bool(crossing), "Could not create the original trim crossing");
+  const auto intersects = detail::make_spline_sweep_trim_exclusion(*crossing, target, nullptr,
+                                                                  nullptr, -1);
+  require(intersects && !intersects(0, 1), "Sweep drift removed a true trim crossing");
+
+  const Surface plane{0, SurfaceKind::Plane, hit->position, {1, 0, 0}, {0, 1, 0}};
+  const Vec3 displacement{0, 0, .25};
+  const auto displaced = segment(hit->position - transverse + displacement,
+                                  hit->position + transverse + displacement);
+  require(bool(displaced), "Could not create the projected trim crossing");
+  const auto projected = detail::make_spline_sweep_trim_exclusion(*displaced, target, nullptr,
+                                                                 &plane, 2);
+  require(projected && !projected(0, 1), "The exclusion proof lost the crossing on the lifted trim");
+}
+
+static void check_oblique_plane_clearance()
+{
+  const RationalBSplineSurface patch{1, 1, {0, 0, 1, 1}, {0, 0, 1, 1}, 2, 2,
+                                     {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}},
+                                     {1, 1, 1, 1}};
+  const auto separates = [&](double offset) {
+    const Surface plane{0, SurfaceKind::Plane, {offset, 0, 0}, {1, 1, 0}, {1, 0, 1}};
+    size_t boxes = 1, predicates = 32;
+    return detail::certify_spline_plane_clearance(
+        patch, {{0, 0}, {1, 1}}, nullptr, plane, {{0, 1}, {}, nullptr}, boxes, predicates);
+  };
+  require(separates(2) && separates(-2), "Oblique plane did not clear both sides of the patch");
+  require(!separates(1) && !separates(-1), "Oblique plane lost a corner contact");
+}
+
+static void check_reused_trim_interval()
+{
+  const auto support = bspline_surface({1, 1, {0, 0, 1, 1}, {0, 0, 1, 1}, 2, 2,
+                                       {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}},
+                                       {1, 1, 1, 1}});
+  require(bool(support), "Could not prepare the trim proof cache fixture");
+  const Curve spatial{0, CurveKind::Line, {}, {1, 0, .125}};
+  const Curve map{0, CurveKind::Line, {}, {1, 0, 0}};
+  const detail::ScopedParameterCurveProofs proofs;
+  const auto check = [&](double start, double end, double tolerance, size_t work = 8192) {
+    return detail::check_cached_parameter_curve(
+        spatial, map, *support, Edge{0, 0, {}, start, end}, tolerance, nullptr, nullptr, work);
+  };
+  require(check(0, .25, .04).status == ParameterCurveStatus::Verified,
+          "Could not certify the source trim interval");
+  const auto reused = check(.125, .0625, .05, 1);
+  require(reused.status == ParameterCurveStatus::Verified && reused.visited == 0,
+          "A split trim failed to reuse its completed proof");
+  require(check(.125, .0625, .001).status != ParameterCurveStatus::Verified,
+          "A trim proof was reused at an uncertified tolerance");
+  require(check(0, 1, .04).status != ParameterCurveStatus::Verified,
+          "A trim proof was reused beyond its certified interval");
+}
+
 int main()
 {
+  {
+    const long double step = std::ldexp(1.0L, -33);
+    const std::array cases{std::array{1 + step, 1 - step, -1.0L},
+                           std::array{-1 - step, 1 - step, 1.0L},
+                           std::array{3.0L, .25L, -.75L},
+                           std::array{3.0L, .25L, .5L},
+                           std::array{std::numeric_limits<long double>::min(), .5L, 0.0L}};
+    for (const auto &[a, b, c] : cases) {
+      const long double expected = std::fma(a, b, c);
+      const long double actual = detail::exact::fused_product_sum(a, b, c);
+      require(actual == expected && std::signbit(actual) == std::signbit(expected),
+              "Exact product cancellation disagrees with fused arithmetic");
+    }
+  }
+  check_reused_trim_interval();
+  check_oblique_plane_clearance();
+  check_swept_quadratic_trim_exclusion();
   check_spline_boundary_continuation();
   check_simple_uv_curves();
   check_regular_spline_projection();
   check_collapsed_spline_projection();
   check_rational_bezier_correspondence();
+  check_high_degree_bezier_correspondence();
   check_piecewise_bezier_correspondence();
   check_planar_line_map_for_linear_spline();
   check_clamped_planar_spline_map();

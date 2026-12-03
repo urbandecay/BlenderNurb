@@ -887,9 +887,12 @@ bool validate_result(const solid::Model &model,
                      std::string *error,
                      bool native = false)
 {
-  const auto validate_model = native ? solid::validate_source : solid::validate;
   const auto validate_body = native ? solid::validate_source_body : solid::validate_body;
-  if (!validate_model(model, error)) {
+  std::optional<solid::detail::ScopedSourceValidation> verified;
+  if (native) {
+    verified.emplace(model, error);
+  }
+  if (native ? !verified->valid() : !solid::validate(model, error)) {
     return false;
   }
   for (const Component &component : components_for_faces(model)) {
@@ -941,14 +944,16 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
                                                 wmOperator *op,
                                                 std::string *error,
                                                 const bool preserve_source_faces,
-                                                FaceOrigins &face_origins)
+                                                FaceOrigins &face_origins,
+                                                const solid::BooleanBackend backend,
+                                                bool &r_used_smlib)
 {
   // Recover the complete common frame BEFORE extracting or remapping bodies.
   // The whole fold, cutter preservation and unselected geometry stay together.
   if (const auto frame = solid::recover_affine_source(model)) {
     auto local = native_boolean(
         frame->model, components, selected, cutter_index, source_selection, op, error,
-        preserve_source_faces, face_origins);
+        preserve_source_faces, face_origins, backend, r_used_smlib);
     if (!local) return {};
     auto mapped = solid::apply_affine_source(local->model,frame->transforms,error);
     if (!mapped) return {};
@@ -1022,7 +1027,8 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
     for (size_t i = first; i < combined.faces.size(); ++i)
       b_faces.push_back(combined.faces[i].id);
     const auto solve = [&](Operation kind) {
-      return solid::boolean_bodies_result(combined, a_faces, b_faces, kind, preserve_source_faces);
+      return solid::boolean_bodies_result(
+          combined, a_faces, b_faces, kind, preserve_source_faces, backend);
     };
     const auto finish = [&](Operation kind,
                             solid::BooleanResult solved) -> std::optional<Operand> {
@@ -1030,12 +1036,13 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
         solid::Model repaired;
         if (bke::nurbs::rechart_legacy_solid_round_corners(combined, repaired)) {
           auto retry = solid::boolean_bodies_result(
-              repaired, a_faces, b_faces, kind, preserve_source_faces);
+              repaired, a_faces, b_faces, kind, preserve_source_faces, backend);
           if (retry.succeeded()) {
             solved = std::move(retry);
           }
         }
       }
+      r_used_smlib |= solved.diagnostics.path == solid::BooleanPath::SMLib;
       trace_kernel_result(solved, kind, a_faces, b_faces);
       if (!solved.succeeded()) {
         if (!first_failure) {
@@ -1070,7 +1077,7 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
     }
     // The two Split pieces use the same cut graph and material classification.
     auto [outside, inside] = solid::split_closed_bodies_results(
-        combined, a_faces, b_faces, preserve_source_faces);
+        combined, a_faces, b_faces, preserve_source_faces, backend);
     // Retain each piece's ordinary recovery path if the shared solve fails.
     auto result = finish(Operation::Subtract,
                          outside.succeeded() ? std::move(outside) : solve(Operation::Subtract));
@@ -1088,8 +1095,10 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
   const int mode = RNA_enum_get(op->ptr, "operation_mode");
   if (mode == section_mode) {
     const int first = selected[0] == cutter_index ? selected[1] : selected[0];
+    bool accelerated = false;
     const auto wire = solid::section_surface_components(
-        model, components[first].faces, components[cutter_index].faces, error);
+        model, components[first].faces, components[cutter_index].faces, error, backend, accelerated);
+    r_used_smlib |= accelerated;
     if (!wire) {
       return {};
     }
@@ -1156,18 +1165,19 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
       return m.edges.empty() ? std::nullopt : std::optional(box);
     };
     std::unordered_map<int,std::optional<solid::SurfaceBounds>> candidates;
-    if (operation == Operation::Union) {
+    const bool retry = operation == Operation::Union && pending.size() > 1;
+    if (retry) {
       for (int index : pending) {
         candidates.emplace(index, bounds(body(index).model));
       }
     }
-    const bool retry = operation == Operation::Union && pending.size() > 1;
     std::optional<solid::BooleanReplay> first_failure;
     const auto fold = [&](Operand result, std::vector<int> remaining) -> std::optional<Operand> {
-      auto accumulated_bounds = operation == Operation::Union ? bounds(result.model) : std::nullopt;
+      auto accumulated_bounds = retry && remaining.size() > 1 ? bounds(result.model) :
+                                                               std::nullopt;
       while (!remaining.empty()) {
         size_t chosen = 0;
-        if (accumulated_bounds) {
+        if (accumulated_bounds && remaining.size() > 1) {
           const auto score = [&](int index) {
             return boolean_overlap_score(*accumulated_bounds, candidates.at(index));
           };
@@ -1181,7 +1191,7 @@ std::optional<solid::EditResult> native_boolean(const solid::Model &model,
         if (!next) return {};
         result = std::move(*next);
         // Bounds choose the order. Each operand still enters the full solver.
-        if (accumulated_bounds) {
+        if (accumulated_bounds && remaining.size() > 1) {
           const auto &b = candidates.at(index);
           if (!b) accumulated_bounds.reset();
           else extend_boolean_bounds(*accumulated_bounds, *b);
@@ -2013,6 +2023,14 @@ static wmOperatorStatus solid_boolean_exec(bContext *C, wmOperator *op)
   const auto source_frame = boolean_solver == 3 ?
       solid::recover_affine_source(*source.model) : std::nullopt;
   const solid::Model &model = source_frame ? source_frame->model : *source.model;
+  std::optional<solid::detail::ScopedSourceValidation> verified_source;
+  if (boolean_solver == 3) {
+    verified_source.emplace(model, &error);
+    if (!verified_source->valid()) {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+      return OPERATOR_CANCELLED;
+    }
+  }
   if (source_frame && boolean_trace_enabled())
     std::fprintf(stderr,"{\"kind\":\"solid_boolean_source_frame\",\"steps\":%zu}\n",
                  source_frame->transforms.size());
@@ -2022,7 +2040,8 @@ static wmOperatorStatus solid_boolean_exec(bContext *C, wmOperator *op)
       if (!mapped) return false;
       result.model = std::move(*mapped);
     }
-    return session->apply(C, std::move(result), &error, false, nullptr, nullptr, face_origins);
+    return session->apply(
+        C, std::move(result), &error, false, nullptr, nullptr, face_origins, section);
   };
   std::vector<Component> components = components_for_faces(model);
   auto [selected_components, cutter_component] = selected_solid_components(
@@ -2180,22 +2199,38 @@ static wmOperatorStatus solid_boolean_exec(bContext *C, wmOperator *op)
         };
         return linear(f->outer) && std::all_of(f->holes.begin(), f->holes.end(), linear);
       });
-  if (planar_native) {
-    FaceOrigins face_origins;
-    auto result = native_boolean(
-        model, components, selected_components, cutter_component, source.selection, op, &error,
-        preserve_source_faces, face_origins);
-    if (!result) {
-      emit_operator_trace("native_planar", "failed", operator_start, 0.0);
-      BKE_report(
-          op->reports, RPT_ERROR, error.empty() ? "Native Solid Boolean failed" : error.c_str());
-      return OPERATOR_CANCELLED;
+  const auto run_native = [&](const char *path) {
+    bool used_smlib = false;
+    double publication_ms = 0.0;
+    const auto attempt = [&](const solid::BooleanBackend backend) {
+      FaceOrigins face_origins;
+      auto result = native_boolean(model,
+                                   components,
+                                   selected_components,
+                                   cutter_component,
+                                   source.selection,
+                                   op,
+                                   &error,
+                                   preserve_source_faces,
+                                   face_origins,
+                                   backend,
+                                   used_smlib);
+      if (!result) {
+        return false;
+      }
+      const auto publication_start = TraceClock::now();
+      const bool published = publish_native(std::move(*result), &face_origins);
+      publication_ms += elapsed_milliseconds(publication_start);
+      return published;
+    };
+    bool published = attempt(solid::BooleanBackend::Automatic);
+    if (!published && used_smlib) {
+      // A closed result can still fail display preparation. Publication
+      // leaves the source intact on failure, so retry the original operands.
+      error.clear();
+      published = attempt(solid::BooleanBackend::Native);
     }
-    const TraceClock::time_point publication_start = TraceClock::now();
-    const bool published = publish_native(std::move(*result), &face_origins);
-    const double publication_ms = elapsed_milliseconds(publication_start);
-    emit_operator_trace(
-        "native_planar", published ? "success" : "failed", operator_start, publication_ms);
+    emit_operator_trace(path, published ? "success" : "failed", operator_start, publication_ms);
     if (!published) {
       BKE_report(
           op->reports, RPT_ERROR, error.empty() ? "Native Solid Boolean failed" : error.c_str());
@@ -2204,6 +2239,9 @@ static wmOperatorStatus solid_boolean_exec(bContext *C, wmOperator *op)
     BKE_report(op->reports, RPT_INFO,
                section ? "Native Solid Section complete" : "Native Solid Boolean complete");
     return OPERATOR_FINISHED;
+  };
+  if (planar_native) {
+    return run_native("native_planar");
   }
 
   /* The mesh solver choices can keep compatible extrusion supports analytic. */
@@ -2291,29 +2329,7 @@ static wmOperatorStatus solid_boolean_exec(bContext *C, wmOperator *op)
   }
 
   if (boolean_solver == 3) {
-    FaceOrigins face_origins;
-    auto result = native_boolean(
-        model, components, selected_components, cutter_component, source.selection, op, &error,
-        preserve_source_faces, face_origins);
-    if (!result) {
-      emit_operator_trace("native_general", "failed", operator_start, 0.0);
-      BKE_report(
-          op->reports, RPT_ERROR, error.empty() ? "Native Solid Boolean failed" : error.c_str());
-      return OPERATOR_CANCELLED;
-    }
-    const TraceClock::time_point publication_start = TraceClock::now();
-    const bool published = publish_native(std::move(*result), &face_origins);
-    const double publication_ms = elapsed_milliseconds(publication_start);
-    emit_operator_trace(
-        "native_general", published ? "success" : "failed", operator_start, publication_ms);
-    if (!published) {
-      BKE_report(
-          op->reports, RPT_ERROR, error.empty() ? "Native Solid Boolean failed" : error.c_str());
-      return OPERATOR_CANCELLED;
-    }
-    BKE_report(op->reports, RPT_INFO,
-               section ? "Native Solid Section complete" : "Native Solid Boolean complete");
-    return OPERATOR_FINISHED;
+    return run_native("native_general");
   }
 
   const solid::DisplayMesh *display = source.display_samples.get();

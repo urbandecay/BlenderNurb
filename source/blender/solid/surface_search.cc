@@ -15,6 +15,7 @@
 #include <utility>
 
 namespace blender::solid {
+
 namespace {
 using Parameters = std::array<double, 4>;
 
@@ -699,6 +700,68 @@ bool detail::certify_spline_plane_clearance(const RationalBSplineSurface &spline
   if (plane.kind != SurfaceKind::Plane || x < 0 || x > 2 || y < 0 || y > 2 || x == y) {
     return false;
   }
+  std::array<exact::Expansion, 3> normal;
+  exact::Expansion offset{0};
+  const auto prepare_height = [&]() {
+    if (!boxes || trim_work < 8) {
+      return false;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+      --trim_work;
+      const int a = (axis + 1) % 3, b = (axis + 2) % 3;
+      auto coefficient = exact::product_sum({{plane.u[a], plane.v[b]},
+                                             {-plane.u[b], plane.v[a]}});
+      if (!coefficient || !exact::accumulate_scaled(offset, *coefficient, -plane.origin[axis])) {
+        return false;
+      }
+      normal[axis] = std::move(*coefficient);
+    }
+    return true;
+  };
+  const bool has_height = prepare_height();
+  const auto sign_at_extreme = [&](const SurfaceBounds &box, bool upper) -> std::optional<int> {
+    --trim_work;
+    auto value = offset;
+    for (int axis = 0; axis < 3; ++axis) {
+      // A linear height reaches its extremes at the corners chosen by the normal signs.
+      const bool increasing = normal[axis].back() >= 0;
+      const double coordinate = upper == increasing ? box.max[axis] : box.min[axis];
+      if (!exact::accumulate_scaled(value, normal[axis], coordinate)) {
+        return {};
+      }
+    }
+    return (value.back() > 0) - (value.back() < 0);
+  };
+  const auto outside_plane = [&](const SurfaceBounds &box) {
+    if (has_height && trim_work >= 2) {
+      const auto low = sign_at_extreme(box, false);
+      if (low && *low > 0) {
+        return true;
+      }
+      const auto high = sign_at_extreme(box, true);
+      if (low && high) {
+        return *high < 0;
+      }
+    }
+    // Check the original equation if the factored height exceeded exact arithmetic.
+    if (trim_work < 8) {
+      return false;
+    }
+    int side = 0;
+    for (int corner = 0; corner < 8; ++corner) {
+      --trim_work;
+      Curve point;
+      for (int axis = 0; axis < 3; ++axis) {
+        point.origin[axis] = corner & (1 << axis) ? box.max[axis] : box.min[axis];
+      }
+      const int sign = exact::line_plane_sign(plane, point, 0).value_or(0);
+      if (!sign || (side && side != sign)) {
+        return false;
+      }
+      side = sign;
+    }
+    return true;
+  };
   const auto outside_trim = [&](const UVTrimClassifier *region, SurfaceUV low, SurfaceUV high) {
     if (!region || !trim_work) {
       return false;
@@ -712,14 +775,17 @@ bool detail::certify_spline_plane_clearance(const RationalBSplineSurface &spline
     int depth;
   };
   std::vector<Cell> pending{{domain, 0}};
-  while (!pending.empty() && boxes && trim_work >= 8) {
+  while (!pending.empty() && boxes && trim_work >= 2) {
     --boxes;
     const Cell cell = pending.back();
     pending.pop_back();
     if (outside_trim(spline_trim, cell.chart.min, cell.chart.max)) {
       continue;
     }
-    const auto world = bound_surface(spline, cell.chart);
+    auto world = detail::bound_small_bezier_patch_hull(spline, cell.chart);
+    if (!world) {
+      world = bound_surface(spline, cell.chart);
+    }
     if (!world) {
       return false;
     }
@@ -730,21 +796,9 @@ bool detail::certify_spline_plane_clearance(const RationalBSplineSurface &spline
         continue;
       }
     }
-    int side = 0;
-    bool one_side = trim_work >= 8;
-    for (int corner = 0; one_side && corner < 8; ++corner) {
-      --trim_work;
-      Curve point;
-      for (int axis = 0; axis < 3; ++axis) {
-        point.origin[axis] = corner & (1 << axis) ? world->max[axis] : world->min[axis];
-      }
-      const int sign = exact::line_plane_sign(plane, point, 0).value_or(0);
-      one_side = sign && (!side || side == sign);
-      side = sign;
-    }
-    if (one_side || outside_trim(plane_trim.region,
-                                 {world->min[x], world->min[y]},
-                                 {world->max[x], world->max[y]}))
+    if (outside_plane(*world) || outside_trim(plane_trim.region,
+                                              {world->min[x], world->min[y]},
+                                              {world->max[x], world->max[y]}))
     {
       continue;
     }
@@ -796,11 +850,23 @@ static std::optional<std::vector<CurveSurfaceRootBounds>> collect_trim_surface_r
       return {};
     }
   }
+  const auto query_hull = [](const RationalBSplineSurface &data, SurfaceDomain area) {
+    if (const auto restricted = detail::bound_small_bezier_patch_hull(data, area)) {
+      return restricted;
+    }
+    return bound_surface(data, area);
+  };
+  const bool spline_owner = owner && owner->support.kind == SurfaceKind::BSpline &&
+                            owner->support.spline;
+  const bool affine_spline_trim = spline_owner && curve.kind == CurveKind::Line &&
+                                  !owner->continue_boundary_spans &&
+                                  !surface.continue_boundary_spans;
   // The original control hull need not contain the lift in the dropped axis.
-  const auto target_bounds = !projection_plane && spline && target.kind == SurfaceKind::BSpline ?
-                                 bound_surface(*target.spline, surface.domain) : std::nullopt;
+  const auto target_bounds = !projection_plane && (spline || affine_spline_trim) &&
+                                     target.kind == SurfaceKind::BSpline ?
+                                 query_hull(*target.spline, surface.domain) : std::nullopt;
   Model owner_model;
-  if (owner && target_bounds) {
+  if (owner && target_bounds && !spline_owner) {
     owner_model.surfaces.push_back(owner->support);
     auto &support = owner_model.surfaces.back();
     support.id = owner_model.next_id++;
@@ -819,7 +885,7 @@ static std::optional<std::vector<CurveSurfaceRootBounds>> collect_trim_surface_r
     auto found = chart_bounds.find(key);
     constexpr size_t max_cached_chart_bounds = 4096;
     if (found == chart_bounds.end() && chart_bounds.size() < max_cached_chart_bounds) {
-      found = chart_bounds.try_emplace(key, bound_surface(*target.spline, chart)).first;
+      found = chart_bounds.try_emplace(key, query_hull(*target.spline, chart)).first;
     }
     return found != chart_bounds.end() && found->second ? &*found->second : nullptr;
   };
@@ -859,10 +925,7 @@ static std::optional<std::vector<CurveSurfaceRootBounds>> collect_trim_surface_r
     }
     return false;
   };
-  const auto outside_target = [&](double first, double last, const SurfaceDomain &chart, int depth) {
-    if (!target_bounds) {
-      return false;
-    }
+  const auto active_trim_hull = [&](double first, double last) -> std::optional<SurfaceBounds> {
     // Positive weights bound the whole interval by its active poles, even
     // across knots that the derivative proof must examine separately.
     const auto begin = spline->knots.begin() + spline->degree;
@@ -870,7 +933,7 @@ static std::optional<std::vector<CurveSurfaceRootBounds>> collect_trim_surface_r
     const size_t first_span = std::upper_bound(begin, finish, first) - spline->knots.begin() - 1;
     const size_t last_span = std::lower_bound(begin, finish, last) - spline->knots.begin() - 1;
     if (last_span < first_span) {
-      return false;
+      return {};
     }
     SurfaceBounds hull{{INFINITY, INFINITY, INFINITY}, {-INFINITY, -INFINITY, -INFINITY}};
     for (size_t i = first_span - spline->degree; i <= last_span; ++i) {
@@ -880,17 +943,47 @@ static std::optional<std::vector<CurveSurfaceRootBounds>> collect_trim_surface_r
       }
     }
     if (owner) {
-      const auto lifted = bound_surface(
-          owner_model, owner_model.surfaces.front().id,
-          {{hull.min.x, hull.min.y}, {hull.max.x, hull.max.y}});
+      const SurfaceDomain uv{{hull.min.x, hull.min.y}, {hull.max.x, hull.max.y}};
+      const auto lifted = spline_owner ? query_hull(*owner->support.spline, uv) :
+                                        bound_surface(owner_model, owner_model.surfaces.front().id, uv);
       if (!lifted) {
-        return false;
+        return {};
       }
       hull = *lifted;
     }
+    return hull;
+  };
+  std::map<std::array<double, 2>, std::optional<SurfaceBounds>> affine_trim_bounds;
+  const auto affine_trim_hull = [&](double first, double last) -> std::optional<SurfaceBounds> {
+    const std::array parameters{first, last};
+    auto found = affine_trim_bounds.find(parameters);
+    constexpr size_t max_cached_trim_bounds = 4096;
+    if (found == affine_trim_bounds.end() && affine_trim_bounds.size() < max_cached_trim_bounds) {
+      std::optional<SurfaceBounds> mapped;
+      if (const auto uv = bound_curve(curve, first, last)) {
+        // Trim containment was proved before entering the root search. Clipping
+        // the outward interval to the owner chart removes only rounding slack.
+        const SurfaceDomain area{
+            {std::max(uv->min.x, owner->domain.min[0]), std::max(uv->min.y, owner->domain.min[1])},
+            {std::min(uv->max.x, owner->domain.max[0]), std::min(uv->max.y, owner->domain.max[1])}};
+        mapped = query_hull(*owner->support.spline, area);
+      }
+      found = affine_trim_bounds.emplace(parameters, mapped).first;
+    }
+    return found != affine_trim_bounds.end() ? found->second : std::nullopt;
+  };
+  const auto outside_target = [&](double first, double last, const SurfaceDomain &chart, int depth) {
+    if (!target_bounds) {
+      return false;
+    }
+    const auto hull = affine_spline_trim ? affine_trim_hull(first, last) :
+                                          active_trim_hull(first, last);
+    if (!hull) {
+      return false;
+    }
     const auto separated = [&](const SurfaceBounds &bounds) {
       for (int axis = 0; axis < 3; ++axis) {
-        if (hull.max[axis] < bounds.min[axis] || bounds.max[axis] < hull.min[axis]) {
+        if (hull->max[axis] < bounds.min[axis] || bounds.max[axis] < hull->min[axis]) {
           return true;
         }
       }
@@ -909,6 +1002,8 @@ static std::optional<std::vector<CurveSurfaceRootBounds>> collect_trim_surface_r
     const SurfaceBounds *bounds = bounds_for_chart(chart);
     return bounds && separated(*bounds);
   };
+  const auto sweep_excludes = detail::make_spline_sweep_trim_exclusion(
+      curve, surface, owner, projection_plane, dropped_axis);
   const auto chart_corner = [](const RationalBSplineSurface &spline,
                                const std::array<SplineDomain, 2> &dom,
                                SurfaceUV uv) -> std::optional<Vec3> {
@@ -1166,7 +1261,9 @@ static std::optional<std::vector<CurveSurfaceRootBounds>> collect_trim_surface_r
     auto patch = surface;
     patch.domain = cell.box[1];
     const std::array parameters{cell.box[0].min[0], cell.box[0].max[0]};
-    if (outside_curve(parameters, cell.box[1], cell.depth)) {
+    if (outside_curve(parameters, cell.box[1], cell.depth) ||
+        (sweep_excludes && sweep_excludes(parameters[0], parameters[1])))
+    {
       continue;
     }
     const auto bound = projection_plane ?
@@ -1419,29 +1516,21 @@ std::optional<std::vector<CurveSurfaceRootBounds>> detail::bound_quadric_trim_sp
   return collect_trim_surface_roots(map, interval, spline, &patch, work);
 }
 
-SurfaceIntersectionSearch search_surface_intersections(const ParametricSurface &a,
+static SurfaceIntersectionSearch search_intersections(const ParametricSurface &a,
                                                        const ParametricSurface &b,
-                                                       SurfaceSearchOptions o)
+                                                       SurfaceSearchOptions o,
+                                                       bool first_proposal)
 {
   SurfaceIntersectionSearch result;
   if (!valid(o) || !a.evaluate || !b.evaluate)
     return result;
-  result.cover = surface_candidates(
-      a, b, o.parameter_resolution, o.tracing.distance_tolerance, o.max_box_visits);
-  if (result.cover.status == SurfaceCandidateStatus::InvalidInput)
-    return result;
-  if (result.cover.status == SurfaceCandidateStatus::Complete && result.cover.pairs.empty()) {
-    result.status = SurfaceSearchStatus::Separated;
-    return result;
-  }
-  bool limit = result.cover.status == SurfaceCandidateStatus::Limit;
+  bool limit = false;
   result.status = SurfaceSearchStatus::Unresolved;
   std::vector<NormalizedTrace> normalized_traces;
   // Restrict the correction to each cell. A root outside a candidate is not
   // evidence that the candidate itself was searched successfully.
   ParametricSurface local_a = a, local_b = b;
-  for (size_t i = 0; i < result.cover.pairs.size(); ++i) {
-    const auto &candidate = result.cover.pairs[i];
+  const auto search_candidate = [&](const SurfaceCandidate &candidate, size_t i) {
     local_a.domain = candidate.first;
     local_b.domain = candidate.second;
     SurfaceCorrection correction;
@@ -1449,7 +1538,7 @@ SurfaceIntersectionSearch search_surface_intersections(const ParametricSurface &
     for (int attempt = 0; attempt < 9; ++attempt) {
       if (result.corrections == o.max_corrections) {
         result.status = SurfaceSearchStatus::Limit;
-        return result;
+        return false;
       }
       const auto start = trial(candidate, attempt);
       ++result.corrections;
@@ -1459,14 +1548,14 @@ SurfaceIntersectionSearch search_surface_intersections(const ParametricSurface &
         break;
       if (correction.status == SurfaceSolveStatus::InvalidInput) {
         result.status = SurfaceSearchStatus::InvalidInput;
-        return result;
+        return false;
       }
       singular |= correction.status == SurfaceSolveStatus::Singular;
     }
     if (correction.status != SurfaceSolveStatus::Converged || !correction.point) {
       result.unresolved.push_back({i, correction.status, singular});
       result.processed_candidates = i + 1;
-      continue;
+      return true;
     }
     result.processed_candidates = i + 1;
     SurfaceSearchSeed seed{*correction.point, i, {}};
@@ -1481,7 +1570,7 @@ SurfaceIntersectionSearch search_surface_intersections(const ParametricSurface &
     if (association_limit) {
       result.seeds.push_back(std::move(seed));
       result.status = SurfaceSearchStatus::Limit;
-      return result;
+      return false;
     }
     if (!seed.nearby_trace) {
       const size_t remaining = o.max_trace_points - result.trace_points;
@@ -1489,7 +1578,7 @@ SurfaceIntersectionSearch search_surface_intersections(const ParametricSurface &
         // Retain the corrected seed even when tracing it exceeds the work budget.
         result.seeds.push_back(std::move(seed));
         result.status = SurfaceSearchStatus::Limit;
-        return result;
+        return false;
       }
       auto tracing = o.tracing;
       tracing.max_points = std::min(tracing.max_points, remaining);
@@ -1502,17 +1591,53 @@ SurfaceIntersectionSearch search_surface_intersections(const ParametricSurface &
       if (trace.points.size() >= 2 &&
           (trace.end == SurfaceTraceEnd::Boundary || trace.end == SurfaceTraceEnd::Closed))
       {
-        values.reserve(trace.points.size());
-        for (const auto &p : trace.points)
-          values.push_back(normalized(a, b, p));
+        if (!first_proposal) {
+          values.reserve(trace.points.size());
+          for (const auto &p : trace.points) {
+            values.push_back(normalized(a, b, p));
+          }
+        }
         seed.nearby_trace = index;
       }
       if (trace.end == SurfaceTraceEnd::Limit)
         limit = true;
       result.traces.push_back(std::move(trace));
+      if (first_proposal && seed.nearby_trace) {
+        result.seeds.push_back(std::move(seed));
+        result.status = limit ? SurfaceSearchStatus::Limit : SurfaceSearchStatus::Partial;
+        return false;
+      }
       normalized_traces.push_back(std::move(values));
     }
     result.seeds.push_back(std::move(seed));
+    return true;
+  };
+  if (first_proposal) {
+    result.cover = detail::visit_surface_candidates_until(
+        a, b, o.parameter_resolution, o.tracing.distance_tolerance, o.max_box_visits,
+        search_candidate);
+    limit |= result.cover.status == SurfaceCandidateStatus::Limit;
+  }
+  else {
+    result.cover = surface_candidates(
+        a, b, o.parameter_resolution, o.tracing.distance_tolerance, o.max_box_visits);
+    limit = result.cover.status == SurfaceCandidateStatus::Limit;
+    for (size_t i = 0; i < result.cover.pairs.size(); ++i) {
+      if (!search_candidate(result.cover.pairs[i], i)) {
+        break;
+      }
+    }
+  }
+  if (result.cover.status == SurfaceCandidateStatus::InvalidInput) {
+    result.status = SurfaceSearchStatus::InvalidInput;
+    return result;
+  }
+  if (result.cover.status == SurfaceCandidateStatus::Complete && result.cover.pairs.empty()) {
+    result.status = SurfaceSearchStatus::Separated;
+    return result;
+  }
+  if (result.status != SurfaceSearchStatus::Unresolved) {
+    return result;
   }
   // Even if every candidate yielded a root, additional branches in a cell have
   // NOT been excluded. This status can never stand in for a complete Boolean solve.
@@ -1520,6 +1645,20 @@ SurfaceIntersectionSearch search_surface_intersections(const ParametricSurface &
                   result.seeds.empty() ? SurfaceSearchStatus::Unresolved :
                                          SurfaceSearchStatus::Partial;
   return result;
+}
+
+SurfaceIntersectionSearch search_surface_intersections(const ParametricSurface &a,
+                                                        const ParametricSurface &b,
+                                                        SurfaceSearchOptions options)
+{
+  return search_intersections(a, b, options, false);
+}
+
+SurfaceIntersectionSearch detail::find_surface_intersection_proposal(const ParametricSurface &a,
+                                                                     const ParametricSurface &b,
+                                                                     SurfaceSearchOptions options)
+{
+  return search_intersections(a, b, options, true);
 }
 
 }  // namespace blender::solid

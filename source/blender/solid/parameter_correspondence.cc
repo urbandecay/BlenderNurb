@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -27,6 +28,10 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#  include <xmmintrin.h>
+#endif
 
 namespace blender::solid {
 namespace {
@@ -292,19 +297,32 @@ long double bound_taylor_residual(const P &center, const P &range, long double r
 
 using HomogeneousJet = std::array<J, 4>;
 
+J spline_blend_weight(const std::vector<double> &knots,
+                      size_t span,
+                      int degree,
+                      const J &parameter,
+                      int level,
+                      int index)
+{
+  const size_t first = span - size_t(degree) + size_t(index);
+  J denominator;
+  denominator.c[0] = I(knots[first + size_t(degree - level) + 1]) - I(knots[first]);
+  return quotient(parameter - J(knots[first]), denominator);
+}
+
 HomogeneousJet de_boor_jet(std::span<HomogeneousJet> values,
                            const std::vector<double> &knots,
                            size_t span,
                            int degree,
                            const J &parameter,
-                           bool center_differences = false)
+                           bool center_differences = false,
+                           std::span<const J> weights = {})
 {
+  size_t weight_index = 0;
   for (int r = 1; r <= degree; ++r) {
     for (int j = degree; j >= r; --j) {
-      const size_t index = span - size_t(degree) + size_t(j);
-      J denominator;
-      denominator.c[0] = I(knots[index + size_t(degree - r) + 1]) - I(knots[index]);
-      const J alpha = quotient(parameter - J(knots[index]), denominator);
+      const J alpha = weights.empty() ? spline_blend_weight(knots, span, degree, parameter, r, j) :
+                                       weights[weight_index++];
       if (!center_differences) {
         const J complement = J(1) - alpha;
         for (int axis = 0; axis < 4; ++axis) {
@@ -402,6 +420,29 @@ P spline_surface_jet(const RationalBSplineSurface &s,
   const size_t u_span = span(s.u_knots, s.u_count, s.u_degree, u.c[0]);
   const size_t v_span = span(s.v_knots, s.v_count, s.v_degree, v.c[0]);
   const size_t first = (v_span - s.v_degree) * s.u_count + u_span - s.u_degree;
+  const auto fixed_clamped_index = [](const J &coordinate,
+                                      const std::vector<double> &knots,
+                                      size_t count,
+                                      int degree) -> std::optional<int> {
+    const long double value = coordinate.c[0].lo;
+    if (value != coordinate.c[0].hi ||
+        !((value == knots[degree] && value == knots.front()) ||
+          (value == knots[count] && value == knots.back())))
+    {
+      return std::nullopt;
+    }
+    // A constant clamped coordinate selects one original control row or column.
+    for (int i = 1; i <= coordinate.derivative_order; ++i) {
+      if (!zero(coordinate.c[i])) {
+        return std::nullopt;
+      }
+    }
+    return value == knots[degree] ? 0 : degree;
+  };
+  const auto fixed_u = fixed_clamped_index(u, s.u_knots, s.u_count, s.u_degree);
+  const auto fixed_v = fixed_clamped_index(v, s.v_knots, s.v_count, s.v_degree);
+  const bool fixed_coordinate = fixed_u || fixed_v;
+  const int derivative_order = std::min(u.derivative_order, v.derivative_order);
   double min_weight = infinity, max_weight = 0;
   for (int j = 0; j <= s.v_degree; ++j) {
     for (int i = 0; i <= s.u_degree; ++i) {
@@ -415,9 +456,32 @@ P spline_surface_jet(const RationalBSplineSurface &s,
   // relative to an active pole so the intervals do not widen with translation.
   const bool local = center_rational_origin && !polynomial;
   const Vec3 reference = local ? s.poles[first] : Vec3{};
-  std::vector<HomogeneousJet> row(s.u_degree + 1), rows(s.v_degree + 1);
-  for (int j = 0; j <= s.v_degree; ++j) {
-    for (int i = 0; i <= s.u_degree; ++i) {
+  std::array<HomogeneousJet, 4> inline_row, inline_rows;
+  std::vector<HomogeneousJet> wide_row, wide_rows;
+  const auto storage = [](std::span<HomogeneousJet> inline_storage,
+                          std::vector<HomogeneousJet> &wide_storage,
+                          size_t count) -> std::span<HomogeneousJet> {
+    if (count <= inline_storage.size()) {
+      return inline_storage.first(count);
+    }
+    wide_storage.resize(count);
+    return wide_storage;
+  };
+  auto row = storage(inline_row, wide_row, s.u_degree + 1);
+  auto rows = storage(inline_rows, wide_rows, s.v_degree + 1);
+  // Every row uses the same U knot blends for this interval.
+  std::array<J, 6> u_weights;
+  size_t u_weight_count = 0;
+  if (!fixed_u && s.u_degree <= 3) {
+    for (int level = 1; level <= s.u_degree; ++level) {
+      for (int i = s.u_degree; i >= level; --i) {
+        u_weights[u_weight_count++] = spline_blend_weight(
+            s.u_knots, u_span, s.u_degree, u, level, i);
+      }
+    }
+  }
+  for (int j = fixed_v.value_or(0); j <= fixed_v.value_or(s.v_degree); ++j) {
+    for (int i = fixed_u.value_or(0); i <= fixed_u.value_or(s.u_degree); ++i) {
       const size_t index = first + j * s.u_count + i;
       const I weight = s.weights[index] == max_weight ? I(1) :
                                                         divide(I(s.weights[index]), I(max_weight));
@@ -427,6 +491,11 @@ P spline_surface_jet(const RationalBSplineSurface &s,
       // Control coefficients are constants. Only knot interpolation creates
       // derivatives, so compute each weighted pole as a scalar interval.
       HomogeneousJet control;
+      if (fixed_coordinate) {
+        for (J &coefficient : control) {
+          coefficient.derivative_order = derivative_order;
+        }
+      }
       control[3].c[0] = weight;
       for (int axis = 0; axis < 3; ++axis) {
         const I pole(s.poles[index][axis]);
@@ -434,9 +503,14 @@ P spline_surface_jet(const RationalBSplineSurface &s,
       }
       row[i] = control;
     }
-    rows[j] = de_boor_jet(row, s.u_knots, u_span, s.u_degree, u, center_differences || local);
+    rows[j] = fixed_u ?
+                  row[*fixed_u] :
+                  de_boor_jet(row, s.u_knots, u_span, s.u_degree, u,
+                              center_differences || local, std::span(u_weights).first(u_weight_count));
   }
-  auto value = de_boor_jet(rows, s.v_knots, v_span, s.v_degree, v, center_differences || local);
+  auto value = fixed_v ? rows[*fixed_v] :
+                         de_boor_jet(rows, s.v_knots, v_span, s.v_degree, v,
+                                     center_differences || local);
   if (polynomial) {
     return {value[0], value[1], value[2]};
   }
@@ -581,8 +655,7 @@ I affine_uv_bounds(double origin, double slope, long double low, long double hig
     std::swap(low, high);
   }
   auto endpoint = [&](long double parameter, int outward_direction) {
-    const long double rounded = std::fma((long double)slope, (long double)parameter,
-                                        (long double)origin);
+    const long double rounded = detail::exact::fused_product_sum(slope, parameter, origin);
     if (!std::isfinite(rounded)) {
       throw Unresolved{};
     }
@@ -1574,6 +1647,7 @@ SurfacePatchIntersection bound_surface_patch(const std::array<SurfacePatch, 2> &
                                          (first_kind == SurfaceKind::Cone ||
                                           second_kind == SurfaceKind::Cone));
   try {
+    std::optional<PatchField> stored_trim_center;
     const auto jet = [&](int side, int derivative) {
       const auto &patch = patches[side];
       std::optional<SplineJetKey> key;
@@ -1648,17 +1722,24 @@ SurfacePatchIntersection bound_surface_patch(const std::array<SurfacePatch, 2> &
         original = {std::min(original.lo, lifted.lo), std::max(original.hi, lifted.hi)};
       }
       PatchField field;
+      if (original && derivative < 0) {
+        stored_trim_center.emplace();
+      }
       for (int j = 0; j < 3; ++j) {
         const int order = derivative < 0 ? 0 : 1;
         I v = value[j].c[order];
         if (original) {
-          // Values and derivatives of every linear interpolation stay in
-          // the interval hull. One contraction therefore covers the family.
           const I spatial = (*original)[j].c[order];
           if (!std::isfinite(spatial.lo) || !std::isfinite(spatial.hi) || spatial.lo > spatial.hi) {
             throw Unresolved{};
           }
-          v = {std::min(v.lo, spatial.lo), std::max(v.hi, spatial.hi)};
+          if (derivative < 0) {
+            (*stored_trim_center)[j] = spatial;
+          }
+          else {
+            // Derivatives of every interpolation stay in this hull.
+            v = {std::min(v.lo, spatial.lo), std::max(v.hi, spatial.hi)};
+          }
         }
         if (!std::isfinite(v.lo) || !std::isfinite(v.hi) || v.lo > v.hi) {
           throw Unresolved{};
@@ -1672,6 +1753,12 @@ SurfacePatchIntersection bound_surface_patch(const std::array<SurfacePatch, 2> &
     };
     const PatchField a = jet(0, -1), b = jet(1, -1);
     const PatchField residual{a[0] + b[0], a[1] + b[1], a[2] + b[2]};
+    std::optional<PatchField> stored_trim_residual;
+    if (stored_trim_center) {
+      stored_trim_residual = PatchField{(*stored_trim_center)[0] + b[0],
+                                       (*stored_trim_center)[1] + b[1],
+                                       (*stored_trim_center)[2] + b[2]};
+    }
     const auto partial = [&](int coordinate) {
       // For a fixed-coordinate root, this column has zero displacement and
       // is excluded from the correction matrix. Arc fitting can still use it.
@@ -1680,6 +1767,10 @@ SurfacePatchIntersection bound_surface_patch(const std::array<SurfacePatch, 2> &
     const std::array derivatives{partial(0), partial(1), partial(2), partial(3)};
     for (int row = 0; row < 3; ++row) {
       I field = residual[row];
+      if (stored_trim_residual) {
+        const I stored = (*stored_trim_residual)[row];
+        field = {std::min(field.lo, stored.lo), std::max(field.hi, stored.hi)};
+      }
       for (int k = 0; k < 4; ++k) {
         field = field + derivatives[k][row] * displacements[k];
       }
@@ -1723,9 +1814,19 @@ SurfacePatchIntersection bound_surface_patch(const std::array<SurfacePatch, 2> &
       for (int row = 0; row < 3; ++row) {
         const int output = dependent[row];
         const Vec3 inverse = rows[row] / determinant;
-        I image, free_rate, contraction;
+        const auto correction = [&](const PatchField &value) {
+          return I(0) - I(inverse[0]) * value[0] - I(inverse[1]) * value[1] -
+                 I(inverse[2]) * value[2];
+        };
+        I image = correction(residual);
+        if (stored_trim_residual) {
+          // One interpolation weight applies to the whole displacement vector.
+          // Transform both endpoints before enclosing all their interpolations.
+          const I stored = correction(*stored_trim_residual);
+          image = {std::min(image.lo, stored.lo), std::max(image.hi, stored.hi)};
+        }
+        I free_rate, contraction;
         for (int j = 0; j < 3; ++j) {
-          image = image - I(inverse[j]) * residual[j];
           free_rate = free_rate - I(inverse[j]) * derivatives[free][j];
         }
         image = image + free_rate * displacements[free];
@@ -2117,7 +2218,10 @@ I projected_uv_derivative(const Curve &map, double lo, double hi, Vec3 axis)
   return I(axis.x) * p[0].c[1] + I(axis.y) * p[1].c[1];
 }
 
-bool single_clamped_span(const std::vector<double> &knots, size_t count, int degree);
+bool single_clamped_span(const std::vector<double> &knots,
+                         size_t count,
+                         int degree,
+                         int max_degree = 8);
 
 /** Opposing control hulls certify both open arcs using the same native endpoint. */
 bool bezier_endpoint_cones_separate(const Curve &a, const Edge &ea, double t,
@@ -3994,9 +4098,12 @@ bool prove_projection_cells(BezierProjectionCell begin,
   return true;
 }
 
-bool single_clamped_span(const std::vector<double> &knots, size_t count, int degree)
+bool single_clamped_span(const std::vector<double> &knots,
+                         size_t count,
+                         int degree,
+                         int max_degree)
 {
-  if (degree < 1 || degree > 8 || count != size_t(degree + 1) || knots.size() != 2 * count) {
+  if (degree < 1 || degree > max_degree || count != size_t(degree + 1) || knots.size() != 2 * count) {
     return false;
   }
   return std::all_of(knots.begin(),
@@ -4493,7 +4600,135 @@ constexpr auto binomial_coefficients = [] {
   }
   return result;
 }();
+struct Binary64Interval {
+  double lo = 0, hi = 0;
+  Binary64Interval() = default;
+  Binary64Interval(double value) : lo(value), hi(value) {}
+  Binary64Interval(double lower, double upper) : lo(lower), hi(upper) {}
+};
+
+bool binary64_enclosure_available()
+{
+#if (defined(__x86_64__) || defined(_M_X64)) && FLT_EVAL_METHOD == 0 && !defined(__FAST_MATH__)
+  // The bit step assumes gradual underflow. Keep the existing proof when
+  // the thread is configured to flush results or operands to zero.
+  constexpr unsigned flush_to_zero = 1u << 15;
+  constexpr unsigned denormals_are_zero = 1u << 6;
+  return std::numeric_limits<double>::is_iec559 && std::numeric_limits<double>::digits == 53 &&
+         (_mm_getcsr() & (flush_to_zero | denormals_are_zero)) == 0;
+#else
+  return false;
+#endif
+}
+
+double step_bernstein_endpoint(double value, bool up)
+{
+  // The caller uses a finite value. In IEEE binary64, adjacent finite
+  // values of one sign have adjacent encodings in magnitude order.
+  constexpr uint64_t sign = uint64_t(1) << 63;
+  if (value == 0) {
+    return std::bit_cast<double>(up ? uint64_t(1) : sign | 1);
+  }
+  uint64_t bits = std::bit_cast<uint64_t>(value);
+  bits = up == (value > 0) ? bits + 1 : bits - 1;
+  return std::bit_cast<double>(bits);
+}
+
+long double step_bernstein_endpoint(long double value, bool up)
+{
+  return outward_step(value, up);
+}
+
+Binary64Interval round_bernstein_interval(double a, double b)
+{
+  constexpr double max = std::numeric_limits<double>::max();
+  if (!(-max < a && a <= b && b < max)) {
+    throw Unresolved{};
+  }
+  return {step_bernstein_endpoint(a, false), step_bernstein_endpoint(b, true)};
+}
+
+I round_bernstein_interval(long double a, long double b)
+{
+  return outward(a, b);
+}
+
+bool zero(Binary64Interval a)
+{
+  return a.lo == 0 && a.hi == 0;
+}
+
+Binary64Interval operator+(Binary64Interval a, Binary64Interval b)
+{
+  if (zero(a)) {
+    return b;
+  }
+  if (zero(b)) {
+    return a;
+  }
+  return round_bernstein_interval(a.lo + b.lo, a.hi + b.hi);
+}
+
+Binary64Interval operator-(Binary64Interval a, Binary64Interval b)
+{
+  if (zero(b)) {
+    return a;
+  }
+  if (zero(a)) {
+    return {-b.hi, -b.lo};
+  }
+  if (a.lo == a.hi && a.lo == b.lo && b.lo == b.hi) {
+    return {};
+  }
+  return round_bernstein_interval(a.lo - b.hi, a.hi - b.lo);
+}
+
+Binary64Interval operator*(Binary64Interval a, Binary64Interval b)
+{
+  if (zero(a) || zero(b)) {
+    return {};
+  }
+  if (a.lo == 1 && a.hi == 1) {
+    return b;
+  }
+  if (b.lo == 1 && b.hi == 1) {
+    return a;
+  }
+  if (a.lo >= 0 && b.lo >= 0) {
+    return round_bernstein_interval(a.lo * b.lo, a.hi * b.hi);
+  }
+  const auto bounds = std::minmax({a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi});
+  return round_bernstein_interval(bounds.first, bounds.second);
+}
+
+Binary64Interval divide(Binary64Interval a, Binary64Interval b)
+{
+  if (b.lo <= 0 && b.hi >= 0) {
+    throw Unresolved{};
+  }
+  if (zero(a) || (b.lo == 1 && b.hi == 1)) {
+    return a;
+  }
+  return a * round_bernstein_interval(1 / b.hi, 1 / b.lo);
+}
+
+double magnitude(Binary64Interval a)
+{
+  return std::max(std::abs(a.lo), std::abs(a.hi));
+}
+
 using BernsteinPolynomial = std::vector<I>;
+
+// Binomial coefficients are exact positive integers. Scaling and division
+// preserve endpoint order, so round only the two actual extrema.
+template<typename Bounds>
+Bounds scale_bernstein_coefficient(Bounds coefficient, int factor)
+{
+  if (factor == 1 || zero(coefficient)) {
+    return coefficient;
+  }
+  return round_bernstein_interval(coefficient.lo * factor, coefficient.hi * factor);
+}
 
 BernsteinPolynomial bernstein_product(const BernsteinPolynomial &a,
                                      const BernsteinPolynomial &b)
@@ -4505,59 +4740,97 @@ BernsteinPolynomial bernstein_product(const BernsteinPolynomial &a,
   BernsteinPolynomial result(m + n + 1);
   for (size_t i = 0; i <= m; ++i) {
     for (size_t j = 0; j <= n; ++j) {
-      result[i + j] = result[i + j] +
-          a[i] * b[j] * I(binomial_coefficients[m][i] * binomial_coefficients[n][j]);
+      const int factor = binomial_coefficients[m][i] * binomial_coefficients[n][j];
+      result[i + j] = result[i + j] + scale_bernstein_coefficient(a[i] * b[j], factor);
     }
   }
   for (size_t i = 0; i <= m + n; ++i) {
-    result[i] = divide(result[i], I(binomial_coefficients[m + n][i]));
+    const int divisor = binomial_coefficients[m + n][i];
+    if (divisor != 1 && !zero(result[i])) {
+      result[i] = outward(result[i].lo / divisor, result[i].hi / divisor);
+    }
   }
   return result;
 }
 
-std::vector<BernsteinPolynomial> compose_bernstein_basis(
-    const BernsteinPolynomial &lower, const BernsteinPolynomial &upper, int degree)
+// Store coefficient i scaled by C(degree, i). Products then need only
+// an interval convolution, with no intermediate normalization.
+template<typename Bounds> void scale_bernstein_coordinates(std::vector<Bounds> &values)
 {
-  std::vector<BernsteinPolynomial> basis(degree + 1);
-  std::vector<BernsteinPolynomial> powers(degree + 1, {I(1)});
-  for (int i = 1; i <= degree; ++i) {
-    powers[i] = bernstein_product(powers[i - 1], upper);
+  const auto &factors = binomial_coefficients[values.size() - 1];
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = scale_bernstein_coefficient(values[i], factors[i]);
   }
-  BernsteinPolynomial complement{I(1)};
+}
+
+template<bool Scaled, typename Bounds>
+std::vector<Bounds> multiply_bernstein_coordinates(const std::vector<Bounds> &a,
+                                                   const std::vector<Bounds> &b)
+{
+  if constexpr (!Scaled) {
+    return bernstein_product(a, b);
+  }
+  else {
+    std::vector<Bounds> result(a.size() + b.size() - 1);
+    for (size_t i = 0; i < a.size(); ++i) {
+      for (size_t j = 0; j < b.size(); ++j) {
+        result[i + j] = result[i + j] + a[i] * b[j];
+      }
+    }
+    return result;
+  }
+}
+
+template<bool Scaled, typename Bounds>
+std::vector<std::vector<Bounds>> compose_bernstein_basis(const std::vector<Bounds> &lower,
+                                                         const std::vector<Bounds> &upper,
+                                                         int degree)
+{
+  std::vector<std::vector<Bounds>> basis(degree + 1);
+  std::vector<std::vector<Bounds>> powers(degree + 1, {Bounds(1)});
+  for (int i = 1; i <= degree; ++i) {
+    powers[i] = multiply_bernstein_coordinates<Scaled>(powers[i - 1], upper);
+  }
+  std::vector<Bounds> complement{Bounds(1)};
   for (int i = degree; i >= 0; --i) {
-    basis[i] = bernstein_product(powers[i], complement);
-    const I scale(binomial_coefficients[degree][i]);
-    for (I &value : basis[i]) {
-      value = value * scale;
+    basis[i] = multiply_bernstein_coordinates<Scaled>(powers[i], complement);
+    const int scale = binomial_coefficients[degree][i];
+    for (Bounds &value : basis[i]) {
+      value = scale_bernstein_coefficient(value, scale);
     }
     if (i > 0) {
-      complement = bernstein_product(complement, lower);
+      complement = multiply_bernstein_coordinates<Scaled>(complement, lower);
     }
   }
   return basis;
 }
 
-std::optional<std::array<std::vector<BernsteinPolynomial>, 2>> clamped_bezier_map_basis(
+template<bool Scaled = false, typename Bounds = I>
+std::optional<std::array<std::vector<std::vector<Bounds>>, 2>> clamped_bezier_map_basis(
     const RationalBSplineCurve &map, const RationalBSplineSurface &spline)
 {
   // Compose the surface with the parameter curve in homogeneous coordinates.
   // For a normalized UV coordinate R/W, its two Bernstein factors are R and
   // W - R. Their common denominator cancels when forming the rational lift.
-  std::array<std::vector<BernsteinPolynomial>, 2> basis;
+  std::array<std::vector<std::vector<Bounds>>, 2> basis;
   for (int axis = 0; axis < 2; ++axis) {
     const auto &knots = axis == 0 ? spline.u_knots : spline.v_knots;
-    BernsteinPolynomial lower(map.poles.size()), upper(map.poles.size());
-    const I width = I(knots.back()) - I(knots.front());
+    std::vector<Bounds> lower(map.poles.size()), upper(map.poles.size());
+    const Bounds width = Bounds(knots.back()) - Bounds(knots.front());
     for (size_t i = 0; i < map.poles.size(); ++i) {
       const double p = map.poles[i][axis];
       if (p < knots.front() || p > knots.back()) {
         return {};
       }
-      lower[i] = divide(I(knots.back()) - I(p), width) * I(map.weights[i]);
-      upper[i] = divide(I(p) - I(knots.front()), width) * I(map.weights[i]);
+      lower[i] = divide(Bounds(knots.back()) - Bounds(p), width) * Bounds(map.weights[i]);
+      upper[i] = divide(Bounds(p) - Bounds(knots.front()), width) * Bounds(map.weights[i]);
+    }
+    if constexpr (Scaled) {
+      scale_bernstein_coordinates(lower);
+      scale_bernstein_coordinates(upper);
     }
     const int axis_degree = axis == 0 ? spline.u_degree : spline.v_degree;
-    basis[axis] = compose_bernstein_basis(lower, upper, axis_degree);
+    basis[axis] = compose_bernstein_basis<Scaled>(lower, upper, axis_degree);
   }
   return basis;
 }
@@ -4911,6 +5184,86 @@ std::optional<std::vector<CurveSurfaceRootBounds>> bound_piecewise_bezier_trim_p
   return result;
 }
 
+/* An affine chart map along a clamped boundary selects one row or column of the
+ * control net. Compare the weighted Bézier curves directly over that interval. */
+std::optional<double> bound_bezier_boundary_correspondence(const Curve &curve,
+                                                         const Curve &uv,
+                                                         const RationalBSplineSurface &surface,
+                                                         const Edge &edge,
+                                                         const double tolerance)
+{
+  const bool line = curve.kind == CurveKind::Line;
+  if ((!line && curve.kind != CurveKind::RationalQuadratic) || uv.kind != CurveKind::Line ||
+      !single_clamped_span(surface.u_knots, surface.u_count, surface.u_degree) ||
+      !single_clamped_span(surface.v_knots, surface.v_count, surface.v_degree))
+  {
+    return {};
+  }
+  const int varying = uv.u.x != 0 ? 0 : 1;
+  const int fixed = 1 - varying;
+  const double sense = uv.u[varying];
+  if (uv.origin[varying] != 0 || uv.u[fixed] != 0 || std::abs(sense) != 1) {
+    return {};
+  }
+  const auto &knots = varying == 0 ? surface.u_knots : surface.v_knots;
+  const auto &fixed_knots = varying == 0 ? surface.v_knots : surface.u_knots;
+  const bool upper = uv.origin[fixed] == fixed_knots.back();
+  if (!upper && uv.origin[fixed] != fixed_knots.front()) {
+    return {};
+  }
+  const double first = sense * knots.front(), last = sense * knots.back();
+  const double start = std::min(first, last), end = std::max(first, last);
+  const int count = varying == 0 ? surface.u_count : surface.v_count;
+  if (count != (line ? 2 : 3) || std::min(edge.start, edge.end) < start ||
+      std::max(edge.start, edge.end) > end || (!line && (start != 0 || end != 1)))
+  {
+    return {};
+  }
+
+  std::array<BernsteinPolynomial, 3> spatial, boundary;
+  BernsteinPolynomial spatial_weights(count), boundary_weights(count);
+  const std::array<Vec3, 3> poles{curve.origin, curve.u, curve.v};
+  for (int i = 0; i < count; ++i) {
+    const size_t j = sense > 0 ? i : count - 1 - i;
+    const size_t index = varying == 0 ?
+                             (upper ? (surface.v_count - 1) * surface.u_count : 0) + j :
+                             j * surface.u_count + (upper ? surface.u_count - 1 : 0);
+    spatial_weights[i] = I(line ? 1 : curve.w[i]);
+    boundary_weights[i] = I(surface.weights[index]);
+    for (int axis = 0; axis < 3; ++axis) {
+      const I source = line ? I(curve.u[axis]) * I(i == 0 ? start : end) :
+                              I(poles[i][axis]) - I(curve.origin[axis]);
+      const I target = I(surface.poles[index][axis]) - I(curve.origin[axis]);
+      spatial[axis].push_back(source * spatial_weights[i]);
+      boundary[axis].push_back(target * boundary_weights[i]);
+    }
+  }
+  const auto min_weight = [](const BernsteinPolynomial &weights) {
+    return std::ranges::min_element(weights, {}, &I::lo)->lo;
+  };
+  const I denominator = I(min_weight(spatial_weights)) * I(min_weight(boundary_weights));
+  if (denominator.lo <= 0) {
+    return {};
+  }
+  I square_bound;
+  for (int axis = 0; axis < 3; ++axis) {
+    const auto a = bernstein_product(spatial[axis], boundary_weights);
+    const auto b = bernstein_product(boundary[axis], spatial_weights);
+    long double maximum = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      maximum = std::max(maximum, magnitude(a[i] - b[i]));
+    }
+    const I component = divide(I(maximum), I(denominator.lo));
+    square_bound = square_bound + component * component;
+  }
+  const long double bound = std::nextafter(std::sqrt(square_bound.hi), infinity);
+  if (!(bound <= tolerance)) {
+    return {};
+  }
+  const double rounded = double(bound);
+  return rounded < bound ? std::nextafter(rounded, tolerance) : rounded;
+}
+
 std::optional<double> bound_clamped_bezier_correspondence(const Curve &c,
                                                          const Curve &uv,
                                                          const Surface &support,
@@ -4924,11 +5277,15 @@ std::optional<double> bound_clamped_bezier_correspondence(const Curve &c,
   }
   const auto &curve = *c.spline, &map = *uv.spline;
   const auto &spline = *support.spline;
-  if (!single_clamped_span(curve.knots, curve.poles.size(), curve.degree) ||
-      !single_clamped_span(map.knots, map.poles.size(), map.degree) ||
-      !single_clamped_span(spline.u_knots, spline.u_count, spline.u_degree) ||
-      !single_clamped_span(spline.v_knots, spline.v_count, spline.v_degree) ||
-      !validate_spline(curve))
+  // The residual degree budget below bounds every convolution. A high-degree
+  // spatial carrier does not require subdivision when all inputs are Bézier spans.
+  const auto is_bezier = [](const std::vector<double> &knots, size_t count, int degree) {
+    return single_clamped_span(knots, count, degree, int(max_product_degree));
+  };
+  if (!is_bezier(curve.knots, curve.poles.size(), curve.degree) ||
+      !is_bezier(map.knots, map.poles.size(), map.degree) ||
+      !is_bezier(spline.u_knots, spline.u_count, spline.u_degree) ||
+      !is_bezier(spline.v_knots, spline.v_count, spline.v_degree) || !validate_spline(curve))
   {
     return {};
   }
@@ -4946,96 +5303,140 @@ std::optional<double> bound_clamped_bezier_correspondence(const Curve &c,
    * Restrict homogeneous polynomials with outward interval arithmetic so a rounded cut never
    * depends on storing newly rounded Cartesian poles. */
   const bool restrict_curve = curve_start != map_start || curve_end != map_end;
-  std::array<I, 2> span{I(0), I(1)};
-  if (restrict_curve) {
-    const I width = I(curve_end) - I(curve_start);
-    span = {divide(I(map_start) - I(curve_start), width),
-            divide(I(map_end) - I(curve_start), width)};
-    for (I &t : span) {
-      t.lo = std::max(0.L, t.lo);
-      t.hi = std::min(1.L, t.hi);
-    }
-  }
-  const auto restrict_span = [&](BernsteinPolynomial controls) {
-    if (!restrict_curve) {
-      return controls;
-    }
-    BernsteinPolynomial restricted(controls.size());
-    const size_t n = controls.size() - 1;
-    for (size_t corner = 0; corner <= n; ++corner) {
-      auto work = controls;
-      for (size_t step = 0; step < n; ++step) {
-        const I t = span[step >= n - corner];
-        for (size_t i = 0; i < n - step; ++i) {
-          work[i] = (I(1) - t) * work[i] + t * work[i + 1];
-        }
-      }
-      restricted[corner] = work.front();
-    }
-    return restricted;
-  };
-  const auto basis = clamped_bezier_map_basis(map, spline);
-  if (!basis) {
-    return {};
-  }
-  const Vec3 origin = curve.poles.front();
-  std::array<BernsteinPolynomial, 4> lifted;
-  for (auto &poly : lifted) {
-    poly.resize(degree + 1);
-  }
-  for (size_t v = 0; v < spline.v_count; ++v) {
-    for (size_t u = 0; u < spline.u_count; ++u) {
-      const size_t i = v * spline.u_count + u;
-      const BernsteinPolynomial blend = bernstein_product((*basis)[0][u], (*basis)[1][v]);
-      for (size_t j = 0; j < blend.size(); ++j) {
-        const I weight = blend[j] * I(spline.weights[i]);
-        lifted[3][j] = lifted[3][j] + weight;
-        for (int k = 0; k < 3; ++k) {
-          lifted[k][j] = lifted[k][j] + weight * (I(spline.poles[i][k]) - I(origin[k]));
-        }
+  const auto enclose = [&]<bool Scaled, typename Bounds = I>() -> std::optional<double> {
+    using Scalar = decltype(Bounds{}.lo);
+    std::array<Bounds, 2> span{Bounds(0), Bounds(1)};
+    if (restrict_curve) {
+      const Bounds width = Bounds(curve_end) - Bounds(curve_start);
+      span = {divide(Bounds(map_start) - Bounds(curve_start), width),
+              divide(Bounds(map_end) - Bounds(curve_start), width)};
+      for (Bounds &t : span) {
+        t.lo = std::max(Scalar(0), t.lo);
+        t.hi = std::min(Scalar(1), t.hi);
       }
     }
-  }
-  BernsteinPolynomial weight(curve.poles.size());
-  for (size_t i = 0; i < weight.size(); ++i) {
-    weight[i] = I(curve.weights[i]);
-  }
-  const BernsteinPolynomial spatial_weight_in_map_span = restrict_span(weight);
-  // The spatial/surface denominators are positive convex blends of their
-  // weights. The homogeneous lift also contains the UV weight polynomial
-  // to the sum of the two surface degrees.
-  const I min_map(*std::min_element(map.weights.begin(), map.weights.end()));
-  I denominator(*std::min_element(spline.weights.begin(), spline.weights.end()));
-  denominator = denominator * I(*std::min_element(curve.weights.begin(), curve.weights.end()));
-  for (int i = 0; i < spline.u_degree + spline.v_degree; ++i) {
-    denominator = denominator * min_map;
-  }
-  if (denominator.lo <= 0) {
-    return {};
-  }
-  I square_bound;
-  for (int axis = 0; axis < 3; ++axis) {
-    BernsteinPolynomial spatial(weight.size());
+    const auto restrict_span = [&](std::vector<Bounds> controls) {
+      if (!restrict_curve) {
+        return controls;
+      }
+      std::vector<Bounds> restricted(controls.size());
+      const size_t n = controls.size() - 1;
+      for (size_t corner = 0; corner <= n; ++corner) {
+        auto work = controls;
+        for (size_t step = 0; step < n; ++step) {
+          const Bounds t = span[step >= n - corner];
+          for (size_t i = 0; i < n - step; ++i) {
+            work[i] = (Bounds(1) - t) * work[i] + t * work[i + 1];
+          }
+        }
+        restricted[corner] = work.front();
+      }
+      return restricted;
+    };
+    const auto basis = clamped_bezier_map_basis<Scaled, Bounds>(map, spline);
+    if (!basis) {
+      return {};
+    }
+    const Vec3 origin = curve.poles.front();
+    std::array<std::vector<Bounds>, 4> lifted;
+    for (auto &poly : lifted) {
+      poly.resize(degree + 1);
+    }
+    for (size_t v = 0; v < spline.v_count; ++v) {
+      for (size_t u = 0; u < spline.u_count; ++u) {
+        const size_t i = v * spline.u_count + u;
+        const std::vector<Bounds> blend = multiply_bernstein_coordinates<Scaled>((*basis)[0][u],
+                                                                                 (*basis)[1][v]);
+        for (size_t j = 0; j < blend.size(); ++j) {
+          const Bounds weight = blend[j] * Bounds(spline.weights[i]);
+          lifted[3][j] = lifted[3][j] + weight;
+          for (int k = 0; k < 3; ++k) {
+            lifted[k][j] = lifted[k][j] +
+                           weight * (Bounds(spline.poles[i][k]) - Bounds(origin[k]));
+          }
+        }
+      }
+    }
+    std::vector<Bounds> weight(curve.poles.size());
     for (size_t i = 0; i < weight.size(); ++i) {
-      spatial[i] = weight[i] * (I(curve.poles[i][axis]) - I(origin[axis]));
+      weight[i] = Bounds(curve.weights[i]);
     }
-    const auto a = bernstein_product(lifted[axis], spatial_weight_in_map_span);
-    const auto b = bernstein_product(restrict_span(std::move(spatial)), lifted[3]);
-    long double maximum = 0;
-    // Cross-multiply the rational functions and enclose the residual with
-    // the Bernstein control hull over the entire edge interval.
-    for (size_t i = 0; i < a.size(); ++i) {
-      maximum = std::max(maximum, magnitude(a[i] - b[i]));
+    std::vector<Bounds> spatial_weight_in_map_span = restrict_span(weight);
+    if constexpr (Scaled) {
+      scale_bernstein_coordinates(spatial_weight_in_map_span);
     }
-    const I component = divide(I(maximum), I(denominator.lo));
-    square_bound = square_bound + component * component;
+    // The spatial/surface denominators are positive convex blends of their
+    // weights. The homogeneous lift also contains the UV weight polynomial
+    // to the sum of the two surface degrees.
+    const Bounds min_map(*std::min_element(map.weights.begin(), map.weights.end()));
+    Bounds denominator(*std::min_element(spline.weights.begin(), spline.weights.end()));
+    denominator = denominator *
+                  Bounds(*std::min_element(curve.weights.begin(), curve.weights.end()));
+    for (int i = 0; i < spline.u_degree + spline.v_degree; ++i) {
+      denominator = denominator * min_map;
+    }
+    if (denominator.lo <= 0) {
+      return {};
+    }
+    Bounds square_bound;
+    for (int axis = 0; axis < 3; ++axis) {
+      std::vector<Bounds> spatial(weight.size());
+      for (size_t i = 0; i < weight.size(); ++i) {
+        spatial[i] = weight[i] * (Bounds(curve.poles[i][axis]) - Bounds(origin[axis]));
+      }
+      const auto a = multiply_bernstein_coordinates<Scaled>(lifted[axis],
+                                                            spatial_weight_in_map_span);
+      spatial = restrict_span(std::move(spatial));
+      if constexpr (Scaled) {
+        scale_bernstein_coordinates(spatial);
+      }
+      const auto b = multiply_bernstein_coordinates<Scaled>(spatial, lifted[3]);
+      Scalar maximum = 0;
+      // Cross-multiply the rational functions and enclose the residual with
+      // the Bernstein control hull over the entire edge interval.
+      for (size_t i = 0; i < a.size(); ++i) {
+        Scalar term = magnitude(a[i] - b[i]);
+        if constexpr (Scaled) {
+          const int divisor = binomial_coefficients[a.size() - 1][i];
+          if (divisor != 1 && term != 0) {
+            term = step_bernstein_endpoint(term / divisor, true);
+          }
+        }
+        maximum = std::max(maximum, term);
+      }
+      const Bounds component = divide(Bounds(maximum), Bounds(denominator.lo));
+      square_bound = square_bound + component * component;
+    }
+    const long double bound = std::nextafter(std::sqrt((long double)square_bound.hi), infinity);
+    if (!(bound <= tolerance)) {
+      return {};
+    }
+    const double rounded = double(bound);
+    return rounded < bound ? std::nextafter(rounded, tolerance) : rounded;
+  };
+  // Sub-ULP tolerances across the carrier would generally need a second proof.
+  const Vec3 extent = curve.poles.back() - curve.poles.front();
+  const double span = std::max({std::abs(extent.x), std::abs(extent.y), std::abs(extent.z)});
+  if (tolerance >= span * std::numeric_limits<double>::epsilon() && binary64_enclosure_available())
+  {
+    try {
+      if (const auto bound = enclose.operator()<true, Binary64Interval>()) {
+        return bound;
+      }
+    }
+    catch (const Unresolved &) {
+      // Use the long-double enclosure when the double range is insufficient.
+    }
   }
-  const long double bound = std::nextafter(std::sqrt(square_bound.hi), infinity);
-  if (!(bound <= tolerance)) {
-    return {};
+  try {
+    if (const auto bound = enclose.operator()<true>()) {
+      return bound;
+    }
   }
-  const double rounded = double(bound);
-  return rounded < bound ? std::nextafter(rounded, tolerance) : rounded;
+  catch (const Unresolved &) {
+    // Try the ordinary coefficient bounds if scaling exhausts the numeric range.
+  }
+  return enclose.operator()<false>();
 }
 /** Bound each complete Bézier span intersected by the active trim. Bounding
  * the containing span also certifies its trimmed portion without rounding
@@ -5246,6 +5647,12 @@ ParameterCurveCheck check_parameter_curve(const Curve &c, const Curve &uv,
     if (!s.spline || s.spline->u_degree > 32 || s.spline->v_degree > 32 ||
         !validate_spline(*s.spline))
       return result;
+    if (const auto bound = bound_bezier_boundary_correspondence(c, uv, *s.spline, e, tolerance)) {
+      result.status = ParameterCurveStatus::Verified;
+      result.max_bound = *bound;
+      result.visited = 1;
+      return result;
+    }
     const size_t u = s.spline->u_degree, v = s.spline->v_degree;
     // Bound total tensor interpolation effort as degrees and span counts grow.
     const size_t updates = (v + 1) * u * (u + 1) / 2 + v * (v + 1) / 2;
@@ -5476,8 +5883,15 @@ struct detail::ScopedParameterCurveProofs::Cache {
                                                 const Curve &parameter,
                                                 const Surface &surface,
                                                 const Edge &edge,
-                                                double tolerance)
+                                                double tolerance,
+                                                bool allow_covering_proof = false)
   {
+    if (!(tolerance > 0) || !std::isfinite(tolerance) || !std::isfinite(edge.start) ||
+        !std::isfinite(edge.end) || edge.start == edge.end)
+    {
+      return nullptr;
+    }
+    const auto [low, high] = std::minmax(edge.start, edge.end);
     const auto same_curve = [](const Curve &a, const Curve &b) {
       return a.kind == b.kind && a.spline == b.spline && a.origin == b.origin && a.u == b.u &&
              a.v == b.v && a.w == b.w;
@@ -5485,9 +5899,17 @@ struct detail::ScopedParameterCurveProofs::Cache {
     // Analytic coefficients and edge intervals can change even when native IDs survive.
     const auto found = std::find_if(verified.begin(), verified.end(), [&](const auto &proof) {
       const Surface &saved = proof.surface;
-      return proof.start == edge.start && proof.end == edge.end &&
-             proof.tolerance == tolerance && saved.kind == surface.kind &&
-             saved.spline == surface.spline && saved.origin == surface.origin &&
+      if (saved.kind != surface.kind || saved.spline != surface.spline) {
+        return false;
+      }
+      // Writers require the same interval before replacing or tightening a bound.
+      const bool covers = allow_covering_proof ?
+                              std::min(proof.start, proof.end) <= low &&
+                                  high <= std::max(proof.start, proof.end) &&
+                                  std::min(proof.tolerance, proof.bound) <= tolerance :
+                              proof.start == edge.start && proof.end == edge.end &&
+                                  proof.tolerance == tolerance;
+      return covers && saved.origin == surface.origin &&
              saved.u == surface.u && saved.v == surface.v && saved.w == surface.w &&
              same_curve(proof.spatial, spatial) && same_curve(proof.parameter, parameter);
     });
@@ -5516,6 +5938,21 @@ detail::ScopedParameterCurveProofs::ScopedParameterCurveProofs(ParameterCurvePro
     current_ = owned_.get();
     spline_jet_cache = &owned_->jets;
   }
+}
+
+detail::ScopedParameterCurveProofs::ScopedParameterCurveProofs(
+    const ParameterCurveProofCache &completed)
+    : ScopedParameterCurveProofs()
+{
+  if (owned_) {
+    owned_->verified = completed.storage_->verified;
+  }
+}
+
+void detail::ScopedParameterCurveProofs::copy_completed_proofs(
+    ParameterCurveProofCache &destination) const
+{
+  destination.storage_->verified = current_->verified;
 }
 
 detail::ScopedParameterCurveProofs::~ScopedParameterCurveProofs()
@@ -5692,8 +6129,8 @@ void detail::ScopedParameterCurveProofs::reuse_translated_spline_trims(
 
 void detail::ScopedParameterCurveProofs::enable_parallel_spline_validation()
 {
-  if (owned_ && BLI_task_scheduler_num_threads() > 1) {
-    owned_->parallel_validation = true;
+  if (current_ && BLI_task_scheduler_num_threads() > 1) {
+    current_->parallel_validation = true;
   }
 }
 
@@ -5739,7 +6176,7 @@ void detail::precheck_source_spline_trims(const Model &model)
         const Edge *edge = edges.at(use.edge);
         const Curve *spatial = curves.at(edge->curve);
         const Curve *parameter = &*use.parameter_curve;
-        if (!cache->find(*spatial, *parameter, *support, *edge, use.parameter_tolerance)) {
+        if (!cache->find(*spatial, *parameter, *support, *edge, use.parameter_tolerance, true)) {
           checks.push_back({spatial, parameter, support, edge, use.parameter_tolerance, {}});
         }
       }
@@ -5794,33 +6231,48 @@ bool detail::verify_source_parameter_curve(const Curve &spatial,
                                            const Curve *other_profile,
                                            double *r_bound)
 {
+  const auto proof = check_cached_parameter_curve(
+      spatial, parameter, surface, edge, tolerance, profile, other_profile, 8192);
+  if (proof.status != ParameterCurveStatus::Verified) {
+    return false;
+  }
+  if (r_bound) {
+    *r_bound = proof.max_bound;
+  }
+  return true;
+}
+
+ParameterCurveCheck detail::check_cached_parameter_curve(const Curve &spatial,
+                                                         const Curve &parameter,
+                                                         const Surface &surface,
+                                                         const Edge &edge,
+                                                         double tolerance,
+                                                         const Curve *profile,
+                                                         const Curve *other_profile,
+                                                         size_t max_visits)
+{
   auto *cache = ScopedParameterCurveProofs::current_;
-  const bool use_cache = cache && !profile && !other_profile &&
+  const bool use_cache = cache && max_visits && max_visits <= 1048576 && !profile && !other_profile &&
                          (surface.kind == SurfaceKind::Cylinder ||
                           surface.kind == SurfaceKind::Sphere ||
                           surface.kind == SurfaceKind::BSpline);
   if (use_cache) {
-    if (const auto *proof = cache->find(spatial, parameter, surface, edge, tolerance)) {
-      if (r_bound) {
-        *r_bound = proof->bound;
-      }
-      return true;
+    if (const auto *proof = cache->find(spatial, parameter, surface, edge, tolerance, true)) {
+      return {ParameterCurveStatus::Verified, 0, proof->bound};
     }
   }
-  const auto proof = check_parameter_curve(
-      spatial, parameter, surface, edge, tolerance, profile, other_profile);
+  auto proof = check_parameter_curve(
+      spatial, parameter, surface, edge, tolerance, profile, other_profile, max_visits);
   if (proof.status != ParameterCurveStatus::Verified) {
-    return false;
+    return proof;
   }
-  const double upper = std::nextafter(proof.max_bound, std::numeric_limits<double>::infinity());
-  if (r_bound) {
-    *r_bound = upper;
-  }
+  proof.max_bound = std::nextafter(proof.max_bound, std::numeric_limits<double>::infinity());
   // Detailed operands can have more than 512 distinct authored edge uses.
   // Keep their completed proofs available throughout cut discovery and assembly.
   if (use_cache && cache->verified.size() < cache->max_proofs) {
-    cache->verified.push_back({spatial, parameter, surface, edge.start, edge.end, tolerance, upper});
+    cache->verified.push_back(
+        {spatial, parameter, surface, edge.start, edge.end, tolerance, proof.max_bound});
   }
-  return true;
+  return proof;
 }
 }  // namespace blender::solid

@@ -7,6 +7,7 @@
 #include "boolean_selection_internal.hh"
 #include "exact_predicates.hh"
 #include "id_index.hh"
+#include "planar_projection.hh"
 #include "regular_surface_cuts.hh"
 #include "spline_plane_face.hh"
 
@@ -175,6 +176,67 @@ bool detail::plane_misses_chart(const Surface &plane,
   return true;
 }
 
+void detail::count_operand_spline_trim_controls(const Face &face, size_t &count)
+{
+  constexpr size_t limit = 8192;
+  const auto count_loop = [&](const std::vector<Coedge> &loop) {
+    for (const Coedge &use : loop) {
+      if (count >= limit) {
+        break;
+      }
+      if (use.parameter_curve && use.parameter_curve->spline) {
+        const auto &map = *use.parameter_curve->spline;
+        if (map.poles.size() > size_t(map.degree + 1)) {
+          count += std::min(map.poles.size(), limit - count);
+        }
+      }
+    }
+  };
+  count_loop(face.outer);
+  for (const auto &hole : face.holes) {
+    count_loop(hole);
+  }
+}
+
+void detail::scale_operand_pair_work(PlanarQuadricBatchOptions &options,
+                                     const std::array<size_t, 2> face_counts,
+                                     const std::array<size_t, 2> spline_counts,
+                                     const size_t trim_controls,
+                                     const bool has_spline_support)
+{
+  /* Discovery applies its own hard face and face-pair limits. Bound the multiplication even
+   * when an oversized input will be rejected there. */
+  constexpr size_t max_faces = 4096;
+  options.max_pairs = std::max(options.max_pairs,
+                               std::min(face_counts[0], max_faces) *
+                                   std::min(face_counts[1], max_faces));
+  const size_t face_count = std::min(face_counts[0], max_faces) +
+                            std::min(face_counts[1], max_faces);
+  options.max_surface_box_visits = std::max(
+      options.max_surface_box_visits, std::min(face_count, size_t(256)) * 1024);
+  const bool spline_pair = spline_counts[0] && spline_counts[1];
+  const bool has_fitted_trims = spline_pair && trim_controls > 0;
+  if (spline_pair) {
+    const size_t curved_count = std::min(spline_counts[0] + spline_counts[1], size_t(64));
+    const size_t base = curved_count * 8192;
+    /* A re-cut must verify the crossings on both sides of the fitted boundaries. */
+    const size_t allowance = has_fitted_trims ?
+                                 std::min(size_t(1000000),
+                                          2 * base + std::min(trim_controls, size_t(8192)) * 128) :
+                                 base;
+    options.max_surface_box_visits = std::max(options.max_surface_box_visits, allowance);
+  }
+  if (has_spline_support) {
+    const size_t junction_visits_per_face = (has_fitted_trims ? 24 : 10) * 1024;
+    options.discovery.max_junction_visits = std::max(
+        options.discovery.max_junction_visits,
+        std::min(face_count, size_t(256)) * junction_visits_per_face);
+    options.max_map_segments = std::max(
+        options.max_map_segments,
+        std::min(face_count, PlanarQuadricBatchOptions::max_total_map_segments / 64) * 64);
+  }
+}
+
 std::optional<IntersectionGraphResult> build_analytic_operand_graph(
     const Model &source,std::span<const AnalyticFaceRegion> first,
     std::span<const AnalyticFaceRegion> second,PlanarQuadricBatchOptions options,std::string *error) try
@@ -187,7 +249,8 @@ std::optional<IntersectionGraphResult> build_analytic_operand_graph(
       !(options.discovery.tolerance.distance > 0) || !std::isfinite(options.discovery.tolerance.distance))
     throw std::runtime_error("Invalid analytic operand graph groups, pair budget or distance policy");
   std::string message;
-  if (!validate_source(source,&message)) throw std::runtime_error(message);
+  const detail::ScopedSourceValidation validation(source, &message);
+  if (!validation.valid()) throw std::runtime_error(message);
   std::set<Id> unique;
   std::map<Id, SurfaceDomain> pointed;
   std::array<bool,2> curved{};
@@ -227,6 +290,7 @@ std::optional<IntersectionGraphResult> build_analytic_operand_graph(
     double padding;
     std::optional<ParametricSurface> support;
   };
+  size_t cached_chart_boxes = 0;
   std::map<Id, CurvedCover> curved_covers;
   const auto expand_box = [](SurfaceBounds box, double padding) -> std::optional<SurfaceBounds> {
     for (int axis = 0; axis < 3; ++axis) {
@@ -364,10 +428,23 @@ std::optional<IntersectionGraphResult> build_analytic_operand_graph(
         throw std::runtime_error("Cannot prepare curved operand separation chart: " + message);
       }
       auto bound = std::move(chart->bounds);
-      chart->bounds = [bound = std::move(bound), padding = cover.padding, expand_box](
-                          SurfaceDomain domain) -> std::optional<SurfaceBounds> {
+      using ChartBoxes = std::map<std::array<double, 4>, std::optional<SurfaceBounds>>;
+      chart->bounds = [bound = std::move(bound), padding = cover.padding, expand_box,
+                       boxes = ChartBoxes{}, &cached_chart_boxes](SurfaceDomain domain) mutable {
+        // Pair subdivision often revisits the same chart rectangles on this face.
+        const std::array key{domain.min[0], domain.min[1], domain.max[0], domain.max[1]};
+        const auto found = boxes.find(key);
+        if (found != boxes.end()) {
+          return found->second;
+        }
         const auto box = bound(domain);
-        return box ? expand_box(*box, padding) : std::nullopt;
+        const auto padded = box ? expand_box(*box, padding) : std::nullopt;
+        constexpr size_t max_cached_chart_boxes = 32768;
+        if (cached_chart_boxes < max_cached_chart_boxes) {
+          boxes.emplace(key, padded);
+          ++cached_chart_boxes;
+        }
+        return padded;
       };
       cover.support = std::move(chart);
     }
@@ -375,6 +452,7 @@ std::optional<IntersectionGraphResult> build_analytic_operand_graph(
   };
   size_t remaining_box_visits = options.max_surface_box_visits;
   size_t axial_clearance_work = remaining_box_visits / 8;
+  size_t plane_clearance_work = std::min(remaining_box_visits / 16, size_t(32768));
   std::vector<AnalyticFacePair> pairs;
   for (const auto &a : first) for (const auto &b : second) {
     if (!bounds.empty()) {
@@ -408,10 +486,36 @@ std::optional<IntersectionGraphResult> build_analytic_operand_graph(
         }
         continue;
       }
+      const bool first_planar = sa.kind == SurfaceKind::Plane;
+      const bool plane_spline = (first_planar && sb.kind == SurfaceKind::BSpline) ||
+                                (sb.kind == SurfaceKind::Plane && sa.kind == SurfaceKind::BSpline);
+      if (plane_spline && plane_clearance_work && remaining_box_visits) {
+        const Surface &plane = first_planar ? sa : sb;
+        const Surface &spline = first_planar ? sb : sa;
+        const auto projection = detail::planar_projection(plane);
+        if (projection) {
+          const auto [horizontal, vertical] = *projection;
+          const auto &plane_box = first_planar ? x : y;
+          const SurfaceDomain rectangle{{plane_box.min[horizontal], plane_box.min[vertical]},
+                                        {plane_box.max[horizontal], plane_box.max[vertical]}};
+          // Try the exact plane and the finite face's cover before collecting
+          // boundary roots. A loose enclosure leaves the pair for discovery.
+          const size_t allowance = std::min({plane_clearance_work, remaining_box_visits, size_t(96)});
+          size_t boxes = allowance, predicates = 8 * allowance;
+          const auto &chart = curved_covers.at(first_planar ? b.face : a.face).domain;
+          const bool clear = detail::certify_spline_plane_clearance(
+              *spline.spline, chart, nullptr, plane,
+              {{horizontal, vertical}, rectangle, nullptr}, boxes, predicates);
+          plane_clearance_work -= allowance - boxes;
+          remaining_box_visits -= allowance - boxes;
+          if (clear) {
+            continue;
+          }
+        }
+      }
       if ((sa.kind == SurfaceKind::Plane && sb.kind == SurfaceKind::Cylinder) ||
           (sb.kind == SurfaceKind::Plane && sa.kind == SurfaceKind::Cylinder))
       {
-        const bool first_planar = sa.kind == SurfaceKind::Plane;
         const Surface &plane = first_planar ? sa : sb;
         const Surface &cylinder = first_planar ? sb : sa;
         const Curve axis{0, CurveKind::Line, plane.origin, cylinder.w};

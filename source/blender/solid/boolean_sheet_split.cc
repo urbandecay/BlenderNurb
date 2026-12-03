@@ -6,9 +6,14 @@
 #include "SOL_parameter_curves.hh"
 #include "affine_source_internal.hh"
 #include "analytic_operand_internal.hh"
+#include "boolean_rounded_box.hh"
 #include "regular_surface_cuts.hh"
 #include "sheet_groups.hh"
+#ifdef WITH_SOLID_SMLIB
+#  include "boolean_smlib.hh"
+#endif
 
+#include <algorithm>
 #include <iterator>
 #include <limits>
 
@@ -121,10 +126,36 @@ std::optional<AnalyticCutFaceRegions> partition_sheet_faces(const SheetOperands 
   if (stage) {
     *stage = SheetSplitStage::Discovery;
   }
-  std::string discovery_error;
-  auto graph = build_analytic_operand_graph(
-      operands.model, operands.target, operands.cutter, {}, &discovery_error);
   std::array<std::span<const AnalyticFaceRegion>, 2> groups{operands.target, operands.cutter};
+  PlanarQuadricBatchOptions policy;
+  bool used_parallel = false;
+  if (operation == SheetOperation::Section) {
+    const IdIndex<Face> faces(operands.model.faces);
+    const IdIndex<Surface> surfaces(operands.model.surfaces);
+    std::array<size_t, 2> spline_counts{};
+    size_t trim_controls = 0;
+    for (int side = 0; side < 2; ++side) {
+      for (const AnalyticFaceRegion &region : groups[side]) {
+        const Face &boundary = *faces.at(region.face);
+        if (surfaces.at(boundary.surface)->kind == SurfaceKind::BSpline) {
+          ++spline_counts[side];
+          count_operand_spline_trim_controls(boundary, trim_controls);
+        }
+      }
+    }
+    scale_operand_pair_work(policy,
+                            {groups[0].size(), groups[1].size()},
+                            spline_counts,
+                            trim_controls,
+                            spline_counts[0] || spline_counts[1]);
+    policy.used_parallel_spline_pairs = &used_parallel;
+  }
+  std::string discovery_error;
+  const auto discover = [&]() {
+    return build_analytic_operand_graph(
+        operands.model, groups[0], groups[1], policy, &discovery_error);
+  };
+  auto graph = discover();
   std::array<std::vector<AnalyticFaceRegion>, 2> wider_groups;
   if (!graph) {
     bool widened = false;
@@ -147,8 +178,7 @@ std::optional<AnalyticCutFaceRegions> partition_sheet_faces(const SheetOperands 
       // has no room to prove continuation. Retry on the original support
       // with the same authored trims and finite cutter.
       groups = {wider_groups[0], wider_groups[1]};
-      graph = build_analytic_operand_graph(
-          operands.model, groups[0], groups[1], {}, &discovery_error);
+      graph = discover();
     }
   }
   if (!graph && std::ranges::all_of(groups, [&](const auto &group) {
@@ -160,13 +190,12 @@ std::optional<AnalyticCutFaceRegions> partition_sheet_faces(const SheetOperands 
   {
     // A branch can run from one authored rim crossing to another. Search
     // the rims first to reserve work for certifying the complete branch.
-    PlanarQuadricBatchOptions retry;
-    retry.discovery.prefer_trimmed_spline_contours = true;
+    policy.discovery.prefer_trimmed_spline_contours = true;
     // Keep enough subdivisions for a continuous cut across two different
     // original spline parameterizations after isolating their rim crossings.
-    retry.max_surface_box_visits *= 2;
-    graph = build_analytic_operand_graph(
-        operands.model, groups[0], groups[1], retry, &discovery_error);
+    policy.max_surface_box_visits = std::max(
+        policy.max_surface_box_visits, 2 * PlanarQuadricBatchOptions{}.max_surface_box_visits);
+    graph = discover();
   }
   if (!graph) {
     if (error) {
@@ -177,31 +206,46 @@ std::optional<AnalyticCutFaceRegions> partition_sheet_faces(const SheetOperands 
   if (stage) {
     *stage = SheetSplitStage::Partition;
   }
-  if (graph->cuts.empty()) {
-    throw std::runtime_error(operation == SheetOperation::Section ?
-                                 "The surfaces have no bounded intersection curve" :
-                                 "The cutter does not divide the target");
-  }
-  std::set<Id> incident;
-  for (const IntersectionCut &cut : graph->cuts) {
-    for (const IntersectionFaceArc &use : cut.uses) {
-      incident.insert(use.face);
+  const auto resolve = [&](const IntersectionGraphResult &cut_graph) {
+    if (cut_graph.cuts.empty()) {
+      throw std::runtime_error(operation == SheetOperation::Section ?
+                                   "The surfaces have no bounded intersection curve" :
+                                   "The cutter does not divide the target");
     }
-  }
-  std::vector<IntersectionFaceRegionRequest> requests;
-  for (int side = 0; side < 2; ++side) {
-    const bool cutter = side == 1;
-    FaceRegionOptions options;
-    options.generate_witnesses = cutter && operation == SheetOperation::CappedSplit;
-    const bool reconstruct = operation == SheetOperation::CappedSplit ||
-                             (!cutter && operation == SheetOperation::OpenSplit);
-    for (const AnalyticFaceRegion &region : groups[side]) {
-      if (incident.contains(region.face)) {
-        requests.push_back({region.face, region.domain, options, reconstruct});
+    std::set<Id> incident;
+    for (const IntersectionCut &cut : cut_graph.cuts) {
+      for (const IntersectionFaceArc &use : cut.uses) {
+        incident.insert(use.face);
       }
     }
+    std::vector<IntersectionFaceRegionRequest> requests;
+    for (int side = 0; side < 2; ++side) {
+      const bool cutter = side == 1;
+      FaceRegionOptions options;
+      options.generate_witnesses = cutter && operation == SheetOperation::CappedSplit;
+      const bool reconstruct = operation == SheetOperation::CappedSplit ||
+                               (!cutter && operation == SheetOperation::OpenSplit);
+      for (const AnalyticFaceRegion &region : groups[side]) {
+        if (incident.contains(region.face)) {
+          requests.push_back({region.face, region.domain, options, reconstruct});
+        }
+      }
+    }
+    return resolve_analytic_cut_faces(cut_graph, requests, {}, error);
+  };
+  auto result = resolve(*graph);
+  if (!result && used_parallel) {
+    /* Discovery already retries a failed graph. Allow serial proofs to repair
+     * different enclosures if reconciliation fails during Section as well. */
+    policy.used_parallel_spline_pairs = nullptr;
+    if (auto serial_graph = discover()) {
+      if (error) {
+        error->clear();
+      }
+      return resolve(*serial_graph);
+    }
   }
-  return resolve_analytic_cut_faces(*graph, requests, {}, error);
+  return result;
 }
 
 std::optional<std::vector<SheetSplitPiece>> assemble_sheet_pieces(
@@ -292,12 +336,39 @@ std::optional<Model> section_surface_components(const Model &source,
                                                 std::span<const Id> first,
                                                 std::span<const Id> second,
                                                 std::string *error)
+{
+  bool used_smlib;
+  return section_surface_components(source, first, second, error, BooleanBackend::Native,
+                                    used_smlib);
+}
+
+std::optional<Model> section_surface_components(const Model &source,
+                                                std::span<const Id> first,
+                                                std::span<const Id> second,
+                                                std::string *error,
+                                                [[maybe_unused]] BooleanBackend backend,
+                                                bool &r_used_smlib)
 try {
+  r_used_smlib = false;
   const ScopedParameterCurveProofs parameter_proofs;
+#ifdef WITH_SOLID_SMLIB
+  if (backend == BooleanBackend::Automatic) {
+    if (auto accelerated = detail::try_smlib_section(source, first, second)) {
+      r_used_smlib = true;
+      return accelerated;
+    }
+  }
+#endif
   const auto a = assemble_native_faces(source, first, false, error);
   const auto b = assemble_native_faces(source, second, false, error);
   if (!a || a->shells.size() != 1 || !b || b->shells.size() != 1) {
     throw std::runtime_error("Select two connected manifold surface components");
+  }
+  if (auto rounded = detail::section_aligned_rounded_boxes(source, first, second)) {
+    if (error) {
+      error->clear();
+    }
+    return rounded;
   }
   const auto operands = prepare_sheet_operands(source, first, second, error);
   if (!operands) {

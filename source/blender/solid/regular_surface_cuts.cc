@@ -25,6 +25,7 @@
 #include <stdexcept>
 
 namespace blender::solid::detail {
+
 namespace {
 using Point = std::array<double, 4>;
 using Box = std::array<SurfaceDomain, 2>;
@@ -1394,10 +1395,10 @@ std::optional<OpenContact> reuse_neighbor_contact(
   if (neighbors.previous_splines && !neighbors.splines.contains(key)) {
     const auto &pairs = neighbors.previous_splines->pairs;
     const auto reused = pairs.find(key);
-    if (reused != pairs.end() && reused->second.chart.min == charts[opposite].domain.min &&
-        reused->second.chart.max == charts[opposite].domain.max)
-    {
-      if (auto contact = match_contact(reused->second.section)) {
+    // Match only this independently isolated crossing. The earlier cut can
+    // have used a different finite window on the same supporting chart.
+    if (reused != pairs.end()) {
+      if (auto contact = match_contact(reused->second)) {
         return contact;
       }
     }
@@ -3387,7 +3388,8 @@ static std::optional<RegularSurfaceCuts> collect_trimmed_regular_branches_with_s
     const std::array<int, 2> *plane_trim_axes,
     double step,
     double chord_tolerance = 1e-5,
-    bool allow_closed = false)
+    bool allow_closed = false,
+    bool first_proposal = false)
 try {
   const size_t crossings = std::count_if(contacts.begin(), contacts.end(), [](const auto &contact) {
     return contact.toggles_overlap();
@@ -3447,7 +3449,8 @@ try {
   search_options.max_box_visits = chart_work;
   search_options.max_corrections = std::min(search_options.max_corrections, chart_work);
   search_options.max_trace_points = std::min(search_options.max_trace_points, chart_work);
-  auto search = search_surface_intersections(*first, *second, search_options);
+  auto search = first_proposal ? find_surface_intersection_proposal(*first, *second, search_options) :
+                                 search_surface_intersections(*first, *second, search_options);
   chart_work -= std::min(chart_work,
                          search.cover.visited + search.corrections + search.trace_points);
   if (rim_trace) {
@@ -3769,14 +3772,19 @@ try {
         }
         const Boundary &limit = *contact_boundaries[index].primary;
         const int k = limit.coordinate, side = k / 2, axis = k % 2;
+        // The numerical trace identifies the side it reached. Verify the
+        // contact at the stored boundary coordinate of the certified span.
+        const auto &domain = charts[side].domain;
+        const double fixed = (limit.end ? domain.max : domain.min)[axis];
         for (size_t end = 0; end < ends->size(); ++end) {
           if ((*ends)[end].coordinate != k || (*ends)[end].end != limit.end) {
             continue;
           }
           const size_t i = end == 0 ? 0 : branch.spans.size() - 1;
           const auto &span = branch.spans[i];
-          const double fixed = branch.points[i + end][k];
-          if (span.coordinate != k || bounds[side].min[axis] != fixed ||
+          const auto &span_domain = span.box[side];
+          const double span_limit = (limit.end ? span_domain.max : span_domain.min)[axis];
+          if (span.coordinate != k || span_limit != fixed || bounds[side].min[axis] != fixed ||
               bounds[side].max[axis] != fixed)
           {
             continue;
@@ -4257,27 +4265,50 @@ std::optional<RegularSurfaceCuts> collect_trimmed_regular_branches(
                                  wall.spline && wall.spline->v_degree == 1 &&
                                  wall.spline->v_count == 2 && wall.spline->u_count <= 6;
   const bool refine_paired_rims = has_common_rim && options.discovery.prefer_trimmed_spline_contours;
+  const bool prefer_first_proposal = contacts.size() <= 2 && wall.kind == SurfaceKind::BSpline &&
+                                    wall.spline->u_count <= 6 && wall.spline->v_count <= 4 &&
+                                    (plane.kind == SurfaceKind::Plane ||
+                                     plane.kind == SurfaceKind::BSpline);
+  const auto attempt = [&](double step, double chord, bool one, const auto &share) {
+    const size_t chart_budget = share(chart_work), fit_budget = share(fitting_work);
+    const size_t trim_budget = share(trim_work);
+    size_t chart_left = chart_budget, fit_left = fit_budget, trim_left = trim_budget;
+    auto result = collect_trimmed_regular_branches_with_step(
+        source, ids, options, contacts, trims, chart_left, fit_left, trim_left, plane_trim_axes,
+        step, chord, false, one);
+    chart_work -= chart_budget - chart_left;
+    fitting_work -= fit_budget - fit_left;
+    trim_work -= trim_budget - trim_left;
+    return result;
+  };
   if (!refine_paired_rims && (has_nontoggling_contacts || small_ruled_chart)) {
     // Try a sparser trace while retaining the same fitting and coverage proofs.
     // Keep a separate portion of the work budget for the tighter fallback.
     const auto share = [has_nontoggling_contacts](size_t budget) {
       return has_nontoggling_contacts ? budget - budget / 4 : budget / 4;
     };
-    size_t chart_attempt = share(chart_work), fit_attempt = share(fitting_work);
-    size_t trim_attempt = share(trim_work);
-    auto result = collect_trimmed_regular_branches_with_step(
-        source, ids, options, contacts, trims, chart_attempt, fit_attempt, trim_attempt,
-        plane_trim_axes, has_nontoggling_contacts ? .02 : .04, has_nontoggling_contacts ? 1e-4 : 1e-5);
-    chart_work -= share(chart_work) - chart_attempt;
-    fitting_work -= share(fitting_work) - fit_attempt;
-    trim_work -= share(trim_work) - trim_attempt;
-    if (result) {
+    const double step = has_nontoggling_contacts ? .02 : .04;
+    const double chord = has_nontoggling_contacts ? 1e-4 : 1e-5;
+    if (prefer_first_proposal) {
+      if (auto result = attempt(step, chord, true, share)) {
+        return result;
+      }
+    }
+    if (auto result = attempt(step, chord, false, share)) {
+      return result;
+    }
+  }
+  const double chord = refine_paired_rims ? 1e-6 : 1e-5;
+  if (prefer_first_proposal && chart_work >= 8192 && fitting_work >= 4096 && trim_work >= 4096) {
+    // Accept the first proposal only after proving all contacts and chart coverage.
+    // Keep part of the work budget for the full search if another trace is needed.
+    if (auto result = attempt(.01, chord, true, [](size_t work) { return work - work / 4; })) {
       return result;
     }
   }
   auto result = collect_trimmed_regular_branches_with_step(
       source, ids, options, contacts, trims, chart_work, fitting_work, trim_work,
-      plane_trim_axes, .01, refine_paired_rims ? 1e-6 : 1e-5);
+      plane_trim_axes, .01, chord);
   if (result || wall.kind != SurfaceKind::BSpline ||
       (plane.kind != SurfaceKind::Plane && plane.kind != SurfaceKind::BSpline) ||
       !chart_work || !fitting_work || !trim_work)

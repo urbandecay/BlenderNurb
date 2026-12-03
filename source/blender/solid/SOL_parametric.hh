@@ -72,6 +72,18 @@ SurfaceCandidates surface_candidates(const ParametricSurface &first,
                                       double distance_tolerance = 1e-9,
                                       size_t max_visits = 262144);
 
+namespace detail {
+/** Visit candidate boxes in subdivision order and stop when the visitor returns false.
+ * A stopped walk is unresolved. A complete empty cover alone proves separation. */
+SurfaceCandidates visit_surface_candidates_until(
+    const ParametricSurface &first,
+    const ParametricSurface &second,
+    double parameter_resolution,
+    double distance_tolerance,
+    size_t max_visits,
+    const std::function<bool(const SurfaceCandidate &, size_t)> &visit);
+}  // namespace detail
+
 struct SurfaceSeparation {
   SurfaceCandidateStatus status;
   size_t visited;

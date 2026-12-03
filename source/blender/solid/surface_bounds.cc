@@ -3,11 +3,14 @@
 #include "SOL_parametric.hh"
 
 #include "SOL_parameter_curves.hh"
+#include "SOL_surface_search.hh"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numbers>
+#include <numeric>
 #include <unordered_map>
 
 namespace blender::solid {
@@ -447,6 +450,291 @@ std::optional<SurfaceBounds> bound_surface(const Model &m, Id id, SurfaceDomain 
   return box(result);
 }
 
+std::optional<SurfaceBounds> detail::bound_small_bezier_patch_hull(
+    const RationalBSplineSurface &s, SurfaceDomain domain)
+{
+  if (s.u_count < 2 || s.u_count > 4 || s.v_count < 2 || s.v_count > 4 ||
+      s.u_degree != int(s.u_count) - 1 || s.v_degree != int(s.v_count) - 1 ||
+      !validate_spline(s) ||
+      s.u_knots.front() != s.u_knots[s.u_degree] || s.u_knots.back() != s.u_knots[s.u_count] ||
+      s.v_knots.front() != s.v_knots[s.v_degree] || s.v_knots.back() != s.v_knots[s.v_count] ||
+      !subset(domain, {{s.u_knots.front(), s.v_knots.front()},
+                       {s.u_knots.back(), s.v_knots.back()}}))
+  {
+    return {};
+  }
+
+  using Row = std::array<HomogeneousInterval, 4>;
+  std::array<Row, 4> control_net{};
+  const double scale = *std::ranges::max_element(s.weights);
+  for (size_t v = 0; v < s.v_count; ++v) {
+    for (size_t u = 0; u < s.u_count; ++u) {
+      const size_t i = v * s.u_count + u;
+      const bool unit_weight = s.weights[i] == scale;
+      const Interval weight = unit_weight ? Interval(1) :
+                                             divide(Interval(s.weights[i]), Interval(scale));
+      auto &control = control_net[v][u];
+      control[3] = weight;
+      for (int axis = 0; axis < 3; ++axis) {
+        const Interval coordinate(s.poles[i][axis]);
+        control[axis] = unit_weight ? coordinate : coordinate * weight;
+      }
+    }
+  }
+
+  const auto restrict_row = [&](Row values, size_t count, int axis) {
+    const auto &knots = axis == 0 ? s.u_knots : s.v_knots;
+    const double start = knots.front(), end = knots.back();
+    const auto split = [&](Row row, Interval fraction, bool right) {
+      fraction = {std::max(fraction.lo, 0.), std::min(fraction.hi, 1.)};
+      Row result{};
+      result[right ? count - 1 : 0] = row[right ? count - 1 : 0];
+      for (size_t step = 1; step < count; ++step) {
+        for (size_t i = 0; i + step < count; ++i) {
+          for (int coordinate = 0; coordinate < 4; ++coordinate) {
+            row[i][coordinate] = spline_mix(row[i][coordinate], row[i + 1][coordinate], fraction);
+          }
+        }
+        result[right ? count - step - 1 : step] = row[right ? count - step - 1 : 0];
+      }
+      return result;
+    };
+    if (domain.max[axis] < end) {
+      const Interval fraction = divide(Interval(domain.max[axis]) - Interval(start),
+                                       Interval(end) - Interval(start));
+      values = split(values, fraction, false);
+    }
+    if (start < domain.min[axis]) {
+      const Interval fraction = divide(Interval(domain.min[axis]) - Interval(start),
+                                       Interval(domain.max[axis]) - Interval(start));
+      values = split(values, fraction, true);
+    }
+    return values;
+  };
+  for (size_t v = 0; v < s.v_count; ++v) {
+    control_net[v] = restrict_row(control_net[v], s.u_count, 0);
+  }
+
+  // With positive weights the rational surface lies in the convex hull
+  // of the restricted Cartesian poles. Divide each homogeneous pole by
+  // its own weight before taking that hull.
+  SurfaceBounds result{{inf, inf, inf}, {-inf, -inf, -inf}};
+  for (size_t u = 0; u < s.u_count; ++u) {
+    Row column{};
+    for (size_t v = 0; v < s.v_count; ++v) {
+      column[v] = control_net[v][u];
+    }
+    column = restrict_row(column, s.v_count, 1);
+    for (size_t v = 0; v < s.v_count; ++v) {
+      const auto &control = column[v];
+      if (!(control[3].lo > 0) || !std::isfinite(control[3].hi)) {
+        return {};
+      }
+      for (int axis = 0; axis < 3; ++axis) {
+        const Interval position = divide(control[axis], control[3]);
+        result.min[axis] = std::min(result.min[axis], position.lo);
+        result.max[axis] = std::max(result.max[axis], position.hi);
+      }
+    }
+  }
+  return finite_box(result) ? std::optional(result) : std::nullopt;
+}
+
+std::function<bool(double, double)> detail::make_spline_sweep_trim_exclusion(
+    const Curve &curve, const SurfacePatch &target, const SurfacePatch *owner,
+    const Surface *projection_plane, int dropped_axis)
+{
+  if (curve.kind != CurveKind::BSpline || !curve.spline || target.continue_boundary_spans ||
+      target.support.kind != SurfaceKind::BSpline || !target.support.spline ||
+      (projection_plane && projection_plane->kind != SurfaceKind::Plane) ||
+      (owner && (owner->support.kind != SurfaceKind::BSpline || !owner->support.spline ||
+                 owner->continue_boundary_spans || projection_plane)))
+  {
+    return {};
+  }
+  const RationalBSplineSurface &surface = *target.support.spline;
+  if (surface.u_degree != 2 || surface.v_degree != 1 || surface.u_count != 3 ||
+      surface.v_count != 2 || !validate_spline(surface) ||
+      surface.u_knots.front() != surface.u_knots[2] ||
+      surface.u_knots.back() != surface.u_knots[3] ||
+      surface.v_knots.front() != surface.v_knots[1] ||
+      surface.v_knots.back() != surface.v_knots[2] ||
+      !subset(target.domain, {{surface.u_knots.front(), surface.v_knots.front()},
+                               {surface.u_knots.back(), surface.v_knots.back()}}))
+  {
+    return {};
+  }
+  for (int i = 0; i < 3; ++i) {
+    if (surface.weights[i] != surface.weights[i + 3]) {
+      return {};
+    }
+  }
+  const auto minus = [](Point a, Point b) {
+    return Point{a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+  };
+  const auto cross_interval = [](Point a, Point b) {
+    return Point{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                 a[0] * b[1] - a[1] * b[0]};
+  };
+  const auto dot_interval = [](Point a, Point b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  };
+  // Project along the sweep into barycentric coordinates of the quadratic's
+  // first row. The swept row's rounding and geometric drift are bounded below.
+  const Point origin = point(surface.poles[0]);
+  const Point a = minus(point(surface.poles[1]), origin);
+  const Point b = minus(point(surface.poles[2]), origin);
+  const Point sweep = minus(point(surface.poles[3]), origin);
+  const Point normal1 = cross_interval(b, sweep), normal2 = cross_interval(sweep, a);
+  const Interval determinant = dot_interval(a, normal1);
+  if (!(determinant.lo > 0 || determinant.hi < 0)) {
+    return {};
+  }
+  const auto project = [&](Point p) {
+    Point offset = minus(p, origin);
+    Interval beta = divide(dot_interval(normal1, offset), determinant);
+    Interval gamma = divide(dot_interval(normal2, offset), determinant);
+    return Point{Interval(1) - beta - gamma, beta, gamma};
+  };
+  Point drift{};
+  for (int i = 0; i < 3; ++i) {
+    // The two boundary rows have the same weights. Their projected difference
+    // at any parameter is therefore a convex combination of these drift vectors.
+    const auto p = project(point(surface.poles[i + 3]));
+    for (int j = 0; j < 3; ++j) {
+      const Interval difference = p[j] - Interval(i == j ? 1 : 0);
+      drift[j].lo = std::min(drift[j].lo, difference.lo);
+      drift[j].hi = std::max(drift[j].hi, difference.hi);
+    }
+  }
+  for (Interval d : drift) {
+    if (!(d.lo >= -.01 && d.hi <= .01)) {
+      return {};
+    }
+  }
+  const double weight_scale = std::max({surface.weights[0], surface.weights[1], surface.weights[2]});
+  const Interval w0 = divide(Interval(surface.weights[0]), Interval(weight_scale));
+  const Interval w1 = divide(Interval(surface.weights[1]), Interval(weight_scale));
+  const Interval w2 = divide(Interval(surface.weights[2]), Interval(weight_scale));
+  const Interval middle = Interval(4) * w1 * w1, ends = w0 * w2;
+  if (!(ends.lo > 0 && middle.lo > 0)) {
+    return {};
+  }
+  Point lift_normal{};
+  if (projection_plane) {
+    lift_normal = cross_interval(point(projection_plane->u), point(projection_plane->v));
+    if (dropped_axis < 0 || dropped_axis >= 3 ||
+        (lift_normal[dropped_axis].lo <= 0 && lift_normal[dropped_axis].hi >= 0))
+    {
+      return {};
+    }
+  }
+  Point rounding{};
+  const auto store = [&](Point projected) {
+    Vec3 result;
+    for (int j = 0; j < 3; ++j) {
+      result[j] = std::midpoint(projected[j].lo, projected[j].hi);
+      const Interval offset = projected[j] - Interval(result[j]);
+      rounding[j].lo = std::min(rounding[j].lo, offset.lo);
+      rounding[j].hi = std::max(rounding[j].hi, offset.hi);
+    }
+    return result;
+  };
+  std::optional<RationalBSplineSurface> projected_owner;
+  Curve spatial, lifted;
+  if (owner) {
+    if (owner->support.spline->poles.size() > 16) {
+      return {};
+    }
+    projected_owner = *owner->support.spline;
+    for (Vec3 &p : projected_owner->poles) {
+      p = store(project(point(p)));
+    }
+  }
+  else {
+    if (curve.spline->poles.size() > 1024) {
+      return {};
+    }
+    auto projected = *curve.spline;
+    for (Vec3 &p : projected.poles) {
+      p = store(project(point(p)));
+    }
+    const auto first = bspline_curve(std::move(projected));
+    if (!first) {
+      return {};
+    }
+    spatial = *first;
+    if (projection_plane) {
+      auto data = *curve.spline;
+      for (Vec3 &p : data.poles) {
+        Point position = point(p);
+        Interval offset;
+        for (int j = 0; j < 3; ++j) {
+          if (j != dropped_axis) {
+            offset = offset + lift_normal[j] * (position[j] - Interval(projection_plane->origin[j]));
+          }
+        }
+        position[dropped_axis] = Interval(projection_plane->origin[dropped_axis]) -
+                                 divide(offset, lift_normal[dropped_axis]);
+        p = store(project(position));
+      }
+      const auto second = bspline_curve(std::move(data));
+      if (!second) {
+        return {};
+      }
+      lifted = *second;
+    }
+  }
+  const auto outside = [rounding, drift, middle, ends](const SurfaceBounds &bound) {
+    Point normalized;
+    for (int i = 0; i < 3; ++i) {
+      const Interval coordinate = Interval(bound.min[i], bound.max[i]) + rounding[i] - drift[i];
+      if (coordinate.hi < 0 || coordinate.lo > 1) {
+        return true;
+      }
+      normalized[i] = {std::max(0., coordinate.lo), std::min(1., coordinate.hi)};
+    }
+    // The first row's rational quadratic has barycentric coordinates
+    // proportional to w0(1-t)^2, 2w1t(1-t), w2t^2.
+    const Interval conic = ends * normalized[1] * normalized[1] -
+                           middle * normalized[0] * normalized[2];
+    return conic.lo > 0 || conic.hi < 0;
+  };
+  return [curve, spatial, lifted, projected_owner = std::move(projected_owner), outside,
+          has_lift = bool(projection_plane), cache = std::map<std::array<double, 2>, bool>{}](
+             double first, double last) mutable {
+    const std::array key{first, last};
+    const auto item = cache.find(key);
+    if (item != cache.end()) {
+      return item->second;
+    }
+    auto bound = bound_curve(projected_owner ? curve : spatial, first, last);
+    if (bound && projected_owner) {
+      const SurfaceDomain uv{{bound->min.x, bound->min.y}, {bound->max.x, bound->max.y}};
+      bound = bound_small_bezier_patch_hull(*projected_owner, uv);
+    }
+    if (bound && has_lift) {
+      const auto second = bound_curve(lifted, first, last);
+      if (!second) {
+        bound.reset();
+      }
+      else {
+        for (int j = 0; j < 3; ++j) {
+          bound->min[j] = std::min(bound->min[j], second->min[j]);
+          bound->max[j] = std::max(bound->max[j], second->max[j]);
+        }
+      }
+    }
+    const bool result = bound && outside(*bound);
+    // Different target boxes often query the same trim parameter interval.
+    constexpr size_t max_cached_intervals = 4096;
+    if (cache.size() < max_cached_intervals) {
+      cache.emplace(key, result);
+    }
+    return result;
+  };
+}
+
 std::optional<SurfaceBounds> bound_surface(const RationalBSplineSurface &s, SurfaceDomain d)
 {
   const auto domain = spline_domain(s);
@@ -520,7 +808,9 @@ SurfaceCandidates visit_surface_candidates(const ParametricSurface &a,
                                            double resolution,
                                            double tolerance,
                                            size_t max_visits,
-                                           bool collect_candidates)
+                                           bool collect_candidates,
+                                           const std::function<bool(const SurfaceCandidate &, size_t)> *visit =
+                                               nullptr)
 {
   SurfaceCandidates result;
   if (!valid(a.domain) || !valid(b.domain) || !a.bounds || !b.bounds ||
@@ -556,6 +846,10 @@ SurfaceCandidates visit_surface_candidates(const ParametricSurface &a,
         return result;
       }
       result.pairs.push_back(current);
+      if (visit && !(*visit)(current, result.pairs.size() - 1)) {
+        result.status = SurfaceCandidateStatus::Unresolved;
+        return result;
+      }
       continue;
     }
     auto left = current, right = current;
@@ -578,6 +872,17 @@ SurfaceCandidates surface_candidates(const ParametricSurface &a, const Parametri
                                       double resolution, double tolerance, size_t max_visits)
 {
   return visit_surface_candidates(a, b, resolution, tolerance, max_visits, true);
+}
+
+SurfaceCandidates detail::visit_surface_candidates_until(
+    const ParametricSurface &a,
+    const ParametricSurface &b,
+    double resolution,
+    double tolerance,
+    size_t max_visits,
+    const std::function<bool(const SurfaceCandidate &, size_t)> &visit)
+{
+  return visit_surface_candidates(a, b, resolution, tolerance, max_visits, true, &visit);
 }
 
 SurfaceSeparation prove_surface_separation(const ParametricSurface &a,

@@ -10,6 +10,10 @@
 #include "affine_source_internal.hh"
 #include "analytic_operand_internal.hh"
 #include "boolean_pave.hh"
+#include "boolean_rounded_box.hh"
+#ifdef WITH_SOLID_SMLIB
+#  include "boolean_smlib.hh"
+#endif
 #include "conic_containment.hh"
 #include "exact_predicates.hh"
 #include "id_index.hh"
@@ -1962,6 +1966,8 @@ const char *boolean_path_name(BooleanPath path)
       return "planar_regions";
     case BooleanPath::AnalyticRegions:
       return "analytic_regions";
+    case BooleanPath::SMLib:
+      return "smlib";
   }
   return "unknown";
 }
@@ -1994,7 +2000,8 @@ static BooleanResult solve_boolean_bodies(
     std::span<const Id> second,
     BooleanOperation operation,
     std::shared_ptr<const detail::PreparedAnalyticRegions> *split_regions,
-    bool preserve_source_faces = false)
+    bool preserve_source_faces,
+    [[maybe_unused]] BooleanBackend backend)
 {
   const detail::ScopedParameterCurveProofs parameter_proofs;
   BooleanResult result;
@@ -2003,13 +2010,15 @@ static BooleanResult solve_boolean_bodies(
   diagnostics.second_face_count = second.size();
   diagnostics.timings.reserve(6);
   try {
+    std::optional<detail::ScopedSourceValidation> verified_source;
     {
       StageTimer timer(diagnostics, BooleanStage::InputValidation);
       if (operation != BooleanOperation::Union && operation != BooleanOperation::Subtract &&
           operation != BooleanOperation::Intersect)
         throw BooleanFailure(BooleanStatus::InvalidInput, "Unknown native Boolean operation");
       std::string error;
-      if (!validate_source(source, &error))
+      verified_source.emplace(source, &error);
+      if (!verified_source->valid())
         throw BooleanFailure(BooleanStatus::InvalidInput, error);
     }
     {
@@ -2031,6 +2040,7 @@ static BooleanResult solve_boolean_bodies(
     };
     bool trimmed_solver = false;
     bool has_spline_support = false;
+    bool has_sphere = false;
     bool needs_periodic_charts = false;
     bool has_cones = false;
     std::map<Id, RuledConicChart> conic_walls;
@@ -2040,6 +2050,7 @@ static BooleanResult solve_boolean_bodies(
         const Face &f = *face(source, id);
         const Surface &s = *surface(source, f.surface);
         has_spline_support |= s.kind == SurfaceKind::BSpline;
+        has_sphere |= s.kind == SurfaceKind::Sphere;
         const auto requires_maps = [&](const auto &loop) {
           return has_parameters(loop) || spline_border(loop);
         };
@@ -2114,11 +2125,27 @@ static BooleanResult solve_boolean_bodies(
         preserved_face_ids = true;
       }
     }
+    else if (has_sphere &&
+             (output = detail::boolean_aligned_rounded_boxes(source, first, second, operation)))
+    {
+      diagnostics.path = BooleanPath::AnalyticRegions;
+      preserved_face_ids = true;
+    }
     else if (trimmed_solver) {
+#ifdef WITH_SOLID_SMLIB
+      if (backend == BooleanBackend::Automatic && !split_regions && !needs_periodic_charts &&
+          !has_cones)
+      {
+        if (auto accelerated = detail::try_smlib_boolean(
+                source, first, second, operation, preserve_source_faces, diagnostics))
+        {
+          return std::move(*accelerated);
+        }
+      }
+#endif
       diagnostics.path = BooleanPath::AnalyticRegions;
       std::array<std::vector<AnalyticFaceRegion>,2> regions;
       std::array<size_t, 2> spline_faces{};
-      constexpr size_t max_trim_controls = 8192;
       size_t trim_controls = 0;
       std::optional<Model> prepared;
       {
@@ -2293,23 +2320,7 @@ static BooleanResult solve_boolean_bodies(
             const auto &[u,v] = *domain;
             regions[i].push_back({id,SurfaceDomain{{u.min,v.min},{u.max,v.max}}});
             ++spline_faces[i];
-            const auto count_trim_controls = [&](const std::vector<Coedge> &loop) {
-              for (const Coedge &use : loop) {
-                if (trim_controls == max_trim_controls) {
-                  break;
-                }
-                if (use.parameter_curve && use.parameter_curve->spline) {
-                  const auto &map = *use.parameter_curve->spline;
-                  if (map.poles.size() > size_t(map.degree + 1)) {
-                    trim_controls += std::min(map.poles.size(), max_trim_controls - trim_controls);
-                  }
-                }
-              }
-            };
-            count_trim_controls(f.outer);
-            for (const auto &hole : f.holes) {
-              count_trim_controls(hole);
-            }
+            detail::count_operand_spline_trim_controls(f, trim_controls);
           }
         }
         if (!rational_rims.empty()) {
@@ -2318,35 +2329,10 @@ static BooleanResult solve_boolean_bodies(
       }
       StageTimer timer(diagnostics, BooleanStage::AnalyticSolve);
       AnalyticFaceGroupBooleanOptions options;
-      options.collection.max_pairs = std::max(options.collection.max_pairs,
-                                               regions[0].size() * regions[1].size());
-      // Detailed operands can require more independent chart searches even
-      // when each individual cut is inexpensive. Keep one bounded allowance
-      // for the whole operation, with the ordinary budget as its minimum.
-      const size_t face_count = regions[0].size() + regions[1].size();
-      options.collection.max_surface_box_visits = std::max(
-          options.collection.max_surface_box_visits, std::min(face_count, size_t(256)) * 1024);
-      if (spline_faces[0] && spline_faces[1]) {
-        // Curved trim seams can divide a single intersection into many chart
-        // pairs. A saved cut can also bring many knot spans to each boundary
-        // search. Charge for both while retaining a whole-operation limit.
-        constexpr size_t max_chart_work = 64 * 8192;
-        const size_t curved_count = std::min(spline_faces[0] + spline_faces[1], size_t(64));
-        const size_t allowance = std::min(max_chart_work, curved_count * 8192 + trim_controls * 64);
-        options.collection.max_surface_box_visits = std::max(
-            options.collection.max_surface_box_visits, allowance);
-      }
-      if (has_spline_support) {
-        // A subdivided operand adds independent exact trim checks. Scale the
-        // shared allowance with the face count and cap the entire batch.
-        options.collection.discovery.max_junction_visits = std::max(
-            options.collection.discovery.max_junction_visits,
-            std::min(face_count, size_t(256)) * (10 * 1024));
-        options.collection.max_map_segments =
-            std::max(options.collection.max_map_segments,
-                     std::min(face_count, PlanarQuadricBatchOptions::max_total_map_segments / 64) *
-                         64);
-      }
+      const std::array face_counts{regions[0].size(), regions[1].size()};
+      detail::scale_operand_pair_work(
+          options.collection, face_counts, spline_faces, trim_controls, has_spline_support);
+      const size_t face_count = face_counts[0] + face_counts[1];
       if (has_spline_support && face_count <= 4096) {
         const auto border_bounds = [&](std::span<const Id> operand)
             -> std::optional<SurfaceBounds> {
@@ -2668,6 +2654,17 @@ BooleanResult boolean_bodies_result(const Model &source,
                                     BooleanOperation operation,
                                     bool preserve_source_faces)
 {
+  return boolean_bodies_result(
+      source, first, second, operation, preserve_source_faces, BooleanBackend::Native);
+}
+
+BooleanResult boolean_bodies_result(const Model &source,
+                                    std::span<const Id> first,
+                                    std::span<const Id> second,
+                                    BooleanOperation operation,
+                                    bool preserve_source_faces,
+                                    BooleanBackend backend)
+{
   const detail::ScopedParameterCurveProofs parameter_proofs;
   const auto started = std::chrono::steady_clock::now();
   const auto run_in_frame = [&](const AffineSourceFrame &frame) {
@@ -2675,7 +2672,8 @@ BooleanResult boolean_bodies_result(const Model &source,
                                    std::chrono::steady_clock::now() - started)
                                    .count();
     return project_boolean_result(
-        solve_boolean_bodies(frame.model, first, second, operation, nullptr, preserve_source_faces),
+        solve_boolean_bodies(
+            frame.model, first, second, operation, nullptr, preserve_source_faces, backend),
         frame,
         source,
         preparation);
@@ -2683,13 +2681,24 @@ BooleanResult boolean_bodies_result(const Model &source,
   if (const auto authored = recover_affine_source(source)) {
     return run_in_frame(*authored);
   }
-  if (const auto centered = detail::center_spline_boolean_operands(source, first, second)) {
+  bool prefer_centered = false;
+  const auto centered = detail::center_spline_boolean_operands(
+      source, first, second, prefer_centered);
+  if (centered && prefer_centered) {
     auto result = run_in_frame(*centered);
     if (result.succeeded()) {
       return result;
     }
   }
-  return solve_boolean_bodies(source, first, second, operation, nullptr, preserve_source_faces);
+  auto result = solve_boolean_bodies(
+      source, first, second, operation, nullptr, preserve_source_faces, backend);
+  if (!result.succeeded() && centered && !prefer_centered) {
+    auto retry = run_in_frame(*centered);
+    if (retry.succeeded()) {
+      return retry;
+    }
+  }
+  return result;
 }
 
 std::array<BooleanResult, 2> split_closed_bodies_results(const Model &source,
@@ -2697,16 +2706,40 @@ std::array<BooleanResult, 2> split_closed_bodies_results(const Model &source,
                                                          std::span<const Id> second,
                                                          bool preserve_source_faces)
 {
+  return split_closed_bodies_results(
+      source, first, second, preserve_source_faces, BooleanBackend::Native);
+}
+
+std::array<BooleanResult, 2> split_closed_bodies_results(const Model &source,
+                                                         std::span<const Id> first,
+                                                         std::span<const Id> second,
+                                                         bool preserve_source_faces,
+                                                         [[maybe_unused]] BooleanBackend backend)
+{
   const detail::ScopedParameterCurveProofs parameter_proofs;
   const auto started = std::chrono::steady_clock::now();
   const auto solve_pair = [&](const Model &working, const AffineSourceFrame *frame) {
     const double preparation = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - started)
                                    .count();
+#ifdef WITH_SOLID_SMLIB
+    if (backend == BooleanBackend::Automatic) {
+      if (auto accelerated = detail::try_smlib_split(working, first, second)) {
+        if (frame) {
+          for (BooleanResult &piece : *accelerated) {
+            piece = project_boolean_result(std::move(piece), *frame, source, preparation);
+          }
+        }
+        if ((*accelerated)[0].succeeded() && (*accelerated)[1].succeeded()) {
+          return std::move(*accelerated);
+        }
+      }
+    }
+#endif
     std::shared_ptr<const detail::PreparedAnalyticRegions> regions;
     const auto run = [&](BooleanOperation operation) {
       auto result = solve_boolean_bodies(
-          working, first, second, operation, &regions, preserve_source_faces);
+          working, first, second, operation, &regions, preserve_source_faces, BooleanBackend::Native);
       return frame ? project_boolean_result(std::move(result), *frame, source, preparation) :
                      std::move(result);
     };
@@ -2720,13 +2753,32 @@ std::array<BooleanResult, 2> split_closed_bodies_results(const Model &source,
   if (const auto authored = recover_affine_source(source)) {
     return solve_pair(authored->model, &*authored);
   }
-  if (const auto centered = detail::center_spline_boolean_operands(source, first, second)) {
+  bool prefer_centered = false;
+  const auto centered = detail::center_spline_boolean_operands(
+      source, first, second, prefer_centered);
+  if (centered && prefer_centered) {
     auto pieces = solve_pair(centered->model, &*centered);
     if (pieces[0].succeeded() && pieces[1].succeeded()) {
       return pieces;
     }
   }
-  return solve_pair(source, nullptr);
+  auto pieces = solve_pair(source, nullptr);
+  if ((!pieces[0].succeeded() || !pieces[1].succeeded()) && centered && !prefer_centered) {
+    auto retry = solve_pair(centered->model, &*centered);
+    if (retry[0].succeeded() && retry[1].succeeded()) {
+      return retry;
+    }
+  }
+  return pieces;
+}
+
+bool has_smlib_boolean()
+{
+#ifdef WITH_SOLID_SMLIB
+  return true;
+#else
+  return false;
+#endif
 }
 
 std::optional<Model> boolean_bodies(const Model &source,

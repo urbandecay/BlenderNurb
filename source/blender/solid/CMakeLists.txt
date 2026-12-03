@@ -57,6 +57,8 @@ add_library(bf_solid_analytic STATIC
   boolean_pave.cc
   boolean_face.cc
   boolean_sew.cc
+  boolean_rounded_box.cc
+  boolean_rounded_box.hh
   boolean_periodic.cc
   boolean_clip.cc
   boolean_partition.cc
@@ -125,11 +127,14 @@ add_library(bf_solid_analytic STATIC
 target_include_directories(bf_solid_analytic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(bf_solid_analytic PUBLIC cxx_std_20)
 find_package(Threads REQUIRED)
-target_link_libraries(bf_solid_analytic PRIVATE Threads::Threads bf::blenlib)
+target_link_libraries(bf_solid_analytic PRIVATE Threads::Threads bf::blenlib bf::intern::guardedalloc)
+if(WITH_SOLID_SMLIB)
+  include(smlib.cmake)
+endif()
 
 # Diagnostic request replay works without loading Blender or the user's scene.
 add_executable(solid_boolean_replay tools/boolean_replay_main.cc)
-target_link_libraries(solid_boolean_replay PRIVATE bf_solid_analytic)
+target_link_libraries(solid_boolean_replay PRIVATE bf_solid_analytic bf::blenlib bf::intern::guardedalloc)
 
 if(WITH_GTESTS)
   add_executable(solid_coplanar_test tests/coplanar_test.cc)

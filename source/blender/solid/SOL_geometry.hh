@@ -282,6 +282,27 @@ bool validate_source(const Model &model, std::string *error = nullptr);
 bool validate_body(const Model &model, Id seed_face, std::string *error = nullptr);
 bool validate_source_body(const Model &model, Id seed_face, std::string *error = nullptr);
 
+namespace detail {
+
+/** Reuse a successful source validation for nested read-only queries on this thread.
+ * The source must stay immutable until the scope ends. */
+class ScopedSourceValidation {
+ public:
+  explicit ScopedSourceValidation(const Model &source, std::string *error = nullptr);
+  /** Share the proof with a worker that only reads the same source during its lifetime. */
+  ScopedSourceValidation(const Model &source, const ScopedSourceValidation &verified);
+  ~ScopedSourceValidation();
+  ScopedSourceValidation(const ScopedSourceValidation &) = delete;
+  ScopedSourceValidation &operator=(const ScopedSourceValidation &) = delete;
+  bool valid() const { return source_ != nullptr; }
+
+ private:
+  const Model *previous_;
+  const Model *source_;
+};
+
+}  // namespace detail
+
 /** Validation certificate for an immutable source snapshot. The owner must not retain
  * mutable aliases. A certificate cannot be reused for another model pointer. */
 class ValidatedModel {

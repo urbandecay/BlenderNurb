@@ -653,7 +653,7 @@ std::optional<FaceRegionResult> build_face_regions_batch(
             throw std::runtime_error("Native face reconstruction exhausted its trim verification budget");
           const double map_tolerance = spline ? std::min(options.tolerance,use.parameter_tolerance) :
                                                use.parameter_tolerance;
-          const auto verified = check_parameter_curve(
+          const auto verified = detail::check_cached_parameter_curve(
               c,*use.parameter_curve,*support,e,map_tolerance,profile,nullptr,budget);
           if (spline)
             fit_visits += verified.visited;

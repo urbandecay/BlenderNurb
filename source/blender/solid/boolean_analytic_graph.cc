@@ -2648,6 +2648,10 @@ try {
   if (options.collection.discovery.tolerance.distance !=
       options.boolean.partition.regions.tolerance)
     throw std::runtime_error("Analytic group collection and Boolean tolerances must match");
+  const auto needs_planar_endpoint_alignment = [](const std::string &message) {
+    return message.find("Analytic spline crossings: Spline cut contacts need additional junction "
+                        "resolution") != std::string::npos;
+  };
   std::optional<std::pair<IntersectionGraphResult, Id>> planar_retry;
   const auto solve = [&](const Model &working,
                          std::string &message,
@@ -2677,7 +2681,9 @@ try {
       message = "Analytic group Boolean discovery: " + message;
       return {};
     }
-    const auto finish = [&](const IntersectionGraphResult &result) {
+    const auto finish = [&](const IntersectionGraphResult &result,
+                            std::string &failure,
+                            bool align_planar_endpoints = false) {
       return finish_analytic_graph_boolean(result,
                                            first,
                                            second,
@@ -2685,11 +2691,17 @@ try {
                                            options.boolean,
                                            Coverage::CompleteOperandPairs,
                                            working.next_id,
-                                           &message,
-                                           false,
+                                           &failure,
+                                           align_planar_endpoints,
                                            reuse ? split_regions : nullptr);
     };
-    auto result = finish(*graph);
+    auto result = finish(*graph, message);
+    if (!result && used_parallel && needs_planar_endpoint_alignment(message)) {
+      // Reconcile the planar endpoint coordinates on the complete cut graph
+      // before repeating face-pair discovery with the serial collector.
+      std::string alignment_failure;
+      result = finish(*graph, alignment_failure, true);
+    }
     if (!result && used_parallel) {
       // A proof within smaller per-pair budgets can produce different
       // enclosures. Let the original collector resolve the same source
@@ -2699,12 +2711,9 @@ try {
         message = "Analytic group Boolean discovery: " + message;
         return {};
       }
-      result = finish(*graph);
+      result = finish(*graph, message);
     }
-    if (!result && !planar_retry &&
-        message.find("Analytic spline crossings: Spline cut contacts need additional junction "
-                     "resolution") != std::string::npos)
-    {
+    if (!result && !planar_retry && needs_planar_endpoint_alignment(message)) {
       planar_retry.emplace(std::move(*graph), working.next_id);
     }
     return result;

@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 Blender Authors
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include "BLI_task.h"
 #include "SOL_boolean.hh"
 #include "SOL_boolean_replay.hh"
 
@@ -9,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -17,9 +19,27 @@ constexpr size_t max_replay_bytes = 128u * 1024u * 1024u;
 
 int usage(const char *program)
 {
-  std::cerr << "Usage: " << program << " <request.solidbool>\n";
+  std::cerr << "Usage: " << program << " <request.solidbool> [--accelerated]\n";
   return 2;
 }
+
+struct ReplayScheduler {
+  const bool enabled;
+
+  explicit ReplayScheduler(bool enabled) : enabled(enabled)
+  {
+    if (enabled) {
+      blender::BLI_task_scheduler_init();
+    }
+  }
+
+  ~ReplayScheduler()
+  {
+    if (enabled) {
+      blender::BLI_task_scheduler_exit();
+    }
+  }
+};
 
 bool read_request(const char *path, std::vector<uint8_t> &bytes, std::string &error)
 {
@@ -70,11 +90,13 @@ bool read_request(const char *path, std::vector<uint8_t> &bytes, std::string &er
 
 int main(int argc, char **argv)
 {
-  if (argc != 2) {
+  const bool accelerated = argc == 3 && std::string_view(argv[2]) == "--accelerated";
+  if (argc != 2 && !accelerated) {
     return usage(argv[0]);
   }
 
   try {
+    const ReplayScheduler scheduler(accelerated);
     std::vector<uint8_t> bytes;
     std::string error;
     if (!read_request(argv[1], bytes, error)) {
@@ -90,7 +112,13 @@ int main(int argc, char **argv)
       return 2;
     }
     const blender::solid::BooleanResult result = blender::solid::boolean_bodies_result(
-        replay->source, replay->first, replay->second, replay->operation);
+        replay->source,
+        replay->first,
+        replay->second,
+        replay->operation,
+        false,
+        accelerated ? blender::solid::BooleanBackend::Automatic :
+                      blender::solid::BooleanBackend::Native);
 
     std::cout << "Boolean replay: " << blender::solid::boolean_status_name(result.status) << '\n'
               << "Path: " << blender::solid::boolean_path_name(result.diagnostics.path) << '\n'

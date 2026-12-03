@@ -4,6 +4,8 @@
 
 #include "SOL_spline.hh"
 
+#include "BLI_array.hh"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -75,8 +77,8 @@ bool validate_poles(const std::vector<Vec3> &poles,
 }
 
 struct Basis {
-  size_t first = 0;
-  std::vector<long double> values, derivatives;
+  size_t first;
+  Array<long double, 8> values, derivatives;
 };
 
 /* Independently implemented Cox-de Boor recurrence and the derivative identity
@@ -84,28 +86,6 @@ struct Basis {
  *            - p*N_(i+1,p-1)/(U_(i+p+1)-U_(i+1)).
  * No OCCT implementation or runtime is used. Extended intermediates and a local
  * common weight scale avoid unnecessary overflow/underflow in homogeneous sums. */
-std::vector<long double> basis_values(const std::vector<double> &knots,
-                                      const size_t span,
-                                      const size_t degree,
-                                      const double parameter)
-{
-  std::vector<long double> values(degree + 1), left(degree + 1), right(degree + 1);
-  values[0] = 1;
-  for (size_t j = 1; j <= degree; ++j) {
-    left[j] = static_cast<long double>(parameter) - knots[span + 1 - j];
-    right[j] = static_cast<long double>(knots[span + j]) - parameter;
-    long double saved = 0;
-    for (size_t r = 0; r < j; ++r) {
-      const long double denominator = right[r + 1] + left[j - r];
-      const long double term = denominator == 0 ? 0 : values[r] / denominator;
-      values[r] = saved + right[r + 1] * term;
-      saved = left[j - r] * term;
-    }
-    values[j] = saved;
-  }
-  return values;
-}
-
 std::optional<Basis> basis(const std::vector<double> &knots,
                            const size_t count,
                            const int degree,
@@ -127,22 +107,37 @@ std::optional<Basis> basis(const std::vector<double> &knots,
     span = size_t(std::upper_bound(knots.begin() + p, knots.begin() + count + 1, parameter) -
                   knots.begin()) - 1;
   }
-  Basis result;
-  result.first = span - p;
-  result.values = basis_values(knots, span, p, parameter);
-  result.derivatives.resize(p + 1);
-  const auto lower = basis_values(knots, span, p - 1, parameter);
+  Basis result{span - p, Array<long double, 8>(p + 1, 0.L), Array<long double, 8>(p + 1, 0.L)};
+  Array<long double, 8> left(p + 1), right(p + 1);
+  result.values[0] = 1;
+  const auto advance = [&](size_t j) {
+    left[j] = static_cast<long double>(parameter) - knots[span + 1 - j];
+    right[j] = static_cast<long double>(knots[span + j]) - parameter;
+    long double saved = 0;
+    for (size_t r = 0; r < j; ++r) {
+      const long double denominator = right[r + 1] + left[j - r];
+      const long double term = denominator == 0 ? 0 : result.values[r] / denominator;
+      result.values[r] = saved + right[r + 1] * term;
+      saved = left[j - r] * term;
+    }
+    result.values[j] = saved;
+  };
+  for (size_t j = 1; j < p; ++j) {
+    advance(j);
+  }
+  // The derivative uses the degree-(p-1) values already computed by the recurrence.
   for (size_t j = 0; j <= p; ++j) {
     const size_t i = result.first + j;
     const long double first_den = static_cast<long double>(knots[i + p]) - knots[i];
     const long double last_den = static_cast<long double>(knots[i + p + 1]) - knots[i + 1];
     if (j && first_den != 0) {
-      result.derivatives[j] += p * lower[j - 1] / first_den;
+      result.derivatives[j] += p * result.values[j - 1] / first_den;
     }
     if (j < p && last_den != 0) {
-      result.derivatives[j] -= p * lower[j] / last_den;
+      result.derivatives[j] -= p * result.values[j] / last_den;
     }
   }
+  advance(p);
   return result;
 }
 

@@ -18,10 +18,11 @@ constexpr size_t max_affine_work = 1048576;
 std::vector<uint8_t> encode_flat_source(const Model &model);
 std::optional<Model> transform_complete_geometry(const Model &model,const Affine &matrix,
                                                  std::string *error = nullptr);
-/** Derive a temporary local frame for two spline bodies with distant
- * coordinates. Every spatial coefficient must translate exactly. */
+/** Derive an exactly reversible local frame for two spline bodies.
+ * Prefer this frame when the distance from the origin is large relative to the body. */
 std::optional<AffineSourceFrame> center_spline_boolean_operands(
-    const Model &model, std::span<const Id> first, std::span<const Id> second);
+    const Model &model, std::span<const Id> first, std::span<const Id> second,
+    bool &r_prefer_centered);
 /** Use the same exact temporary translation for a spline body and its finite
  * cutter sheet when the world-space sheet partition is unresolved. */
 std::optional<AffineSourceFrame> center_spline_sheet_operands(

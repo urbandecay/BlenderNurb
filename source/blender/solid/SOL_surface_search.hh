@@ -311,6 +311,17 @@ SurfacePatchCoverage certify_trimmed_surface_clearance(
     SurfacePatchCoverageOptions options,
     size_t &trim_work);
 
+/** Enclose a small clamped Bézier patch by restricting its homogeneous
+ * control net to the requested chart rectangle before bounding the poles. */
+std::optional<SurfaceBounds> bound_small_bezier_patch_hull(
+    const RationalBSplineSurface &spline, SurfaceDomain domain);
+
+/** Build a conservative exclusion test for trim intervals against a swept rational
+ * quadratic. A positive result excludes the complete target chart. */
+std::function<bool(double, double)> make_spline_sweep_trim_exclusion(
+    const Curve &curve, const SurfacePatch &target, const SurfacePatch *owner,
+    const Surface *projection_plane, int dropped_axis);
+
 struct ProjectedPlaneTrim {
   // The trim uses these two unchanged world coordinates.
   std::array<int, 2> axes;
@@ -387,5 +398,13 @@ SurfaceIntersectionSearch search_surface_intersections(
     const ParametricSurface &first,
     const ParametricSurface &second,
     SurfaceSearchOptions options = {});
+
+namespace detail {
+/** Stop the numerical search at the first regular trace in candidate order.
+ * The caller still needs a completeness proof or the full search. */
+SurfaceIntersectionSearch find_surface_intersection_proposal(const ParametricSurface &first,
+                                                             const ParametricSurface &second,
+                                                             SurfaceSearchOptions options);
+}  // namespace detail
 
 }  // namespace blender::solid

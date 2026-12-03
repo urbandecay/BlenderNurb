@@ -236,7 +236,8 @@ static std::optional<AffineSourceFrame> center_spline_operands(
     const Model &model,
     std::span<const Id> first,
     std::span<const Id> second,
-    bool require_spline_cutter)
+    bool require_spline_cutter,
+    bool *r_prefer_centered = nullptr)
 {
   if (first.empty() || second.empty() ||
       std::ranges::none_of(model.surfaces,
@@ -327,15 +328,21 @@ static std::optional<AffineSourceFrame> center_spline_operands(
   if (!reversible || !validate_source(model)) {
     return {};
   }
+  if (r_prefer_centered) {
+    const Vec3 offset = placement.translation;
+    const double distance = std::max({std::abs(offset.x), std::abs(offset.y), std::abs(offset.z)});
+    // For nearby bodies, keep the authored frame first so it can reuse the
+    // roundoff bounds of previously fitted trims. Center distant bodies first.
+    *r_prefer_centered = distance / diameter >= 8;
+  }
   return AffineSourceFrame{std::move(local), {placement}};
 }
 
 std::optional<AffineSourceFrame> center_spline_boolean_operands(
-    const Model &model, std::span<const Id> first, std::span<const Id> second)
+    const Model &model, std::span<const Id> first, std::span<const Id> second,
+    bool &r_prefer_centered)
 {
-  // Preserve the original coefficients and result frame for ordinary
-  // plane/spline cuts of two closed bodies.
-  return center_spline_operands(model, first, second, true);
+  return center_spline_operands(model, first, second, true, &r_prefer_centered);
 }
 
 std::optional<AffineSourceFrame> center_spline_sheet_operands(

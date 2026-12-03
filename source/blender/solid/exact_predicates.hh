@@ -13,6 +13,10 @@ namespace blender::solid::detail::exact {
 // Bounded expansion predicates retain the exact remainders of original double
 // coefficients. Reject arithmetic outside their representable product range;
 // never replace an uncertain endpoint incidence with a distance test.
+/** Fused product and sum. Close cancellation on extended-precision formats that support
+ * it can recover the exact residual directly from the stored significands. */
+long double fused_product_sum(long double a, long double b, long double c);
+
 using Expansion = std::vector<long double>;
 inline bool add_exact(Expansion &sum, long double value)
 {
@@ -38,7 +42,7 @@ inline bool accumulate_scaled(Expansion &sum, const Expansion &value, long doubl
     const long double product = term*factor;
     if (!std::isfinite(product) || (term != 0 && factor != 0 && std::abs(product) < floor))
       return false;
-    if (!add_exact(sum,std::fma(term,factor,-product)) || !add_exact(sum,product)) return false;
+    if (!add_exact(sum,fused_product_sum(term, factor, -product)) || !add_exact(sum,product)) return false;
   }
   return true;
 }

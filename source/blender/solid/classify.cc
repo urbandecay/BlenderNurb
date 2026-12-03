@@ -3976,16 +3976,142 @@ try {
     std::vector<SurfaceBounds> face_bounds;
     SurfaceBounds bounds;
     SurfaceBounds witness;
+    SurfaceBounds witnessed_extremes;
+    std::vector<std::pair<size_t, SurfaceBounds>> spline_borders;
     double tolerance = 1e-9;
     bool has_bounds = false;
     std::optional<int> orientation;
     bool checked_orientation = false;
   };
+  const auto boxes_disjoint = [](const SurfaceBounds &a, const SurfaceBounds &b) {
+    for (int axis = 0; axis < 3; ++axis) {
+      if (a.max[axis] < b.min[axis] || b.max[axis] < a.min[axis]) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool use_coarse_bounds = fixed_roots != 0;
+  const auto proves_no_cavity_owners = [&]() {
+    /* Positive-weight spline geometry stays in the hull of its authored poles.
+     * Use those enclosures only to rule out possible ownership. */
+    const auto include_poles = [&](SurfaceBounds &box, const auto &poles) {
+      for (const Vec3 pole : poles) {
+        include_bounds(box, {pole, pole});
+      }
+    };
+    std::vector<SurfaceBounds> root_bounds;
+    root_bounds.reserve(fixed_roots);
+    for (const auto &root : shells.first(fixed_roots)) {
+      if (root.empty()) {
+        return false;
+      }
+      SurfaceBounds box = empty;
+      for (Id id : root) {
+        const Face &face = *faces.at(id);
+        const Surface &support = *surfaces.at(face.surface);
+        if (support.kind == SurfaceKind::BSpline && support.spline &&
+            validate_spline(*support.spline))
+        {
+          include_poles(box, support.spline->poles);
+        }
+        else if (support.kind != SurfaceKind::Plane) {
+          return false;
+        }
+        const auto include_border = [&](const auto &loop) {
+          for (const Coedge &use : loop) {
+            const Edge &edge = *edges.at(use.edge);
+            const Curve &curve = *curves.at(edge.curve);
+            if (!std::isfinite(use.parameter_tolerance) || use.parameter_tolerance < 0) {
+              return false;
+            }
+            SurfaceBounds border = empty;
+            if (curve.kind == CurveKind::BSpline) {
+              const auto domain = curve.spline ? spline_domain(*curve.spline) : std::nullopt;
+              const auto [low, high] = std::minmax(edge.start, edge.end);
+              if (!domain || !(domain->min <= low && high <= domain->max) || low == high) {
+                return false;
+              }
+              include_poles(border, curve.spline->poles);
+            }
+            else {
+              const auto bounds = bound_curve(curve, edge.start, edge.end);
+              if (!bounds) {
+                return false;
+              }
+              border = *bounds;
+            }
+            include_bounds(box, padded_box(border, use.parameter_tolerance));
+          }
+          return true;
+        };
+        if (face.outer.empty() || !include_border(face.outer) ||
+            !std::ranges::all_of(face.holes, include_border))
+        {
+          return false;
+        }
+      }
+      box = padded_box(box, 0);
+      if (!finite(box.min) || !finite(box.max)) {
+        return false;
+      }
+      root_bounds.push_back(box);
+    }
+
+    // A cavity must lie wholly inside its owner. A boundary point proved outside
+    // the owner's bounds rules out that owner even if the boxes overlap.
+    for (const auto &candidate : shells.subspan(fixed_roots)) {
+      std::array<bool, 32> excluded{};
+      size_t possible_owners = root_bounds.size();
+      size_t remaining_witnesses = 64;
+      for (Id id : candidate) {
+        for (const Coedge &use : faces.at(id)->outer) {
+          if (remaining_witnesses == 0) {
+            return false;
+          }
+          --remaining_witnesses;
+          const Edge &edge = *edges.at(use.edge);
+          const double parameter = use.reversed ? edge.end : edge.start;
+          const auto point = bound_curve(*curves.at(edge.curve), parameter, parameter);
+          if (!point) {
+            return false;
+          }
+          for (size_t i = 0; i < root_bounds.size(); ++i) {
+            if (!excluded[i] && boxes_disjoint(*point, root_bounds[i])) {
+              excluded[i] = true;
+              --possible_owners;
+            }
+          }
+          if (possible_owners == 0) {
+            break;
+          }
+        }
+        if (possible_owners == 0) {
+          break;
+        }
+      }
+      if (possible_owners != 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto independent_shells = [&]() {
+    std::vector<CavityShellOwner> owners;
+    owners.reserve(shells.size());
+    for (size_t i = 0; i < shells.size(); ++i) {
+      owners.push_back({i, std::nullopt});
+    }
+    return owners;
+  };
+  if (use_coarse_bounds && fixed_roots < shells.size() && proves_no_cavity_owners()) {
+    return independent_shells();
+  }
   std::vector<Shell> geometry;
   geometry.reserve(shells.size());
   for (const std::vector<Id> &component : shells) {
     Shell &shell = geometry.emplace_back();
-    shell.bounds = empty;
+    shell.bounds = shell.witnessed_extremes = empty;
     shell.faces = component;
     if (component.empty() || !std::ranges::all_of(component, [&](Id id) {
           const Surface &support = *surfaces.at(faces.at(id)->surface);
@@ -3995,14 +4121,17 @@ try {
     {
       continue;
     }
-    const auto trimmed_bounds = bound_trimmed_spline_faces(model, component);
+    const auto trimmed_bounds = use_coarse_bounds ?
+                                    std::vector<std::optional<SurfaceBounds>>{} :
+                                    bound_trimmed_spline_faces(model, component);
     for (size_t index = 0; index < component.size(); ++index) {
       const Id id = component[index];
       const Face &face = *faces.at(id);
       const Surface &support = *surfaces.at(face.surface);
+      std::optional<SurfaceBounds> spline_bounds;
       SurfaceBounds bounds = empty;
       if (support.kind == SurfaceKind::BSpline) {
-        auto box = trimmed_bounds[index];
+        auto box = use_coarse_bounds ? std::nullopt : trimmed_bounds[index];
         if (!box) {
           const auto domain = spline_domain(*support.spline);
           if (domain) {
@@ -4011,10 +4140,14 @@ try {
                                         {(*domain)[0].max, (*domain)[1].max}});
           }
         }
+        if (!box && use_coarse_bounds) {
+          // A trim can have usable bounds even when the full support is too wide.
+          box = bound_trimmed_spline_faces(model, std::span(&id, 1)).front();
+        }
         if (!box) {
           throw std::runtime_error("Could not bound a native shell for cavity ownership");
         }
-        bounds = *box;
+        spline_bounds = *box;
       }
       const auto add_loop = [&](const std::vector<Coedge> &loop) {
         for (const Coedge &use : loop) {
@@ -4027,6 +4160,14 @@ try {
           for (int axis = 0; axis < 3; ++axis) {
             box->min[axis] = std::nextafter(box->min[axis] - use.parameter_tolerance, -inf);
             box->max[axis] = std::nextafter(box->max[axis] + use.parameter_tolerance, inf);
+            if (use_coarse_bounds) {
+              // An edge's upper bound caps the shell's minimum from above,
+              // and its lower bound caps the shell's maximum from below.
+              shell.witnessed_extremes.min[axis] = std::min(shell.witnessed_extremes.min[axis],
+                                                            box->max[axis]);
+              shell.witnessed_extremes.max[axis] = std::max(shell.witnessed_extremes.max[axis],
+                                                            box->min[axis]);
+            }
           }
           include_bounds(bounds, *box);
         }
@@ -4034,6 +4175,12 @@ try {
       add_loop(face.outer);
       for (const auto &hole : face.holes) {
         add_loop(hole);
+      }
+      if (spline_bounds) {
+        if (use_coarse_bounds) {
+          shell.spline_borders.emplace_back(index, bounds);
+        }
+        include_bounds(bounds, *spline_bounds);
       }
       if (const auto quadric = as_affine_quadric(model, support)) {
         const auto bound = bound_quadric_shell_face(*quadric, bounds);
@@ -4059,6 +4206,48 @@ try {
     include_bounds(shell.bounds, shell.witness);
     shell.has_bounds = true;
   }
+  if (use_coarse_bounds) {
+    const auto roots = std::span(geometry).first(fixed_roots);
+    const auto could_be_enclosed = [&](const Shell &inner) {
+      if (!inner.has_bounds) {
+        return false;
+      }
+      return std::ranges::any_of(roots, [&](const Shell &outer) {
+        if (!outer.has_bounds || boxes_disjoint(outer.bounds, inner.bounds)) {
+          return false;
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+          if (inner.witnessed_extremes.min[axis] < outer.bounds.min[axis] ||
+              outer.bounds.max[axis] < inner.witnessed_extremes.max[axis])
+          {
+            return false;
+          }
+        }
+        return true;
+      });
+    };
+    if (std::ranges::none_of(std::span(geometry).subspan(fixed_roots), could_be_enclosed)) {
+      // An unselected shell can first acquire an owner only among the fixed
+      // roots. With none able to do so, all components remain separate.
+      return independent_shells();
+    }
+    for (Shell &shell : geometry) {
+      if (!shell.has_bounds || shell.spline_borders.empty()) {
+        continue;
+      }
+      const auto refined = bound_trimmed_spline_faces(model, shell.faces);
+      for (auto &[index, border] : shell.spline_borders) {
+        if (refined[index]) {
+          include_bounds(border, *refined[index]);
+          shell.face_bounds[index] = border;
+        }
+      }
+      shell.bounds = shell.witness;
+      for (const auto &box : shell.face_bounds) {
+        include_bounds(shell.bounds, box);
+      }
+    }
+  }
 
   const auto orientation = [&](Shell &shell) {
     if (!shell.checked_orientation) {
@@ -4066,14 +4255,6 @@ try {
       shell.checked_orientation = true;
     }
     return shell.orientation;
-  };
-  const auto boxes_disjoint = [](const SurfaceBounds &a, const SurfaceBounds &b) {
-    for (int axis = 0; axis < 3; ++axis) {
-      if (a.max[axis] < b.min[axis] || b.max[axis] < a.min[axis]) {
-        return true;
-      }
-    }
-    return false;
   };
   size_t plane_work = 262144;
   const auto clears_plane = [&](const Shell &inner,
