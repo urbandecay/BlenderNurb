@@ -3292,19 +3292,24 @@ class VIEW3D_MT_particle_showhide(ShowHideMenu, Menu):
 class VIEW3D_MT_edit_mesh(Menu):
     bl_label = "Mesh"
 
-    def draw(self, _context):
+    def draw(self, context):
         layout = self.layout
 
         with_bullet = bpy.app.build_options.bullet
 
         layout.menu("VIEW3D_MT_transform")
         layout.menu("VIEW3D_MT_mirror")
+        if not context.edit_object.data.is_solid_model:
+            layout.operator("view3d.edit_mesh_mirror_across_plane")
         layout.menu("VIEW3D_MT_snap")
 
         layout.separator()
 
         layout.operator("mesh.duplicate_move", text="Duplicate")
         layout.menu("VIEW3D_MT_edit_mesh_extrude")
+        if not context.edit_object.data.is_solid_model:
+            layout.operator("view3d.edit_mesh_two_rail_sweep")
+            layout.operator("view3d.edit_mesh_place_profile")
 
         layout.separator()
 
@@ -3821,6 +3826,8 @@ class VIEW3D_MT_edit_mesh_faces(Menu):
 
         layout.separator()
 
+        if not context.edit_object.data.is_solid_model:
+            layout.operator("view3d.edit_mesh_cool_bool")
         layout.operator("mesh.intersect")
         layout.operator("mesh.intersect_boolean")
 

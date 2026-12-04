@@ -641,6 +641,60 @@ class _defs_edit_mesh:
     ))
 
     @ToolDef.from_fn
+    def place_profile():
+        def on_activate(context, _tool):
+            if not context.area or context.area.type != 'VIEW_3D' or not context.window:
+                return
+            context.space_data.show_region_tool_header = True
+            if any(op.bl_idname == "MESH_OT_place_profile" for op in context.window.modal_operators):
+                return
+            region = next((r for r in context.area.regions if r.type == 'WINDOW'), None)
+            if region is not None:
+                with context.temp_override(region=region):
+                    bpy.ops.mesh.place_profile('INVOKE_DEFAULT', from_tool=True)
+
+        def draw_settings(context, layout, tool):
+            if not context.region or context.region.type != 'TOOL_HEADER':
+                return
+            settings = tool.operator_properties("mesh.place_profile")
+            layout.prop(settings, "custom_normal")
+
+        return dict(
+            idname="builtin.place_profile",
+            label="Place Profile",
+            icon="ops.curve.extrude_move",
+            operator="mesh.place_profile",
+            on_activate=on_activate,
+            keymap=(),
+            cursor='CROSSHAIR',
+            draw_settings=draw_settings,
+        )
+
+    @ToolDef.from_fn
+    def two_rail_sweep():
+        def on_activate(context, _tool):
+            if context.space_data and context.space_data.type == 'VIEW_3D':
+                context.space_data.show_region_tool_header = True
+
+        def draw_settings(context, layout, _tool):
+            if not context.region or context.region.type != 'TOOL_HEADER':
+                return
+            settings = context.window_manager.operator_properties_last("mesh.sweep_two_rails")
+            row = layout.row(align=True)
+            row.operator("mesh.sweep_two_rails_store", text="Store Rails")
+            row.prop(settings, "scale_height")
+            row.operator("mesh.sweep_two_rails", text="Sweep").scale_height = settings.scale_height
+
+        return dict(
+            idname="builtin.two_rail_sweep",
+            label="Two Rail Sweep",
+            icon="ops.mesh.primitive_grid_add_gizmo",
+            operator="mesh.sweep_two_rails",
+            on_activate=on_activate,
+            draw_settings=draw_settings,
+        )
+
+    @ToolDef.from_fn
     def rip_region():
         def draw_settings(_context, layout, tool):
             props = tool.operator_properties("mesh.rip_move")
@@ -1014,6 +1068,68 @@ class _defs_edit_mesh:
             icon="ops.transform.push_pull",
             widget="VIEW3D_GGT_tool_generic_handle_normal",
             keymap=(),
+        )
+
+    @ToolDef.from_fn
+    def mirror_across_plane():
+        def on_activate(context, _tool):
+            if context.space_data and context.space_data.type == 'VIEW_3D':
+                context.space_data.show_region_tool_header = True
+
+        def draw_settings(context, layout, _tool, *, extra=False):
+            if not extra and (not context.region or context.region.type != 'TOOL_HEADER'):
+                return
+            settings = context.window_manager.operator_properties_last("mesh.mirror_across_plane")
+            layout.operator_context = 'EXEC_REGION_WIN'
+            if extra:
+                layout.operator("mesh.store_mirror_plane", text="Store Plane")
+                layout.prop(settings, "mirror_along_edge")
+                mirror = layout.operator("mesh.mirror_across_plane", text="Mirror Across Stored Plane")
+                mirror.use_stored_plane = True
+            else:
+                mirror = layout.operator("mesh.mirror_across_plane", text="Mirror")
+                layout.popover("TOPBAR_PT_tool_settings_extra", text="", icon='PREFERENCES')
+            mirror.mirror_along_edge = settings.mirror_along_edge
+
+        return dict(
+            idname="builtin.mirror_across_plane",
+            label="Mirror Across Plane",
+            icon="rna:MOD_MIRROR",
+            operator="mesh.mirror_across_plane",
+            on_activate=on_activate,
+            draw_settings=draw_settings,
+        )
+
+    @ToolDef.from_fn
+    def cool_bool():
+        def on_activate(context, _tool):
+            if context.space_data and context.space_data.type == 'VIEW_3D':
+                context.space_data.show_region_tool_header = True
+
+        def draw_settings(context, layout, _tool):
+            if not context.region or context.region.type != 'TOOL_HEADER':
+                return
+            settings = context.window_manager.operator_properties_last("mesh.cool_boolean")
+            row = layout.row(align=True)
+            row.operator_context = 'EXEC_REGION_WIN'
+            for mode, label in (
+                    ('UNION', "Union"),
+                    ('SUBTRACT', "Subtract"),
+                    ('INTERSECT', "Intersect"),
+                    ('SPLIT', "Split"),
+            ):
+                op = row.operator("mesh.cool_boolean", text=label)
+                op.operation_mode = mode
+                op.solver = settings.solver
+            layout.prop(settings, "solver", text="")
+
+        return dict(
+            idname="builtin.cool_bool",
+            label="Cool Bool",
+            icon="rna:MOD_BOOLEAN",
+            operator="mesh.cool_boolean",
+            on_activate=on_activate,
+            draw_settings=draw_settings,
         )
 
     @ToolDef.from_fn
@@ -3277,13 +3393,17 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
                 _defs_edit_mesh.extrude_individual,
                 _defs_edit_mesh.extrude_cursor,
             ),
+            _defs_edit_mesh.two_rail_sweep,
             None,
             *_tools_mesh_sketch,
             *_tools_mesh_sketch_extra,
             (
                 _defs_edit_mesh.extrude_along_path,
                 _defs_edit_mesh.carve_along_path,
+                _defs_edit_mesh.place_profile,
             ),
+            _defs_edit_mesh.cool_bool,
+            _defs_edit_mesh.mirror_across_plane,
             None,
             _defs_edit_mesh.inset,
             _defs_edit_mesh.bevel,

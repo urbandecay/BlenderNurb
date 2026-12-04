@@ -54,6 +54,8 @@
 #include "WM_api.hh"
 #include "WM_types.hh"
 
+#include "mesh_intern.hh"
+
 #define USE_ARRAY_STORE
 
 #ifdef USE_ARRAY_STORE
@@ -1147,6 +1149,11 @@ struct MeshUndoStep_Elem {
   UndoMesh data;
 };
 
+static constexpr StringRef edit_scene_property_names[] = {ed::mesh_sketch::annotations_name,
+                                                          ed::mesh_sketch::hidden_guides_name,
+                                                          mesh_place_profile_property_name,
+                                                          mesh_mirror_plane_property_name};
+
 /**
  * Scene & tool-setting data.
  * Used so edit-mesh selection settings follow the underlying mesh data.
@@ -1156,7 +1163,7 @@ struct MeshUndoStep_SceneData {
   eTool_UvSelectMode uv_selectmode;
   eTool_UvSticky uv_sticky;
   eTool_UvFlag uv_flag;
-  IDProperty *sketch_props[2];
+  IDProperty *edit_scene_props[ARRAY_SIZE(edit_scene_property_names)];
   struct Reference {
     UndoRefID id;
     IDProperty *property;
@@ -1165,9 +1172,6 @@ struct MeshUndoStep_SceneData {
   int num_sketch_refs;
 };
 
-static constexpr StringRef sketch_property_names[] = {ed::mesh_sketch::annotations_name,
-                                                      ed::mesh_sketch::hidden_guides_name};
-
 static void sketch_props_encode(MeshUndoStep_SceneData &data, const Scene &scene)
 {
   const IDProperty *properties = scene.id.properties;
@@ -1175,12 +1179,12 @@ static void sketch_props_encode(MeshUndoStep_SceneData &data, const Scene &scene
     return;
   }
   Vector<IDProperty *> references;
-  for (int i = 0; i < ARRAY_SIZE(sketch_property_names); i++) {
+  for (int i = 0; i < ARRAY_SIZE(edit_scene_property_names); i++) {
     if (const IDProperty *property = IDP_GetPropertyFromGroup(properties,
-                                                              sketch_property_names[i]))
+                                                              edit_scene_property_names[i]))
     {
-      data.sketch_props[i] = IDP_CopyProperty_ex(property, LIB_ID_CREATE_NO_USER_REFCOUNT);
-      IDP_foreach_property(data.sketch_props[i], 1 << IDP_ID, [&](IDProperty *reference) {
+      data.edit_scene_props[i] = IDP_CopyProperty_ex(property, LIB_ID_CREATE_NO_USER_REFCOUNT);
+      IDP_foreach_property(data.edit_scene_props[i], 1 << IDP_ID, [&](IDProperty *reference) {
         if (reference->data.pointer) {
           references.append(reference);
         }
@@ -1205,13 +1209,13 @@ static void sketch_props_decode(MeshUndoStep_SceneData &data, Scene &scene)
   for (int i = 0; i < data.num_sketch_refs; i++) {
     data.sketch_refs[i].property->data.pointer = data.sketch_refs[i].id.ptr;
   }
-  for (int i = 0; i < ARRAY_SIZE(sketch_property_names); i++) {
-    if (const IDProperty *property = data.sketch_props[i]) {
+  for (int i = 0; i < ARRAY_SIZE(edit_scene_property_names); i++) {
+    if (const IDProperty *property = data.edit_scene_props[i]) {
       IDP_ReplaceInGroup(IDP_EnsureProperties(&scene.id), IDP_CopyProperty(property));
     }
     else if (scene.id.properties) {
       if (IDProperty *existing = IDP_GetPropertyFromGroup(scene.id.properties,
-                                                          sketch_property_names[i]))
+                                                          edit_scene_property_names[i]))
       {
         IDP_FreeFromGroup(scene.id.properties, existing);
       }
@@ -1379,7 +1383,7 @@ static void mesh_undosys_step_free(UndoStep *us_p)
     undomesh_free_data(&elem->data);
   }
   MEM_delete(us->elems);
-  for (IDProperty *property : us->scene_data.sketch_props) {
+  for (IDProperty *property : us->scene_data.edit_scene_props) {
     if (property) {
       IDP_FreeProperty_ex(property, false);
     }

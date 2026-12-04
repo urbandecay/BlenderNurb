@@ -162,6 +162,18 @@ void MESH_OT_dupli_extrude_cursor(wmOperatorType *ot);
 
 void MESH_OT_extrude_along_path(wmOperatorType *ot);
 void MESH_OT_carve_along_path(wmOperatorType *ot);
+void MESH_OT_store_place_profile(wmOperatorType *ot);
+void MESH_OT_place_stored_profile(wmOperatorType *ot);
+void MESH_OT_place_profile(wmOperatorType *ot);
+inline constexpr char mesh_place_profile_property_name[] = ".mesh_place_profile";
+void MESH_OT_sweep_two_rails_store(wmOperatorType *ot);
+void MESH_OT_sweep_two_rails(wmOperatorType *ot);
+
+/* *** `editmesh_mirror_plane.cc` *** */
+
+inline constexpr char mesh_mirror_plane_property_name[] = ".mesh_mirror_plane";
+void MESH_OT_store_mirror_plane(wmOperatorType *ot);
+void MESH_OT_mirror_across_plane(wmOperatorType *ot);
 
 /* *** `editmesh_extrude_screw.cc` *** */
 
@@ -187,6 +199,10 @@ void MESH_OT_polybuild_delete_at_cursor(wmOperatorType *ot);
 /* *** `editmesh_inset.cc` *** */
 
 void MESH_OT_inset(wmOperatorType *ot);
+
+/* *** `editmesh_cool_boolean.cc` *** */
+
+void MESH_OT_cool_boolean(wmOperatorType *ot);
 
 /* *** `editmesh_intersect.cc` *** */
 
@@ -296,6 +312,8 @@ void MESH_OT_mark_sharp(wmOperatorType *ot);
 void MESH_OT_flip_normals(wmOperatorType *ot);
 void MESH_OT_solidify(wmOperatorType *ot);
 void MESH_OT_separate(wmOperatorType *ot);
+/** Separate an edit object's selection into an unselected object in the current undo step. */
+bool edbm_separate_selected_object(bContext *C, Object &object);
 /** Separate the active edit object's selection into an unselected object in the current undo step. */
 bool edbm_separate_selected_active(bContext *C);
 void MESH_OT_fill(wmOperatorType *ot);

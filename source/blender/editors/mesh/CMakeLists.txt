@@ -23,6 +23,7 @@ set(SRC
   editmesh_bevel.cc
   editmesh_bisect.cc
   editmesh_circularize.cc
+  editmesh_cool_boolean.cc
   editmesh_extrude.cc
   editmesh_extrude_path.cc
   editmesh_extrude_screw.cc
@@ -34,7 +35,9 @@ set(SRC
   editmesh_knife.cc
   editmesh_knife_project.cc
   editmesh_loopcut.cc
+  editmesh_mirror_plane.cc
   editmesh_path.cc
+  editmesh_place_profile.cc
   editmesh_polybuild.cc
   editmesh_preselect_edgering.cc
   editmesh_preselect_elem.cc
@@ -45,6 +48,7 @@ set(SRC
   editmesh_set_sharpness_by_angle.cc
   editmesh_space_edge_loops_evenly.cc
   editmesh_tools.cc
+  editmesh_two_rail_sweep.cc
   editmesh_undo.cc
   editmesh_utils.cc
   mesh_data.cc

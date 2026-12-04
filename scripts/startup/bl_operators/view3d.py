@@ -334,6 +334,58 @@ class VIEW3D_OT_edit_mesh_carve_along_path(Operator):
         return bpy.ops.wm.tool_set_by_id(name="builtin.carve_along_path")
 
 
+class VIEW3D_OT_edit_mesh_two_rail_sweep(Operator):
+    """Show the Two Rail Sweep tool controls"""
+    bl_label = "Two Rail Sweep"
+    bl_idname = "view3d.edit_mesh_two_rail_sweep"
+
+    @classmethod
+    def poll(cls, context):
+        return VIEW3D_OT_edit_mesh_extrude_along_path.poll(context)
+
+    def execute(self, _context):
+        return bpy.ops.wm.tool_set_by_id(name="builtin.two_rail_sweep")
+
+
+class VIEW3D_OT_edit_mesh_place_profile(Operator):
+    """Show the Place Profile tool controls"""
+    bl_label = "Place Profile"
+    bl_idname = "view3d.edit_mesh_place_profile"
+
+    @classmethod
+    def poll(cls, context):
+        return VIEW3D_OT_edit_mesh_extrude_along_path.poll(context)
+
+    def execute(self, _context):
+        return bpy.ops.wm.tool_set_by_id(name="builtin.place_profile")
+
+
+class VIEW3D_OT_edit_mesh_cool_bool(Operator):
+    """Open Cool Bool for the selected mesh islands"""
+    bl_label = "Cool Bool"
+    bl_idname = "view3d.edit_mesh_cool_bool"
+
+    @classmethod
+    def poll(cls, context):
+        return VIEW3D_OT_edit_mesh_extrude_along_path.poll(context)
+
+    def execute(self, _context):
+        return bpy.ops.wm.tool_set_by_id(name="builtin.cool_bool")
+
+
+class VIEW3D_OT_edit_mesh_mirror_across_plane(Operator):
+    """Open the tool for reflecting the selection across the highlighted flat mesh piece"""
+    bl_label = "Mirror Across Plane"
+    bl_idname = "view3d.edit_mesh_mirror_across_plane"
+
+    @classmethod
+    def poll(cls, context):
+        return VIEW3D_OT_edit_mesh_extrude_along_path.poll(context)
+
+    def execute(self, _context):
+        return bpy.ops.wm.tool_set_by_id(name="builtin.mirror_across_plane")
+
+
 class VIEW3D_OT_transform_gizmo_set(Operator):
     """Set the current transform gizmo"""
     bl_label = "Transform Gizmo Set"
@@ -415,6 +467,10 @@ classes = (
     VIEW3D_OT_edit_mesh_extrude_cursor,
     VIEW3D_OT_edit_mesh_extrude_along_path,
     VIEW3D_OT_edit_mesh_carve_along_path,
+    VIEW3D_OT_edit_mesh_two_rail_sweep,
+    VIEW3D_OT_edit_mesh_cool_bool,
+    VIEW3D_OT_edit_mesh_mirror_across_plane,
+    VIEW3D_OT_edit_mesh_place_profile,
     VIEW3D_OT_transform_gizmo_set,
     VIEW3D_FH_camera_background_image,
     VIEW3D_FH_vdb_volume,

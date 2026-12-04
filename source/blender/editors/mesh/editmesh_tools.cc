@@ -4361,14 +4361,14 @@ static bool mesh_separate_selected(Main *bmain,
   return (base_new != nullptr);
 }
 
-bool edbm_separate_selected_active(bContext *C)
+bool edbm_separate_selected_object(bContext *C, Object &object)
 {
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
-  Base *base = BKE_view_layer_active_base_get(view_layer);
-  if (base == nullptr || base->object != CTX_data_edit_object(C)) {
+  Base *base = BKE_view_layer_base_find(view_layer, &object);
+  if (base == nullptr || !(object.mode & OB_MODE_EDIT)) {
     return false;
   }
   if (!mesh_separate_selected(
@@ -4380,6 +4380,12 @@ bool edbm_separate_selected_active(bContext *C)
   WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, nullptr);
   ED_outliner_select_sync_from_object_tag(C);
   return true;
+}
+
+bool edbm_separate_selected_active(bContext *C)
+{
+  Object *object = CTX_data_edit_object(C);
+  return object && object == CTX_data_active_object(C) && edbm_separate_selected_object(C, *object);
 }
 
 /**

@@ -8037,6 +8037,7 @@ def generate_keymaps(params=None):
         km_3d_view_tool_edit_mesh_extrude_region(params),
         km_3d_view_tool_edit_mesh_sweep_path(params, "Extrude Along Path", "mesh.extrude_along_path"),
         km_3d_view_tool_edit_mesh_sweep_path(params, "Carve Along Path", "mesh.carve_along_path"),
+        km_3d_view_tool_edit_mesh_sweep_path(params, "Place Profile", "mesh.place_profile"),
         km_3d_view_tool_edit_mesh_extrude_manifold(params),
         km_3d_view_tool_edit_mesh_extrude_along_normals(params),
         km_3d_view_tool_edit_mesh_extrude_individual(params),

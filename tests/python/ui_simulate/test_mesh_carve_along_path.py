@@ -89,7 +89,10 @@ def carve_face_boundary():
     t.assertEqual(topology(), original)
     t.assertNotIn('MESH_OT_carve_along_path', modal())
 
-    # Cycling the toolbar group selects the sibling tool and then Carve again.
+    # Cycling the toolbar group visits both siblings before returning to Carve.
+    with context():
+        bpy.ops.wm.tool_set_by_id(name="builtin.extrude_along_path", cycle=True)
+    t.assertEqual(active_tool(), 'builtin.place_profile')
     with context():
         bpy.ops.wm.tool_set_by_id(name="builtin.extrude_along_path", cycle=True)
     t.assertEqual(active_tool(), 'builtin.extrude_along_path')

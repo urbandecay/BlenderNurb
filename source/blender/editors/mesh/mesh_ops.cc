@@ -64,6 +64,13 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_spin);
   WM_operatortype_append(MESH_OT_extrude_along_path);
   WM_operatortype_append(MESH_OT_carve_along_path);
+  WM_operatortype_append(MESH_OT_store_place_profile);
+  WM_operatortype_append(MESH_OT_place_stored_profile);
+  WM_operatortype_append(MESH_OT_place_profile);
+  WM_operatortype_append(MESH_OT_sweep_two_rails_store);
+  WM_operatortype_append(MESH_OT_sweep_two_rails);
+  WM_operatortype_append(MESH_OT_store_mirror_plane);
+  WM_operatortype_append(MESH_OT_mirror_across_plane);
   WM_operatortype_append(MESH_OT_screw);
 
   WM_operatortype_append(MESH_OT_extrude_region);
@@ -170,6 +177,7 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_bridge_edge_loops);
   WM_operatortype_append(MESH_OT_inset);
   WM_operatortype_append(MESH_OT_offset_edge_loops);
+  WM_operatortype_append(MESH_OT_cool_boolean);
   WM_operatortype_append(MESH_OT_intersect);
   WM_operatortype_append(MESH_OT_intersect_boolean);
   WM_operatortype_append(MESH_OT_face_split_by_edges);
