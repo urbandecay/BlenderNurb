@@ -174,6 +174,10 @@ void MESH_OT_sweep_two_rails(wmOperatorType *ot);
 inline constexpr char mesh_mirror_plane_property_name[] = ".mesh_mirror_plane";
 void MESH_OT_store_mirror_plane(wmOperatorType *ot);
 void MESH_OT_mirror_across_plane(wmOperatorType *ot);
+bool edbm_weld_tools_poll(bContext *C);
+void MESH_OT_split_edges_at_intersections(wmOperatorType *ot);
+void MESH_OT_weld_edges(wmOperatorType *ot);
+void MESH_OT_face_weld(wmOperatorType *ot);
 
 /* *** `editmesh_extrude_screw.cc` *** */
 
@@ -249,6 +253,7 @@ void MESH_OT_select_linked_pick(wmOperatorType *ot);
 void MESH_OT_select_face_by_sides(wmOperatorType *ot);
 void MESH_OT_select_by_pole_count(wmOperatorType *ot);
 void MESH_OT_select_loose(wmOperatorType *ot);
+void MESH_OT_select_loose_parts(wmOperatorType *ot);
 void MESH_OT_select_mirror(wmOperatorType *ot);
 void MESH_OT_select_more(wmOperatorType *ot);
 void MESH_OT_select_less(wmOperatorType *ot);

@@ -138,6 +138,7 @@ set(SRC
   engines/select/select_engine.cc
   engines/select/select_instance.cc
   engines/overlay/overlay_engine.cc
+  engines/overlay/overlay_axis_edge_highlight.cc
   engines/overlay/overlay_instance.cc
   engines/overlay/overlay_mode_transfer.cc
   engines/overlay/overlay_shader.cc
@@ -233,6 +234,7 @@ set(SRC
   engines/overlay/overlay_attribute_text.hh
   engines/overlay/overlay_attribute_viewer.hh
   engines/overlay/overlay_axes.hh
+  engines/overlay/overlay_axis_edge_highlight.hh
   engines/overlay/overlay_background.hh
   engines/overlay/overlay_base.hh
   engines/overlay/overlay_bounds.hh

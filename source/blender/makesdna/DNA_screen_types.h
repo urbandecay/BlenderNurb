@@ -777,6 +777,8 @@ enum eRegion_Flag : short {
   RGN_FLAG_POLL_FAILED = (1 << 10),
   RGN_FLAG_RESIZE_RESPECT_BUTTON_SECTIONS = (1 << 11),
   RGN_FLAG_INDICATE_OVERFLOW = (1 << 12),
+  /** Anchor a floating region to the right side of the available space. */
+  RGN_FLAG_FLOAT_ALIGN_RIGHT = (1 << 13),
 };
 ENUM_OPERATORS(eRegion_Flag)
 

@@ -26,6 +26,7 @@ struct wmTimer;
 struct wmWindow;
 struct wmWindowManager;
 struct Main;
+struct ReportList;
 
 struct wmPaintCursor {
   wmPaintCursor *next, *prev;
@@ -44,6 +45,7 @@ struct wmPaintCursor {
  * call to avoid leaking memory when trying to exit from within operators.
  */
 void wm_exit_schedule_delayed(const bContext *C);
+bool wm_restart_schedule_delayed(bContext *C, ReportList *reports);
 
 /**
  * Context is allowed to be NULL, do not free wm itself `lib_id.cc`.

@@ -273,6 +273,9 @@ enum eView3DOverlay_Flag : int {
   V3D_OVERLAY_SHOW_LIGHT_COLORS = (1 << 17),
   V3D_OVERLAY_VIEWER_ATTRIBUTE_TEXT = (1 << 18),
   V3D_OVERLAY_PERFORMANCE = (1 << 19),
+  V3D_OVERLAY_AXIS_EDGES = (1 << 20),
+  V3D_OVERLAY_AXIS_EDGES_XRAY = (1 << 21),
+  V3D_OVERLAY_AXIS_EDGES_OTHER = (1 << 22),
 };
 ENUM_OPERATORS(eView3DOverlay_Flag)
 
@@ -628,8 +631,11 @@ struct View3DOverlay {
   float wireframe_threshold = 1.0f;
   float wireframe_opacity = 1.0f;
   float retopology_offset = 0.01f;
-  /* Reserved for the removed Grease Pencil overlay fields (11 floats and one int). */
-  char _pad_gpencil_overlay[48] = {};
+  /** Maximum angle in radians from a world axis, and line width in pixels before UI scaling. */
+  float axis_edge_angle = 0.017453292f;
+  float axis_edge_width = 3.0f;
+  /* Remaining space reserved from removed Grease Pencil overlay fields. */
+  char _pad_gpencil_overlay[40] = {};
 
   /** Handles display type for curves. */
   eHandleDisplay handle_display = CURVE_HANDLE_SELECTED;

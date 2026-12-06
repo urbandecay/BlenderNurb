@@ -4109,7 +4109,10 @@ static wmOperatorStatus wm_save_as_mainfile_exec(bContext *C, wmOperator *op)
 
   ED_file_read_bookmarks();
 
-  if (!is_save_as && RNA_boolean_get(op->ptr, "exit")) {
+  if (!use_save_as_copy && RNA_boolean_get(op->ptr, "restart_after_save")) {
+    wm_restart_schedule_delayed(C, op->reports);
+  }
+  else if (!is_save_as && RNA_boolean_get(op->ptr, "exit")) {
     wm_exit_schedule_delayed(C);
   }
 
@@ -4185,6 +4188,10 @@ void WM_OT_save_as_mainfile(wmOperatorType *ot)
       "Save Copy",
       "Save a copy of the actual working state but does not make saved file active");
   RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+
+  prop = RNA_def_boolean(
+      ot->srna, "restart_after_save", false, "Restart", "Restart Blender after saving");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
 
   prop = RNA_def_boolean(
       ot->srna,
@@ -4289,6 +4296,10 @@ void WM_OT_save_mainfile(wmOperatorType *ot)
                   "Remap relative paths when saving to a different directory");
 
   prop = RNA_def_boolean(ot->srna, "exit", false, "Exit", "Exit Blender after saving");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+
+  prop = RNA_def_boolean(
+      ot->srna, "restart_after_save", false, "Restart", "Restart Blender after saving");
   RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
 
   prop = RNA_def_boolean(ot->srna,
@@ -4900,6 +4911,13 @@ void wm_save_file_overwrite_dialog(bContext *C, wmOperator *op)
 
 static char save_images_when_file_is_closed = true;
 
+static void wm_restart_after_file_close(bContext *C, void * /*user_data*/)
+{
+  if (!wm_restart_schedule_delayed(C, CTX_wm_reports(C))) {
+    WM_report_banner_show(CTX_wm_manager(C), CTX_wm_window(C));
+  }
+}
+
 static void wm_block_file_close_cancel(bContext *C, void *arg_block, void * /*arg_data*/)
 {
   wmWindow *win = CTX_wm_window(C);
@@ -4944,33 +4962,34 @@ static void wm_block_file_close_save(bContext *C, void *arg_block, void *arg_dat
     }
   }
 
-  bool file_has_been_saved_before = BKE_main_blendfile_path(bmain)[0] != '\0';
+  const bool restarting = callback->exec == wm_restart_after_file_close;
+  const bool file_has_been_saved_before = BKE_main_blendfile_path(bmain)[0] != '\0';
+  const bool needs_save_as = file_has_been_saved_before &&
+                             (bmain->has_forward_compatibility_issues ||
+                              bmain->colorspace.is_missing_opencolorio_config);
 
-  if (file_has_been_saved_before) {
-    if (bmain->has_forward_compatibility_issues || bmain->colorspace.is_missing_opencolorio_config)
-    {
-      /* Need to invoke to get the file-browser and choose where to save the new file.
-       * This also makes it impossible to keep on going with current operation, which is why
-       * callback cannot be executed anymore.
-       *
-       * This is the same situation as what happens when the file has never been saved before
-       * (outer `else` statement, below). */
+  if (!file_has_been_saved_before || needs_save_as) {
+    /* The file browser owns the save from here. Continue the restart only after a successful
+     * save, so canceling the browser leaves the current session running. */
+    const char *save_operator = needs_save_as ? "WM_OT_save_as_mainfile" : "WM_OT_save_mainfile";
+    if (restarting && execute_callback) {
+      PointerRNA properties = WM_operator_properties_create(save_operator);
+      RNA_boolean_set(&properties, "restart_after_save", true);
       WM_operator_name_call(
-          C, "WM_OT_save_as_mainfile", wm::OpCallContext::InvokeDefault, nullptr, nullptr);
-      execute_callback = false;
+          C, save_operator, wm::OpCallContext::InvokeDefault, &properties, nullptr);
+      WM_operator_properties_free(&properties);
     }
     else {
-      const wmOperatorStatus status = WM_operator_name_call(
-          C, "WM_OT_save_mainfile", wm::OpCallContext::ExecDefault, nullptr, nullptr);
-      if (status & OPERATOR_CANCELLED) {
-        execute_callback = false;
-      }
+      WM_operator_name_call(C, save_operator, wm::OpCallContext::InvokeDefault, nullptr, nullptr);
     }
+    execute_callback = false;
   }
   else {
-    WM_operator_name_call(
-        C, "WM_OT_save_mainfile", wm::OpCallContext::InvokeDefault, nullptr, nullptr);
-    execute_callback = false;
+    const wmOperatorStatus status = WM_operator_name_call(
+        C, "WM_OT_save_mainfile", wm::OpCallContext::ExecDefault, nullptr, nullptr);
+    if ((status & OPERATOR_CANCELLED) || (restarting && !(status & OPERATOR_FINISHED))) {
+      execute_callback = false;
+    }
   }
 
   if (execute_callback) {
@@ -5189,6 +5208,13 @@ void wm_close_file_dialog(bContext *C, wmGenericCallback *post_action)
   else {
     WM_generic_callback_free(post_action);
   }
+}
+
+void wm_restart_file_dialog(bContext *C)
+{
+  wmGenericCallback *callback = MEM_new_zeroed<wmGenericCallback>(__func__);
+  callback->exec = wm_restart_after_file_close;
+  wm_close_file_dialog(C, callback);
 }
 
 bool wm_operator_close_file_dialog_if_needed(bContext *C,

@@ -26,6 +26,7 @@ class STATUSBAR_HT_header(Header):
 
         row = layout.row()
         row.alignment = 'RIGHT'
+        row.operator("wm.restart_blender", text="Restart", icon='FILE_REFRESH')
 
         # Stats & Info
         layout.template_status_info()

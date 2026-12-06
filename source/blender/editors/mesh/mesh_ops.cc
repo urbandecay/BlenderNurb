@@ -37,6 +37,7 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_select_face_by_sides);
   WM_operatortype_append(MESH_OT_select_by_pole_count);
   WM_operatortype_append(MESH_OT_select_loose);
+  WM_operatortype_append(MESH_OT_select_loose_parts);
   WM_operatortype_append(MESH_OT_select_mirror);
   WM_operatortype_append(MESH_OT_normals_make_consistent);
   WM_operatortype_append(MESH_OT_merge);
@@ -71,6 +72,9 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_sweep_two_rails);
   WM_operatortype_append(MESH_OT_store_mirror_plane);
   WM_operatortype_append(MESH_OT_mirror_across_plane);
+  WM_operatortype_append(MESH_OT_split_edges_at_intersections);
+  WM_operatortype_append(MESH_OT_weld_edges);
+  WM_operatortype_append(MESH_OT_face_weld);
   WM_operatortype_append(MESH_OT_screw);
 
   WM_operatortype_append(MESH_OT_extrude_region);

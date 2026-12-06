@@ -39,6 +39,9 @@
 #include "WM_api.hh"
 #include "WM_types.hh"
 
+#include "UI_interface.hh"
+#include "UI_interface_layout.hh"
+
 #include "RNA_access.hh"
 #include "RNA_define.hh"
 #include "RNA_enum_types.hh"
@@ -4868,6 +4871,115 @@ void MESH_OT_select_loose(wmOperatorType *ot)
 
   /* Props. */
   RNA_def_boolean(ot->srna, "extend", false, "Extend", "Extend the selection");
+}
+
+static wmOperatorStatus edbm_select_loose_parts_exec(bContext *C, wmOperator *op)
+{
+  const Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  const Vector<Object *> objects = BKE_view_layer_array_from_objects_in_edit_mode_unique_data(
+      *bmain, scene, view_layer, CTX_wm_view3d(C));
+  const bool vertices = RNA_boolean_get(op->ptr, "vertices");
+  const bool edges = RNA_boolean_get(op->ptr, "edges");
+  const bool ngons = RNA_boolean_get(op->ptr, "ngons");
+  const bool triangles = RNA_boolean_get(op->ptr, "triangles");
+  const bool area = RNA_boolean_get(op->ptr, "area");
+  const float max_area = RNA_float_get(op->ptr, "max_area");
+  Array<Vector<BMElem *>> matches(objects.size());
+  int matched_modes = 0;
+  for (const int i : objects.index_range()) {
+    BMesh *bm = BKE_editmesh_from_object(objects[i])->bm;
+    BMIter iter;
+    if (vertices) {
+      BMVert *vert;
+      BM_ITER_MESH (vert, &iter, bm, BM_VERTS_OF_MESH) {
+        if (!vert->e && !BM_elem_flag_test(vert, BM_ELEM_HIDDEN)) {
+          matches[i].append(reinterpret_cast<BMElem *>(vert));
+          matched_modes |= SCE_SELECT_VERTEX;
+        }
+      }
+    }
+    if (edges) {
+      BMEdge *edge;
+      BM_ITER_MESH (edge, &iter, bm, BM_EDGES_OF_MESH) {
+        if (BM_edge_is_wire(edge) && !BM_elem_flag_test(edge, BM_ELEM_HIDDEN)) {
+          matches[i].append(reinterpret_cast<BMElem *>(edge));
+          matched_modes |= SCE_SELECT_EDGE;
+        }
+      }
+    }
+    if (ngons || triangles || area) {
+      BMFace *face;
+      BM_ITER_MESH (face, &iter, bm, BM_FACES_OF_MESH) {
+        if (!BM_elem_flag_test(face, BM_ELEM_HIDDEN) &&
+            ((ngons && face->len > 4) || (triangles && face->len == 3) ||
+             (area && BM_face_calc_area(face) <= max_area)))
+        {
+          matches[i].append(reinterpret_cast<BMElem *>(face));
+          matched_modes |= SCE_SELECT_FACE;
+        }
+      }
+    }
+  }
+
+  if (matched_modes != 0) {
+    const int required_mode_index = bitscan_forward_i(matched_modes);
+    const short current_mode = scene->toolsettings->selectmode;
+    /* Vertex mode can select edges and faces, and edge mode can select faces. */
+    if (current_mode == 0 || bitscan_forward_i(current_mode) > required_mode_index) {
+      EDBM_selectmode_set_multi_ex(scene, objects, short(1 << required_mode_index));
+    }
+  }
+
+  for (const int i : objects.index_range()) {
+    Object *object = objects[i];
+    BMEditMesh *em = BKE_editmesh_from_object(object);
+    EDBM_flag_disable_all(em, BM_ELEM_SELECT);
+    for (BMElem *elem : matches[i]) {
+      BM_elem_select_set(em->bm, elem, true);
+    }
+    EDBM_selectmode_flush(em);
+    DEG_id_tag_update(object->data, ID_RECALC_SELECT);
+    WM_event_add_notifier(C, NC_GEOM | ND_SELECT, object->data);
+  }
+  if (matched_modes == 0) {
+    BKE_report(op->reports, RPT_INFO, "No matching visible geometry");
+  }
+  /* Keep the operation adjustable even when the current settings find nothing. */
+  return OPERATOR_FINISHED;
+}
+
+static void edbm_select_loose_parts_ui(bContext * /*C*/, wmOperator *op)
+{
+  ui::Layout &column = op->layout->column(true);
+  for (const char *property : {"vertices", "edges", "ngons", "triangles", "area"}) {
+    column.prop(op->ptr, property, UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  }
+  ui::Layout &limit = column.row(false);
+  limit.active_set(RNA_boolean_get(op->ptr, "area"));
+  limit.prop(op->ptr, "max_area", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+}
+
+void MESH_OT_select_loose_parts(wmOperatorType *ot)
+{
+  ot->name = "Select Loose";
+  ot->description = "Select all geometry that matches any enabled filter";
+  ot->idname = "MESH_OT_select_loose_parts";
+  ot->exec = edbm_select_loose_parts_exec;
+  ot->poll = ED_operator_editmesh;
+  ot->ui = edbm_select_loose_parts_ui;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_HUD_RIGHT;
+
+  RNA_def_boolean(ot->srna, "vertices", true, "Loose Vertices", "Select vertices with no edges");
+  RNA_def_boolean(ot->srna, "edges", true, "Loose Edges", "Select edges with no faces");
+  RNA_def_boolean(ot->srna, "ngons", false, "N-gons", "Select faces with more than four sides");
+  RNA_def_boolean(ot->srna, "triangles", false, "Triangles", "Select faces with three sides");
+  RNA_def_boolean(
+      ot->srna, "area", false, "Small Faces", "Select faces at or below the maximum area");
+  PropertyRNA *prop = RNA_def_float(
+      ot->srna, "max_area", 0.02f, 0.0f, FLT_MAX, "Max Area", "Maximum face area", 0.0f, 1.0f);
+  RNA_def_property_subtype(prop, PropertySubType(PROP_UNIT_AREA));
 }
 
 /** \} */

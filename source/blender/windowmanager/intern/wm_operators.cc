@@ -40,6 +40,7 @@
 #include "BLT_translation.hh"
 
 #include "BLI_dial_2d.h"
+#include "BLI_fileops.h"
 #include "BLI_listbase.h"
 #include "BLI_math_rotation.h"
 #include "BLI_math_vector.h"
@@ -2431,6 +2432,28 @@ static void WM_OT_quit_blender(wmOperatorType *ot)
   ot->exec = wm_exit_blender_exec;
 }
 
+static wmOperatorStatus wm_restart_blender_exec(bContext *C, wmOperator *op)
+{
+  const Main *bmain = CTX_data_main(C);
+  const char *filepath = BKE_main_blendfile_path(bmain);
+  if (wm_file_or_session_data_has_unsaved_changes(bmain, CTX_wm_manager(C)) ||
+      (filepath[0] && !BLI_is_file(filepath)))
+  {
+    wm_restart_file_dialog(C);
+    return OPERATOR_INTERFACE;
+  }
+  return wm_restart_schedule_delayed(C, op->reports) ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
+}
+
+static void WM_OT_restart_blender(wmOperatorType *ot)
+{
+  ot->name = "Restart Blender";
+  ot->idname = "WM_OT_restart_blender";
+  ot->description = "Restart this Blender build and reopen the current saved file";
+  ot->exec = wm_restart_blender_exec;
+  ot->poll = WM_operator_winactive;
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -4229,6 +4252,7 @@ void wm_operatortypes_register()
   WM_operatortype_append(WM_OT_read_factory_userpref);
   WM_operatortype_append(WM_OT_window_fullscreen_toggle);
   WM_operatortype_append(WM_OT_quit_blender);
+  WM_operatortype_append(WM_OT_restart_blender);
   WM_operatortype_append(WM_OT_open_mainfile);
   WM_operatortype_append(WM_OT_revert_mainfile);
   WM_operatortype_append(WM_OT_link);

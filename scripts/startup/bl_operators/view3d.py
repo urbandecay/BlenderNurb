@@ -386,6 +386,19 @@ class VIEW3D_OT_edit_mesh_mirror_across_plane(Operator):
         return bpy.ops.wm.tool_set_by_id(name="builtin.mirror_across_plane")
 
 
+class VIEW3D_OT_edit_mesh_weld_tools(Operator):
+    """Open the edge split, edge weld, and face weld controls"""
+    bl_label = "Split and Weld"
+    bl_idname = "view3d.edit_mesh_weld_tools"
+
+    @classmethod
+    def poll(cls, context):
+        return VIEW3D_OT_edit_mesh_extrude_along_path.poll(context)
+
+    def execute(self, _context):
+        return bpy.ops.wm.tool_set_by_id(name="builtin.weld_tools")
+
+
 class VIEW3D_OT_transform_gizmo_set(Operator):
     """Set the current transform gizmo"""
     bl_label = "Transform Gizmo Set"
@@ -470,6 +483,7 @@ classes = (
     VIEW3D_OT_edit_mesh_two_rail_sweep,
     VIEW3D_OT_edit_mesh_cool_bool,
     VIEW3D_OT_edit_mesh_mirror_across_plane,
+    VIEW3D_OT_edit_mesh_weld_tools,
     VIEW3D_OT_edit_mesh_place_profile,
     VIEW3D_OT_transform_gizmo_set,
     VIEW3D_FH_camera_background_image,

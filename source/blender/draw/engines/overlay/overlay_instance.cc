@@ -14,6 +14,7 @@
 #include "BKE_paint.hh"
 
 #include "draw_debug.hh"
+#include "overlay_axis_edge_highlight.hh"
 #include "overlay_instance.hh"
 
 namespace blender::draw::overlay {
@@ -903,6 +904,7 @@ void Instance::draw_v3d(Manager &manager, View &view)
 
     background.draw_output(resources.overlay_output_color_only_fb, manager, view);
     anti_aliasing.draw_output(resources.overlay_output_color_only_fb, manager, view);
+    draw_axis_edge_highlight(resources, state, view);
     cursor.draw_output(resources.overlay_output_color_only_fb, manager, view);
 
     draw_text(resources.overlay_output_color_only_fb);

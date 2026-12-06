@@ -29,6 +29,7 @@ set(SRC
   editmesh_extrude_screw.cc
   editmesh_extrude_spin.cc
   editmesh_extrude_spin_gizmo.cc
+  editmesh_face_weld.cc
   editmesh_flatten.cc
   editmesh_inset.cc
   editmesh_intersect.cc
@@ -51,6 +52,7 @@ set(SRC
   editmesh_two_rail_sweep.cc
   editmesh_undo.cc
   editmesh_utils.cc
+  editmesh_weld_tools.cc
   mesh_data.cc
   meshdeform_bind.cc
   mesh_join.cc
@@ -67,6 +69,7 @@ set(LIB
   PRIVATE bf::blenlib
   PRIVATE bf::blentranslation
   PRIVATE bf::bmesh
+  PRIVATE bf::dependencies::optional::gmp
   PRIVATE bf::depsgraph
   PRIVATE bf::dna
   PRIVATE bf::draw

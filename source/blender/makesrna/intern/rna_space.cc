@@ -1200,6 +1200,19 @@ static void rna_SpaceView3D_use_local_camera_set(PointerRNA *ptr, bool value)
   }
 }
 
+static float rna_View3DOverlay_axis_edge_angle_get(PointerRNA *ptr)
+{
+  const float angle = static_cast<View3D *>(ptr->data)->overlay.axis_edge_angle;
+  /* Saved viewports predating this overlay have zero in these fields. */
+  return angle > 0.0f ? angle : View3DOverlay{}.axis_edge_angle;
+}
+
+static float rna_View3DOverlay_axis_edge_width_get(PointerRNA *ptr)
+{
+  const float width = static_cast<View3D *>(ptr->data)->overlay.axis_edge_width;
+  return width > 0.0f ? width : View3DOverlay{}.axis_edge_width;
+}
+
 static float rna_View3DOverlay_GridScaleUnit_get(PointerRNA *ptr)
 {
   View3D *v3d = static_cast<View3D *>(ptr->data);
@@ -5154,6 +5167,45 @@ static void rna_def_space_view3d_overlay(BlenderRNA *brna)
                            "(1.0 for opaque)");
   RNA_def_property_range(prop, 0.0f, 1.0f);
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
+
+  prop = RNA_def_property(srna, "show_axis_edges", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", V3D_OVERLAY_AXIS_EDGES);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop,
+                           "Axis Edge Highlighter",
+                           "Color the active mesh edges aligned with world X (red), Y (green), "
+                           "or Z (blue)");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
+
+  prop = RNA_def_property(srna, "show_axis_edges_xray", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", V3D_OVERLAY_AXIS_EDGES_XRAY);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "X-Ray", "Show highlighted edges through surfaces");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
+
+  prop = RNA_def_property(srna, "show_axis_edges_other", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", V3D_OVERLAY_AXIS_EDGES_OTHER);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Other Edges", "Also draw edges outside the axis tolerance in gray");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
+
+  prop = RNA_def_property(srna, "axis_edge_angle", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_float_sdna(prop, nullptr, "overlay.axis_edge_angle");
+  RNA_def_property_float_funcs(prop, "rna_View3DOverlay_axis_edge_angle_get", nullptr, nullptr);
+  RNA_def_property_range(prop, DEG2RADF(0.01f), DEG2RADF(45.0f));
+  RNA_def_property_ui_range(prop, DEG2RADF(0.01f), DEG2RADF(45.0f), 1, 2);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Axis Tolerance", "Maximum angle between an edge and a world axis");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
+
+  prop = RNA_def_property(srna, "axis_edge_width", PROP_FLOAT, PROP_PIXEL);
+  RNA_def_property_float_sdna(prop, nullptr, "overlay.axis_edge_width");
+  RNA_def_property_float_funcs(prop, "rna_View3DOverlay_axis_edge_width_get", nullptr, nullptr);
+  RNA_def_property_range(prop, 1.0f, 12.0f);
+  RNA_def_property_ui_range(prop, 1.0f, 12.0f, 1, 1);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Line Thickness", "Thickness of highlighted edges");
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
 
   prop = RNA_def_property(srna, "show_viewer_attribute", PROP_BOOLEAN, PROP_NONE);

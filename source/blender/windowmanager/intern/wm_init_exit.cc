@@ -8,9 +8,17 @@
  * Manage initializing resources and correctly shutting down.
  */
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+
+#ifdef _WIN32
+#  include <process.h>
+#else
+#  include <unistd.h>
+#endif
 
 #include "MEM_guardedalloc.h"
 
@@ -21,10 +29,12 @@
 #include "DNA_userdef_types.h"
 #include "DNA_windowmanager_types.h"
 
+#include "BLI_fileops.h"
 #include "BLI_listbase.h"
 #include "BLI_memory_cache.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_string.h"
+#include "BLI_string_utf8.h"
 #include "BLI_task.h"
 #include "BLI_threads.h"
 #include "BLI_timer.h"
@@ -45,6 +55,7 @@
 #include "BKE_main.hh"
 #include "BKE_preferences.h"
 #include "BKE_preview_image.hh"
+#include "BKE_report.hh"
 #include "BKE_scene.hh"
 #include "BKE_screen.hh"
 #include "BKE_sound.hh"
@@ -443,12 +454,14 @@ static int wm_exit_handler(bContext *C, const wmEvent *event, void *userdata)
   return WM_UI_HANDLER_BREAK;
 }
 
-static void wm_exit_schedule_delayed_for_window(const bContext *C, wmWindow &win)
+static void wm_exit_schedule_delayed_for_window(const bContext *C,
+                                                wmWindow &win,
+                                                wmUIHandlerFunc handler = wm_exit_handler)
 {
   /* Use modal UI handler for now.
    * Could add separate WM handlers or so, but probably not worth it. */
   WM_event_add_ui_handler(
-      C, &win.runtime->modalhandlers, wm_exit_handler, nullptr, nullptr, eWM_EventHandlerFlag(0));
+      C, &win.runtime->modalhandlers, handler, nullptr, nullptr, eWM_EventHandlerFlag(0));
   WM_event_add_mousemove(&win); /* Ensure handler actually gets called. */
 }
 
@@ -467,6 +480,104 @@ void wm_exit_schedule_delayed(const bContext *C)
       wm_exit_schedule_delayed_for_window(C, win);
     }
   }
+}
+
+static bool wm_restart_check_executable(ReportList *reports)
+{
+  const char *executable = BKE_appdir_program_path();
+#ifdef _WIN32
+  constexpr int access_mode = 0;
+#else
+  constexpr int access_mode = X_OK;
+#endif
+  if (executable[0] && BLI_is_file(executable) && BLI_access(executable, access_mode) == 0) {
+    return true;
+  }
+  BKE_reportf(reports, RPT_ERROR, "Cannot restart Blender using \"%s\"", executable);
+  return false;
+}
+
+static int wm_restart_handler(bContext *C, const wmEvent * /*event*/, void * /*userdata*/)
+{
+  if (!wm_restart_check_executable(CTX_wm_reports(C))) {
+    wmWindow *win = CTX_wm_window(C);
+    WM_event_remove_ui_handler(
+        &win->runtime->modalhandlers, wm_restart_handler, nullptr, nullptr, true);
+    WM_report_banner_show(CTX_wm_manager(C), win);
+    return WM_UI_HANDLER_BREAK;
+  }
+
+  const std::string executable = BKE_appdir_program_path();
+  const std::string filepath = BKE_main_blendfile_path(CTX_data_main(C));
+  const char *gpu_backend = nullptr;
+  switch (GPU_backend_get_type()) {
+    case GPU_BACKEND_OPENGL:
+      gpu_backend = "opengl";
+      break;
+    case GPU_BACKEND_VULKAN:
+      gpu_backend = "vulkan";
+      break;
+    case GPU_BACKEND_METAL:
+      gpu_backend = "metal";
+      break;
+    default:
+      break;
+  }
+
+  /* Restart with the current file without replaying command-line scripts. */
+  const char *args[8]{};
+  int count = 0;
+  args[count++] = executable.c_str();
+  if (gpu_backend) {
+    args[count++] = "--gpu-backend";
+    args[count++] = gpu_backend;
+  }
+  if ((G.f & G_FLAG_SCRIPT_AUTOEXEC) == 0) {
+    args[count++] = "--disable-autoexec";
+  }
+  if (!filepath.empty() && BLI_is_file(filepath.c_str())) {
+    args[count++] = filepath.c_str();
+  }
+
+#ifdef _WIN32
+  std::wstring executable_utf16(executable.size() + 1, L'\0');
+  BLI_strncpy_wchar_from_utf8(
+      executable_utf16.data(), executable.c_str(), executable_utf16.size());
+  std::wstring arguments_utf16[ARRAY_SIZE(args)];
+  const wchar_t *launch_args[ARRAY_SIZE(args)]{};
+  for (int i = 0; i < count; i++) {
+    const std::string quoted = "\"" + std::string(args[i]) + "\"";
+    arguments_utf16[i].resize(quoted.size() + 1);
+    BLI_strncpy_wchar_from_utf8(
+        arguments_utf16[i].data(), quoted.c_str(), arguments_utf16[i].size());
+    launch_args[i] = arguments_utf16[i].c_str();
+  }
+#else
+  char *launch_args[ARRAY_SIZE(args)]{};
+  for (int i = 0; i < count; i++) {
+    launch_args[i] = const_cast<char *>(args[i]);
+  }
+#endif
+
+  /* Finish the normal quit sequence before the new instance reads files and preferences. */
+  WM_exit_ex(C, true, true);
+#ifdef _WIN32
+  _wexecv(executable_utf16.c_str(), launch_args);
+#else
+  execv(executable.c_str(), launch_args);
+#endif
+  fprintf(stderr, "Could not restart Blender: %s\n", strerror(errno));
+  exit(EXIT_FAILURE);
+}
+
+bool wm_restart_schedule_delayed(bContext *C, ReportList *reports)
+{
+  wmWindow *win = CTX_wm_window(C);
+  if (win == nullptr || G.background || !wm_restart_check_executable(reports)) {
+    return false;
+  }
+  wm_exit_schedule_delayed_for_window(C, *win, wm_restart_handler);
+  return true;
 }
 
 void UV_clipboard_free();

@@ -226,6 +226,9 @@ enum {
 
   /** Operator is registered from a local node group or a node group asset. */
   OPTYPE_NODE_TOOL = (1 << 13),
+
+  /** Open the redo panel expanded in the lower-right corner. */
+  OPTYPE_HUD_RIGHT = (1 << 14),
 };
 
 /** For #WM_cursor_grab_enable wrap axis. */

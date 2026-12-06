@@ -1669,7 +1669,7 @@ static void region_rect_recursive(
      * \note Currently this window type is only used for #RGN_TYPE_HUD,
      * We expect the panel to resize itself to be larger.
      *
-     * This aligns to the lower left of the area.
+     * The panel is anchored to a lower corner of the available space.
      */
     const int size_min[2] = {UI_UNIT_X, UI_UNIT_Y};
     rcti overlap_remainder_margin = *overlap_remainder;
@@ -1677,9 +1677,16 @@ static void region_rect_recursive(
     BLI_rcti_resize(&overlap_remainder_margin,
                     max_ii(0, BLI_rcti_size_x(overlap_remainder) - UI_UNIT_X / 2),
                     max_ii(0, BLI_rcti_size_y(overlap_remainder) - UI_UNIT_Y / 2));
-    region->winrct.xmin = overlap_remainder_margin.xmin + region->runtime->offset_x;
+    const bool align_right = (region->flag & RGN_FLAG_FLOAT_ALIGN_RIGHT) != 0;
+    if (align_right) {
+      region->winrct.xmax = overlap_remainder_margin.xmax - region->runtime->offset_x;
+      region->winrct.xmin = region->winrct.xmax - prefsizex + 1;
+    }
+    else {
+      region->winrct.xmin = overlap_remainder_margin.xmin + region->runtime->offset_x;
+      region->winrct.xmax = region->winrct.xmin + prefsizex - 1;
+    }
     region->winrct.ymin = overlap_remainder_margin.ymin + region->runtime->offset_y;
-    region->winrct.xmax = region->winrct.xmin + prefsizex - 1;
     region->winrct.ymax = region->winrct.ymin + prefsizey - 1;
 
     BLI_rcti_isect(&region->winrct, &overlap_remainder_margin, &region->winrct);
@@ -1693,9 +1700,9 @@ static void region_rect_recursive(
 
     /* We need to use a test that won't have been previously clamped. */
     rcti winrct_test{};
-    winrct_test.xmin = region->winrct.xmin;
+    winrct_test.xmin = align_right ? region->winrct.xmax - size_min[0] : region->winrct.xmin;
     winrct_test.ymin = region->winrct.ymin;
-    winrct_test.xmax = region->winrct.xmin + size_min[0];
+    winrct_test.xmax = winrct_test.xmin + size_min[0];
     winrct_test.ymax = region->winrct.ymin + size_min[1];
 
     BLI_rcti_isect(&winrct_test, &overlap_remainder_margin, &winrct_test);

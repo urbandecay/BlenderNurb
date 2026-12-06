@@ -1346,6 +1346,7 @@ class VIEW3D_MT_select_edit_mesh(Menu):
         # geometric
         layout.separator()
         layout.operator("mesh.edges_select_sharp", text="Sharp Edges")
+        layout.operator("mesh.select_loose_parts")
         layout.operator("mesh.select_axis", text="Side of Active")
 
         # attribute
@@ -3289,6 +3290,27 @@ class VIEW3D_MT_particle_showhide(ShowHideMenu, Menu):
 # ********** Edit Menus, suffix from ob.type **********
 
 
+class VIEW3D_MT_edit_mesh_weld_tools(Menu):
+    bl_label = "Split and Weld"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.operator("view3d.edit_mesh_weld_tools", text="Tool Settings")
+        layout.operator("mesh.split_edges_at_intersections")
+        layout.separator()
+        layout.operator("mesh.weld_edges")
+        for mode, label in (
+                ('L', "L Weld (Endpoints)"),
+                ('T', "T Weld (Junctions)"),
+                ('DOT', "Dot Weld (Loose Vertices)"),
+                ('HEAVY', "Heavy Weld (Multiple Edges)"),
+                ('X', "X Weld (Crossings)"),
+        ):
+            layout.operator("mesh.weld_edges", text=label).modes = {mode}
+        layout.separator()
+        layout.operator("mesh.face_weld")
+
+
 class VIEW3D_MT_edit_mesh(Menu):
     bl_label = "Mesh"
 
@@ -3314,6 +3336,8 @@ class VIEW3D_MT_edit_mesh(Menu):
         layout.separator()
 
         layout.menu("VIEW3D_MT_edit_mesh_merge", text="Merge")
+        if not context.edit_object.data.is_solid_model:
+            layout.menu("VIEW3D_MT_edit_mesh_weld_tools")
         layout.menu("VIEW3D_MT_edit_mesh_split", text="Split")
         layout.operator_menu_enum("mesh.separate", "type")
 
@@ -5780,6 +5804,14 @@ class VIEW3D_PT_overlay_geometry(Panel):
         col.active = display_all
 
         col.prop(overlay, "show_face_orientation")
+        col.prop(overlay, "show_axis_edges")
+        if overlay.show_axis_edges:
+            settings = col.column(align=True)
+            settings.prop(overlay, "axis_edge_angle", text="Tolerance")
+            settings.prop(overlay, "axis_edge_width", text="Thickness")
+            row = settings.row()
+            row.prop(overlay, "show_axis_edges_xray")
+            row.prop(overlay, "show_axis_edges_other")
 
         # sub.prop(overlay, "show_onion_skins")
 
@@ -6998,6 +7030,7 @@ classes = (
     VIEW3D_MT_view_regions,
     VIEW3D_MT_select_object,
     VIEW3D_MT_select_particle,
+    VIEW3D_MT_edit_mesh_weld_tools,
     VIEW3D_MT_edit_mesh,
     VIEW3D_MT_edit_mesh_select_similar,
     VIEW3D_MT_edit_mesh_select_by_trait,

@@ -1071,6 +1071,46 @@ class _defs_edit_mesh:
         )
 
     @ToolDef.from_fn
+    def weld_tools():
+        def on_activate(context, _tool):
+            if context.space_data and context.space_data.type == 'VIEW_3D':
+                context.space_data.show_region_tool_header = True
+
+        def draw_settings(context, layout, tool, *, extra=False):
+            split_settings = tool.operator_properties("mesh.split_edges_at_intersections")
+            if extra:
+                layout.row(align=True).prop(split_settings, "modes", expand=True)
+                layout.prop(split_settings, "separate")
+                return
+            if not context.region or context.region.type != 'TOOL_HEADER':
+                return
+            settings = tool.operator_properties("mesh.weld_edges")
+            layout.prop(settings, "search_radius")
+            layout.operator_context = 'EXEC_REGION_WIN'
+            split_row = layout.row(align=True)
+            split = split_row.operator("mesh.split_edges_at_intersections", text="Split")
+            split.modes = split_settings.modes
+            split.separate = split_settings.separate
+            split.search_radius = settings.search_radius
+            split_row.popover("TOPBAR_PT_tool_settings_extra", text="", icon='PREFERENCES')
+            weld_row = layout.row(align=True)
+            weld_row.prop(settings, "modes", expand=True)
+            weld = weld_row.operator("mesh.weld_edges", text="Weld")
+            weld.modes = settings.modes
+            weld.search_radius = settings.search_radius
+            layout.operator("mesh.face_weld").search_radius = settings.search_radius
+
+        return dict(
+            idname="builtin.weld_tools",
+            label="Split and Weld",
+            icon="rna:AUTOMERGE_ON",
+            operator="mesh.weld_edges",
+            keymap="3D View Tool: Edit Mesh, Weld Tools",
+            on_activate=on_activate,
+            draw_settings=draw_settings,
+        )
+
+    @ToolDef.from_fn
     def mirror_across_plane():
         def on_activate(context, _tool):
             if context.space_data and context.space_data.type == 'VIEW_3D':
@@ -3394,6 +3434,7 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
                 _defs_edit_mesh.extrude_cursor,
             ),
             _defs_edit_mesh.two_rail_sweep,
+            _defs_edit_mesh.weld_tools,
             None,
             *_tools_mesh_sketch,
             *_tools_mesh_sketch_extra,

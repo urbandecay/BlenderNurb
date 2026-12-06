@@ -147,11 +147,16 @@ static void hud_region_hide(ARegion *region)
 /** \name Redo Panel
  * \{ */
 
-static bool hud_panel_operator_redo_poll(const bContext *C, PanelType * /*pt*/)
+static constexpr char redo_panel_id[] = "OPERATOR_PT_redo";
+static constexpr char redo_right_panel_id[] = "OPERATOR_PT_redo_right";
+
+static bool hud_panel_operator_redo_poll(const bContext *C, PanelType *pt)
 {
   ScrArea *area = CTX_wm_area(C);
   ARegion *region = BKE_area_find_region_type(area, RGN_TYPE_HUD);
-  if (region != nullptr) {
+  if (region != nullptr &&
+      bool(region->flag & RGN_FLAG_FLOAT_ALIGN_RIGHT) == STREQ(pt->idname, redo_right_panel_id))
+  {
     HudRegionData *hrd = static_cast<HudRegionData *>(region->regiondata);
     if (hrd != nullptr) {
       return last_redo_poll(C, hrd->regionid, hrd->region_index_hint);
@@ -185,17 +190,21 @@ static void hud_panel_operator_redo_draw(const bContext *C, Panel *panel)
 
 static void hud_panels_register(ARegionType *art, int space_type, int region_type)
 {
-  PanelType *pt = MEM_new_zeroed<PanelType>(__func__);
-  STRNCPY_UTF8(pt->idname, "OPERATOR_PT_redo");
-  STRNCPY_UTF8(pt->label, N_("Redo"));
-  STRNCPY_UTF8(pt->translation_context, BLT_I18NCONTEXT_DEFAULT_BPYRNA);
-  pt->draw_header = hud_panel_operator_redo_draw_header;
-  pt->draw = hud_panel_operator_redo_draw;
-  pt->poll = hud_panel_operator_redo_poll;
-  pt->space_type = space_type;
-  pt->region_type = region_type;
-  pt->flag |= PANEL_TYPE_DEFAULT_CLOSED;
-  BLI_addtail(&art->paneltypes, pt);
+  for (const bool right : {false, true}) {
+    PanelType *pt = MEM_new_zeroed<PanelType>(__func__);
+    STRNCPY_UTF8(pt->idname, right ? redo_right_panel_id : redo_panel_id);
+    STRNCPY_UTF8(pt->label, N_("Redo"));
+    STRNCPY_UTF8(pt->translation_context, BLT_I18NCONTEXT_DEFAULT_BPYRNA);
+    pt->draw_header = hud_panel_operator_redo_draw_header;
+    pt->draw = hud_panel_operator_redo_draw;
+    pt->poll = hud_panel_operator_redo_poll;
+    pt->space_type = space_type;
+    pt->region_type = region_type;
+    if (!right) {
+      pt->flag |= PANEL_TYPE_DEFAULT_CLOSED;
+    }
+    BLI_addtail(&art->paneltypes, pt);
+  }
 }
 
 /** \} */
@@ -255,7 +264,12 @@ static void hud_region_layout(const bContext *C, ARegion *region)
     region->winx = winx_new;
     region->winy = winy_new;
 
-    region->winrct.xmax = (region->winrct.xmin + region->winx) - 1;
+    if (region->flag & RGN_FLAG_FLOAT_ALIGN_RIGHT) {
+      region->winrct.xmin = region->winrct.xmax - region->winx + 1;
+    }
+    else {
+      region->winrct.xmax = region->winrct.xmin + region->winx - 1;
+    }
     region->winrct.ymax = (region->winrct.ymin + region->winy) - 1;
 
     view2d_region_reinit(v2d, V2D_COMMONVIEW_LIST, region->winx, region->winy);
@@ -370,9 +384,10 @@ void ED_area_type_hud_ensure(bContext *C, ScrArea *area)
   }
 
   ARegion *region = BKE_area_find_region_type(area, RGN_TYPE_HUD);
-
-  if (region && (region->flag & RGN_FLAG_HIDDEN_BY_USER)) {
-    /* The region is intentionally hidden by the user, don't show it. */
+  const wmOperator *op = WM_operator_last_redo(C);
+  const bool align_right = op && (op->type->flag & OPTYPE_HUD_RIGHT);
+  if (region && (region->flag & RGN_FLAG_HIDDEN_BY_USER) && !align_right) {
+    /* Respect the user's visibility setting for the standard redo panel. */
     hud_region_hide(region);
     return;
   }
@@ -394,6 +409,23 @@ void ED_area_type_hud_ensure(bContext *C, ScrArea *area)
     init = true;
     region = hud_region_add(area);
     region->runtime->type = art;
+  }
+
+  if (align_right != bool(region->flag & RGN_FLAG_FLOAT_ALIGN_RIGHT)) {
+    SET_FLAG_FROM_TEST(region->flag, align_right, RGN_FLAG_FLOAT_ALIGN_RIGHT);
+    ED_area_tag_region_size_update(area, region);
+  }
+  const char *panel_id = align_right ? redo_right_panel_id : redo_panel_id;
+  for (Panel &panel : region->panels) {
+    if (STREQ(panel.panelname, panel_id)) {
+      if (align_right) {
+        panel.flag &= ~PNL_CLOSED;
+      }
+      /* The floating region takes its size from the last panel in the list. */
+      BLI_remlink(&region->panels, &panel);
+      BLI_addtail(&region->panels, &panel);
+      break;
+    }
   }
 
   /* Let 'ED_area_update_region_sizes' do the work of placing the region.
