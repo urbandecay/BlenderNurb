@@ -1245,12 +1245,17 @@ IDProperty *WM_toolsystem_ref_properties_get_idprops(bToolRef *tref)
   return IDP_GetPropertyFromGroup(group, tref->idname);
 }
 
-IDProperty *WM_toolsystem_ref_properties_ensure_idprops(bToolRef *tref)
+static IDProperty *toolsystem_properties_ensure(bToolRef *tref, const char *tool_idname)
 {
   if (tref->properties == nullptr) {
     tref->properties = bke::idprop::create_group(__func__).release();
   }
-  return idprops_ensure_named_group(tref->properties, tref->idname);
+  return idprops_ensure_named_group(tref->properties, tool_idname);
+}
+
+IDProperty *WM_toolsystem_ref_properties_ensure_idprops(bToolRef *tref)
+{
+  return toolsystem_properties_ensure(tref, tref->idname);
 }
 
 bool WM_toolsystem_ref_properties_get_ex(bToolRef *tref,
@@ -1269,7 +1274,16 @@ void WM_toolsystem_ref_properties_ensure_ex(bToolRef *tref,
                                             StructRNA *type,
                                             PointerRNA *r_ptr)
 {
-  IDProperty *group = WM_toolsystem_ref_properties_ensure_idprops(tref);
+  WM_toolsystem_ref_properties_ensure_for_tool(tref, tref->idname, idname, type, r_ptr);
+}
+
+void WM_toolsystem_ref_properties_ensure_for_tool(bToolRef *tref,
+                                                  const char *tool_idname,
+                                                  const char *idname,
+                                                  StructRNA *type,
+                                                  PointerRNA *r_ptr)
+{
+  IDProperty *group = toolsystem_properties_ensure(tref, tool_idname);
   IDProperty *prop = idprops_ensure_named_group(group, idname);
   *r_ptr = RNA_pointer_create_discrete(nullptr, type, prop);
 }

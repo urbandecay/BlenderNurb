@@ -24,6 +24,7 @@ struct BMBVHTree;
 struct BMEdge;
 struct BMEditMesh;
 struct BMElem;
+struct ARegionType;
 struct BMFace;
 struct BMLoop;
 struct BMVert;
@@ -440,6 +441,9 @@ bool EDBM_smooth_vert(BMEditMesh *em, wmOperator *op);
 /* `mesh_ops.cc` */
 
 void ED_operatortypes_mesh();
+void ED_mesh_projection_hud_register(ARegionType *region_type);
+void ED_mesh_edge_project_knife_hud_register(ARegionType *region_type);
+void ED_mesh_tool_hud_register(ARegionType *region_type);
 void ED_operatormacros_mesh();
 /**
  * Note mesh keymap also for other space?

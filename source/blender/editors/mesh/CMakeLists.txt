@@ -35,11 +35,13 @@ set(SRC
   editmesh_intersect.cc
   editmesh_knife.cc
   editmesh_knife_project.cc
+  editmesh_edge_project_knife.cc
   editmesh_loopcut.cc
   editmesh_mirror_plane.cc
   editmesh_path.cc
   editmesh_place_profile.cc
   editmesh_polybuild.cc
+  editmesh_projection.cc
   editmesh_preselect_edgering.cc
   editmesh_preselect_elem.cc
   editmesh_rip.cc
@@ -50,6 +52,7 @@ set(SRC
   editmesh_space_edge_loops_evenly.cc
   editmesh_tools.cc
   editmesh_two_rail_sweep.cc
+  editmesh_tool_hud.cc
   editmesh_undo.cc
   editmesh_utils.cc
   editmesh_weld_tools.cc

@@ -1698,6 +1698,8 @@ static void region_rect_recursive(
       region->flag |= RGN_FLAG_SIZE_CLAMP_Y;
     }
 
+    ui::ED_area_type_hud_panel_translate(region, overlap_remainder_margin);
+
     /* We need to use a test that won't have been previously clamped. */
     rcti winrct_test{};
     winrct_test.xmin = align_right ? region->winrct.xmax - size_min[0] : region->winrct.xmin;
@@ -3464,8 +3466,17 @@ void ED_region_panels_layout_ex(const bContext *C,
      * instead they calculate offsets for the next panel to start drawing. */
     Panel *panel = static_cast<Panel *>(region->panels.last);
     if (panel != nullptr) {
+      float width = UI_UNIT_X * (ui::panel_is_closed(panel) ? 8 : 14);
+      if (region->regiontype == RGN_TYPE_HUD && panel->type && panel->type->draw_header_preset &&
+          panel->drawname)
+      {
+        /* Leave room for the arrow, the close control, and padding around the title. */
+        const int title_width = ui::fontstyle_string_width(&ui::style_get_dpi()->paneltitle,
+                                                          panel->drawname);
+        width = std::max(width, title_width + 3.6f * UI_UNIT_X);
+      }
       const int size_dyn[2] = {
-          int(UI_UNIT_X * (ui::panel_is_closed(panel) ? 8 : 14) / UI_SCALE_FAC),
+          int(ceilf(width / UI_SCALE_FAC)),
           int(ui::panel_size_y(panel) / UI_SCALE_FAC),
       };
       /* region size is layout based and needs to be updated */

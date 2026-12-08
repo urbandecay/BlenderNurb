@@ -234,6 +234,11 @@ class ToolSelectPanelHelper:
         """
         raise Exception("Sub-class {!r} must implement this method!".format(cls))
 
+    @classmethod
+    def tools_from_menu(cls, context, mode=None):
+        """Tools that can be activated by name but are not shown in the toolbar."""
+        return ()
+
     @staticmethod
     def _tool_class_from_space_type(space_type):
         return next(
@@ -343,25 +348,24 @@ class ToolSelectPanelHelper:
         """
         tool_active = ToolSelectPanelHelper._tool_active_from_context(context, space_type, mode)
         tool_active_id = getattr(tool_active, "idname", None)
-        for item in ToolSelectPanelHelper._tools_flatten(cls.tools_from_context(context, mode)):
-            if item is not None:
-                if item.idname == tool_active_id:
-                    if with_icon:
-                        icon_value = ToolSelectPanelHelper._icon_value_from_icon_handle(item.icon)
-                    else:
-                        icon_value = 0
-                    return (item, tool_active, icon_value)
-        return None, None, 0
+        item, _index = cls._tool_get_by_id(context, tool_active_id, mode=mode)
+        if item is None:
+            return None, None, 0
+        icon_value = ToolSelectPanelHelper._icon_value_from_icon_handle(item.icon) if with_icon else 0
+        return item, tool_active, icon_value
 
     @classmethod
-    def _tool_get_by_id(cls, context, idname):
+    def _tool_get_by_id(cls, context, idname, *, mode=None):
         """
         Return the active Python tool definition and index (if in sub-group, else -1).
         """
-        for item, index in ToolSelectPanelHelper._tools_flatten_with_tool_index(cls.tools_from_context(context)):
+        for item, index in ToolSelectPanelHelper._tools_flatten_with_tool_index(cls.tools_from_context(context, mode)):
             if item is not None:
                 if item.idname == idname:
                     return (item, index)
+        for item in ToolSelectPanelHelper._tools_flatten(cls.tools_from_menu(context, mode)):
+            if item is not None and item.idname == idname:
+                return item, -1
         return None, -1
 
     @classmethod
@@ -1103,6 +1107,7 @@ def _activate_by_item(context, space_type, item, index, *, as_fallback=False):
                 header.alignment in {'TOP', 'BOTTOM'} and header.alignment != tool_header.alignment):
             with context.temp_override(region=tool_header):
                 bpy.ops.screen.region_flip()
+
 
     if (
             (gizmo_group != "") and

@@ -1692,6 +1692,9 @@ if(WITH_UI_TESTS)
   # `"${TEST_PYTHON_EXE}" "${CMAKE_CURRENT_LIST_DIR}/ui_simulate/run.py" --list-tests`
   # list explicitly so changes bisecting/updated are sure to re-run CMake.
   set(_ui_tests
+    test_mesh_edge_project_knife.projection_and_face_cuts
+    test_mesh_edge_project_knife.viewport_preview_confirmation
+    test_mesh_projection.menu_and_projection_panel
     test_mesh_select_loose.select_menu_and_panel
     test_mesh_sketch.construction_modes
     test_mesh_sketch.ellipse_radius_preview_endpoints

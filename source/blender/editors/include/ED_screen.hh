@@ -27,6 +27,7 @@ struct Depsgraph;
 struct IDProperty;
 struct Main;
 struct MenuType;
+struct PointerRNA;
 struct Scene;
 struct SpaceLink;
 struct WorkSpace;
@@ -775,6 +776,15 @@ namespace ui {
 ARegionType *ED_area_type_hud(int space_type);
 void ED_area_type_hud_clear(wmWindowManager *wm, ScrArea *area_keep);
 void ED_area_type_hud_ensure(bContext *C, ScrArea *area);
+void ED_area_type_hud_panel_show(bContext *C, ScrArea *area, const char *panel_id);
+void ED_area_type_hud_panel_hide(ScrArea *area);
+PointerRNA &ED_area_type_hud_panel_close_button(Panel &panel, const char *operator_name);
+void ED_area_type_hud_panel_translate(ARegion *region, const rcti &bounds);
+bool ED_area_type_hud_panel_is_open(const bContext *C, const char *panel_id);
+/** The tool this panel was opened for, independent of the currently active viewport tool. */
+const char *ED_area_type_hud_panel_tool_id(const bContext *C,
+                                           const char *panel_id,
+                                           bToolRef **r_tool = nullptr);
 /**
  * Lookup the region the operation was executed in, and which should be used to redo the
  * operation. The lookup is based on the region type, so it can return a different region when the

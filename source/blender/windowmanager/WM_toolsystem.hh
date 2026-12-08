@@ -126,6 +126,11 @@ void WM_toolsystem_ref_properties_ensure_ex(bToolRef *tref,
                                             const char *idname,
                                             StructRNA *type,
                                             PointerRNA *r_ptr);
+void WM_toolsystem_ref_properties_ensure_for_tool(bToolRef *tref,
+                                                  const char *tool_idname,
+                                                  const char *idname,
+                                                  StructRNA *type,
+                                                  PointerRNA *r_ptr);
 
 #define WM_toolsystem_ref_properties_ensure_from_operator(tref, ot, r_ptr) \
   WM_toolsystem_ref_properties_ensure_ex(tref, (ot)->idname, (ot)->srna, r_ptr)

@@ -60,6 +60,7 @@
 #include "RNA_define.hh"
 
 #include "UI_resources.hh"
+#include "UI_interface_layout.hh"
 
 #include "WM_api.hh"
 #include "WM_toolsystem.hh"
@@ -75,8 +76,8 @@ namespace blender {
 namespace {
 
 enum Output { Faces, Edges, Profiles };
-constexpr StringRef extrude_tool_id = "builtin.extrude_along_path";
-constexpr StringRef carve_tool_id = "builtin.carve_along_path";
+constexpr char extrude_tool_id[] = "builtin.extrude_along_path";
+constexpr char carve_tool_id[] = "builtin.carve_along_path";
 constexpr const char *extrude_options[] = {"use_rake", "use_fan", "flip_normals", "separate",
                                           "delete_path"};
 constexpr const char *carve_options[] = {"invert", "keep_profile"};
@@ -188,6 +189,7 @@ struct ModalData {
   wmTimer *timer = nullptr;
   ViewOpsData *navigation = nullptr;
   bool from_tool = false;
+  bool from_panel = false;
   bool carve = false;
   Vector<BMVert *> excluded_selection;
   Profile profile;
@@ -1055,6 +1057,43 @@ static Path read_path(BMesh *bm, PointerRNA *ptr)
   return path;
 }
 
+enum SweepStorageAction { StorePath, StoreStart, StoreBoth };
+
+struct StoredSweepPath {
+  unsigned int mesh_uid = 0;
+  std::string indices;
+  Vector<float3> points;
+  bool closed = false;
+  int start = -1;
+};
+
+static StoredSweepPath stored_paths[2];
+
+static Path stored_path_read(BMesh *bm, const StoredSweepPath &stored, unsigned int mesh_uid)
+{
+  if (stored.mesh_uid != mesh_uid || stored.indices.empty()) {
+    return {};
+  }
+  Path path;
+  path.closed = stored.closed;
+  path.verts = read_vertices(bm, stored.indices);
+  if (path.verts.size() != stored.points.size()) {
+    return {};
+  }
+  for (const int i : path.verts.index_range()) {
+    if (float3(path.verts[i]->co) != stored.points[i]) {
+      return {};
+    }
+  }
+  for (const int i : IndexRange(path.segments())) {
+    const BMEdge *edge = BM_edge_exists(path.verts[i], path.verts[(i + 1) % path.verts.size()]);
+    if (!edge || BM_elem_flag_test(edge, BM_ELEM_HIDDEN)) {
+      return {};
+    }
+  }
+  return path;
+}
+
 static bool delete_loose_path(BMesh *bm, const Path &path, const Profile &profile)
 {
   bool all_removed = true;
@@ -1670,6 +1709,77 @@ static bool sweep_poll(bContext *C)
   return id_cast<Mesh *>(CTX_data_edit_object(C)->data)->solid_storage == nullptr;
 }
 
+static wmOperatorStatus store_sweep_path_exec(bContext *C, wmOperator *op)
+{
+  Object *object = CTX_data_edit_object(C);
+  BMesh *bm = BKE_editmesh_from_object(object)->bm;
+  const unsigned int mesh_uid = id_cast<Mesh *>(object->data)->id.session_uid;
+  const bool carve = RNA_boolean_get(op->ptr, "carve");
+  const int action = RNA_enum_get(op->ptr, "action");
+  StoredSweepPath &stored = stored_paths[carve];
+  Path path;
+  if (action == StoreStart) {
+    path = stored_path_read(bm, stored, mesh_uid);
+    if (path.verts.is_empty()) {
+      BKE_report(op->reports, RPT_WARNING, "Store a path before storing its start point");
+      return OPERATOR_CANCELLED;
+    }
+  }
+  else {
+    BMVert *first = nullptr;
+    BMIter iter;
+    BMVert *vert;
+    BM_ITER_MESH (vert, &iter, bm, BM_VERTS_OF_MESH) {
+      if (BM_elem_flag_test(vert, BM_ELEM_SELECT) && !BM_elem_flag_test(vert, BM_ELEM_HIDDEN)) {
+        first = vert;
+        break;
+      }
+    }
+    if (first) {
+      Vector<BMVert *> island = selected_component(first);
+      if (island.size() == bm->totvertsel) {
+        path = selected_island_path(std::move(island)).path;
+      }
+    }
+    if (path.verts.is_empty()) {
+      BKE_report(op->reports, RPT_WARNING, "Select one edge chain or face boundary to store");
+      return OPERATOR_CANCELLED;
+    }
+  }
+
+  int start = -1;
+  if (action != StorePath) {
+    const BMEditSelection *active = static_cast<const BMEditSelection *>(bm->selected.last);
+    const BMVert *vert = active && active->htype == BM_VERT ?
+                             reinterpret_cast<const BMVert *>(active->ele) :
+                             nullptr;
+    for (const int i : path.verts.index_range()) {
+      if (path.verts[i] == vert) {
+        start = i;
+        break;
+      }
+    }
+    if (start < 0) {
+      BKE_report(op->reports, RPT_WARNING, "Select a vertex on the path as the active start point");
+      return OPERATOR_CANCELLED;
+    }
+  }
+
+  BM_mesh_elem_index_ensure(bm, BM_VERT);
+  StoredSweepPath next;
+  next.mesh_uid = mesh_uid;
+  next.indices = vertex_indices(path.verts);
+  next.closed = path.closed;
+  next.start = start;
+  for (const BMVert *vert : path.verts) {
+    next.points.append(float3(vert->co));
+  }
+  stored = std::move(next);
+  BKE_report(op->reports, RPT_INFO, action == StoreStart ? "Start point stored" : "Path stored");
+  ED_area_tag_redraw(CTX_wm_area(C));
+  return OPERATOR_FINISHED;
+}
+
 static wmOperatorStatus sweep_exec(bContext *C, wmOperator *op)
 {
   Object &object = *CTX_data_edit_object(C);
@@ -1677,7 +1787,23 @@ static wmOperatorStatus sweep_exec(bContext *C, wmOperator *op)
   const Settings settings(*op);
   Path path = read_path(bm, op->ptr);
   Vector<BMVert *> excluded_selection;
-  if (path.verts.is_empty() && RNA_string_get(op->ptr, "path").empty()) {
+  if (RNA_boolean_get(op->ptr, "use_stored_path")) {
+    const StoredSweepPath &stored = stored_paths[settings.carve];
+    path = stored_path_read(bm, stored, id_cast<Mesh *>(object.data)->id.session_uid);
+    if (path.verts.is_empty()) {
+      BKE_report(op->reports, RPT_WARNING, "The stored path changed. Select and store it again");
+      return OPERATOR_CANCELLED;
+    }
+    if (stored.start >= 0 && !settings.carve && !RNA_boolean_get(op->ptr, "use_advanced_path")) {
+      path.anchor = stored.start;
+    }
+    else {
+      choose_anchor(path, selected_profile(bm, excluded_selection, settings.carve));
+    }
+    /* Replay uses the captured path even if the user stores another one later. */
+    RNA_boolean_set(op->ptr, "use_stored_path", false);
+  }
+  else if (path.verts.is_empty() && RNA_string_get(op->ptr, "path").empty()) {
     SelectedPath selected = preselected_path(bm);
     path = std::move(selected.path);
     excluded_selection = std::move(selected.excluded);
@@ -1734,7 +1860,7 @@ static void sweep_stop(bContext *C, wmOperator *op)
     WM_event_timer_remove(CTX_wm_manager(C), CTX_wm_window(C), data->timer);
   }
   ED_workspace_status_text(C, nullptr);
-  if (CTX_wm_window(C) != nullptr && !data->from_tool) {
+  if (CTX_wm_window(C) != nullptr && (!data->from_tool || data->from_panel)) {
     WM_cursor_modal_restore(CTX_wm_window(C));
   }
   if (CTX_wm_area(C) == data->area) {
@@ -1742,10 +1868,16 @@ static void sweep_stop(bContext *C, wmOperator *op)
   }
 }
 
-static bToolRef *active_sweep_tool(const bContext *C, const bool carve)
+static bToolRef *sweep_tool(const bContext *C, const bool carve, const bool from_panel)
 {
-  bToolRef *tool = WM_toolsystem_ref_from_context(C);
   const StringRef id = carve ? carve_tool_id : extrude_tool_id;
+  if (from_panel) {
+    bToolRef *tool = nullptr;
+    const char *panel_tool = ui::ED_area_type_hud_panel_tool_id(
+        C, mesh_tool_settings_panel_id, &tool);
+    return panel_tool && id == panel_tool ? tool : nullptr;
+  }
+  bToolRef *tool = WM_toolsystem_ref_from_context(C);
   return tool != nullptr && id == tool->idname ? tool : nullptr;
 }
 
@@ -1755,13 +1887,21 @@ static Span<const char *> sweep_options(const bool carve)
                  Span<const char *>(extrude_options, ARRAY_SIZE(extrude_options));
 }
 
-static void read_tool_settings(bToolRef &tool, wmOperator &op)
+static PointerRNA sweep_tool_properties(bToolRef &tool, const wmOperator &op)
 {
   PointerRNA props;
-  WM_toolsystem_ref_properties_ensure_from_operator(&tool, op.type, &props);
+  WM_toolsystem_ref_properties_ensure_for_tool(
+      &tool, is_carve(op) ? carve_tool_id : extrude_tool_id, op.type->idname, op.type->srna, &props);
+  return props;
+}
+
+static void read_tool_settings(bToolRef &tool, wmOperator &op)
+{
+  PointerRNA props = sweep_tool_properties(tool, op);
   const bool carve = is_carve(op);
   if (!carve) {
     RNA_enum_set(op.ptr, "output", RNA_enum_get(&props, "output"));
+    RNA_enum_set(op.ptr, "workflow", RNA_enum_get(&props, "workflow"));
   }
   for (const char *name : sweep_options(carve)) {
     RNA_boolean_set(op.ptr, name, RNA_boolean_get(&props, name));
@@ -1770,8 +1910,7 @@ static void read_tool_settings(bToolRef &tool, wmOperator &op)
 
 static void save_tool_settings(bToolRef &tool, wmOperator &op)
 {
-  PointerRNA props;
-  WM_toolsystem_ref_properties_ensure_from_operator(&tool, op.type, &props);
+  PointerRNA props = sweep_tool_properties(tool, op);
   const bool carve = is_carve(op);
   if (!carve) {
     RNA_enum_set(&props, "output", RNA_enum_get(op.ptr, "output"));
@@ -2032,7 +2171,28 @@ static wmOperatorStatus sweep_invoke(bContext *C, wmOperator *op, const wmEvent 
   Object *object = CTX_data_edit_object(C);
   BMesh *bm = BKE_editmesh_from_object(object)->bm;
   const bool carve = is_carve(*op);
+  const bool from_tool = RNA_boolean_get(op->ptr, "from_tool");
+  bToolRef *tool = from_tool ? sweep_tool(C, carve, false) : nullptr;
+  const bool from_panel = from_tool && tool == nullptr && !RNA_boolean_get(op->ptr, "pick_on_invoke");
+  if (from_panel) {
+    tool = sweep_tool(C, carve, true);
+  }
+  if (tool != nullptr) {
+    read_tool_settings(*tool, *op);
+    if (!carve && RNA_enum_get(op->ptr, "workflow") == int(ExtrudePathWorkflow::PathFirst)) {
+      return OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
+    }
+    if (wmOperator *running = WM_operator_find_modal_by_type(CTX_wm_window(C), op->type)) {
+      const ModalData *preview = static_cast<const ModalData *>(running->customdata);
+      if (preview != nullptr && preview->region == CTX_wm_region(C)) {
+        return OPERATOR_CANCELLED;
+      }
+    }
+  }
   if (bm->totvertsel == 0) {
+    if (RNA_boolean_get(op->ptr, "pick_on_invoke")) {
+      return OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
+    }
     BKE_report(op->reports, RPT_WARNING, "Select the profile before starting a sweep");
     return OPERATOR_CANCELLED;
   }
@@ -2045,12 +2205,8 @@ static wmOperatorStatus sweep_invoke(bContext *C, wmOperator *op, const wmEvent 
   data->region = CTX_wm_region(C);
   data->region_type = data->region->runtime->type;
   data->carve = carve;
-  if (RNA_boolean_get(op->ptr, "from_tool")) {
-    if (bToolRef *tool = active_sweep_tool(C, carve)) {
-      data->from_tool = true;
-      read_tool_settings(*tool, *op);
-    }
-  }
+  data->from_tool = tool != nullptr;
+  data->from_panel = data->from_tool && from_panel;
   SelectedPath selected = preselected_path(bm);
   data->path = std::move(selected.path);
   data->excluded_selection = std::move(selected.excluded);
@@ -2069,7 +2225,7 @@ static wmOperatorStatus sweep_invoke(bContext *C, wmOperator *op, const wmEvent 
   if (data->from_tool) {
     data->timer = WM_event_timer_add(CTX_wm_manager(C), CTX_wm_window(C), TIMER, 0.1);
   }
-  else {
+  if (!data->from_tool || data->from_panel) {
     WM_cursor_modal_set(CTX_wm_window(C), WM_CURSOR_CROSS);
   }
   op->customdata = data.release();
@@ -2087,7 +2243,7 @@ static wmOperatorStatus sweep_invoke(bContext *C, wmOperator *op, const wmEvent 
 static wmOperatorStatus sweep_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
   ModalData &data = *static_cast<ModalData *>(op->customdata);
-  bToolRef *tool = data.from_tool ? active_sweep_tool(C, data.carve) : nullptr;
+  bToolRef *tool = data.from_tool ? sweep_tool(C, data.carve, data.from_panel) : nullptr;
   if (CTX_data_edit_object(C) != data.object || CTX_wm_area(C) != data.area ||
       CTX_wm_region(C) != data.region || (data.from_tool && tool == nullptr) ||
       !preview_mesh_is_current(data))
@@ -2098,6 +2254,10 @@ static wmOperatorStatus sweep_modal(bContext *C, wmOperator *op, const wmEvent *
   if (tool != nullptr) {
     const Settings previous(*op);
     read_tool_settings(*tool, *op);
+    if (!data.carve && RNA_enum_get(op->ptr, "workflow") == int(ExtrudePathWorkflow::PathFirst)) {
+      sweep_stop(C, op);
+      return OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
+    }
     if (previous != Settings(*op)) {
       refresh_preview(C, op, data);
     }
@@ -2249,14 +2409,54 @@ static void register_sweep_operator(wmOperatorType *ot)
                         PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_flag(RNA_def_boolean(ot->srna, "from_tool", false, "", ""),
                         PROP_HIDDEN | PROP_SKIP_SAVE);
+  RNA_def_property_flag(RNA_def_boolean(ot->srna, "use_stored_path", false, "", ""),
+                        PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_flag(RNA_def_string(ot->srna, "excluded_selection", nullptr, 0, "", ""),
                         PROP_HIDDEN | PROP_SKIP_SAVE);
 }
 
 }  // namespace
 
+bool edbm_sweep_has_stored_path(const bContext *C, const bool carve)
+{
+  Object *object = CTX_data_edit_object(C);
+  return object && object->type == OB_MESH &&
+         stored_paths[carve].mesh_uid == id_cast<Mesh *>(object->data)->id.session_uid &&
+         !stored_paths[carve].indices.empty();
+}
+
+void MESH_OT_store_sweep_path(wmOperatorType *ot)
+{
+  static const EnumPropertyItem actions[] = {
+      {StorePath, "PATH", 0, "Path", "Store the selected chain or face boundary"},
+      {StoreStart, "START", 0, "Start Point", "Store the active vertex on the stored path"},
+      {StoreBoth, "BOTH", 0, "Both", "Store the selected path and its active start vertex"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  ot->name = "Store Sweep Path";
+  ot->idname = "MESH_OT_store_sweep_path";
+  ot->description = "Store the selected path or start point for a sweep";
+  ot->poll = sweep_poll;
+  ot->exec = store_sweep_path_exec;
+  RNA_def_enum(ot->srna, "action", actions, StorePath, "Store", "Selection to store");
+  RNA_def_boolean(ot->srna, "carve", false, "Carve", "Store the path for Carve Along Path");
+}
+
 void MESH_OT_extrude_along_path(wmOperatorType *ot)
 {
+  static const EnumPropertyItem workflows[] = {
+      {int(ExtrudePathWorkflow::ProfileFirst),
+       "PROFILE_FIRST",
+       0,
+       "Profile First",
+       "Select the profile, then pick a path in the viewport and preview the sweep"},
+      {int(ExtrudePathWorkflow::PathFirst),
+       "PATH_FIRST",
+       0,
+       "Path First",
+       "Store a selected path, then select the profile and extrude"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
   static const EnumPropertyItem outputs[] = {
       {Faces, "FACES", 0, "Faces", "Build faces between the sections of the sweep"},
       {Edges, "EDGES", 0, "Edges", "Draw rails from the profile vertices along the path"},
@@ -2267,6 +2467,16 @@ void MESH_OT_extrude_along_path(wmOperatorType *ot)
   ot->idname = "MESH_OT_extrude_along_path";
   ot->description = "Sweep the selected profile along an edge chain or face boundary";
   register_sweep_operator(ot);
+  RNA_def_property_flag(RNA_def_enum(ot->srna,
+                                     "workflow",
+                                     workflows,
+                                     int(ExtrudePathWorkflow::ProfileFirst),
+                                     "Workflow",
+                                     "Choose whether to select the profile or the path first"),
+                        PROP_HIDDEN);
+  RNA_def_property_flag(
+      RNA_def_boolean(ot->srna, "use_advanced_path", false, "Advanced", "Choose the start point automatically"),
+      PROP_HIDDEN);
   RNA_def_enum(ot->srna, "output", outputs, Faces, "Output", "Geometry created by the sweep");
   RNA_def_boolean(ot->srna, "use_rake", false, "Rake", "Use vertical profile planes on sloped paths");
   RNA_def_boolean(ot->srna, "use_fan", false, "Fan", "Continue the path's turn at the end of the sweep");
@@ -2281,6 +2491,11 @@ void MESH_OT_carve_along_path(wmOperatorType *ot)
   ot->idname = "MESH_OT_carve_along_path";
   ot->description = "Sweep the selected profile along an edge chain or face boundary and cut the mesh";
   register_sweep_operator(ot);
+  ot->ui = [](bContext *, wmOperator *op) {
+    ui::Layout &row = op->layout->row(true);
+    row.prop(op->ptr, "invert", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    row.prop(op->ptr, "keep_profile", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  };
   RNA_def_boolean(ot->srna, "invert", false, "Invert", "Keep the other side of the swept cutter");
   RNA_def_boolean(ot->srna, "keep_profile", false, "Keep Profile", "Keep the loose source profile");
 }

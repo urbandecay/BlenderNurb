@@ -52,6 +52,7 @@
 
 #include "RNA_access.hh"
 #include "RNA_define.hh"
+#include "UI_interface_layout.hh"
 #include "UI_resources.hh"
 #include "WM_api.hh"
 #include "WM_toolsystem.hh"
@@ -1107,6 +1108,9 @@ static bool read_place_tool_setting(bContext *C, wmOperator &op)
     WM_toolsystem_ref_properties_ensure_from_operator(tool, op.type, &settings);
     const bool custom = RNA_boolean_get(&settings, "custom_normal");
     RNA_boolean_set(op.ptr, "custom_normal", custom);
+    RNA_boolean_set(op.ptr, "use_alt_anchor", RNA_boolean_get(&settings, "use_alt_anchor"));
+    RNA_float_set(op.ptr, "width_rotation", RNA_float_get(&settings, "width_rotation"));
+    RNA_float_set(op.ptr, "height_rotation", RNA_float_get(&settings, "height_rotation"));
     return custom;
   }
   return RNA_boolean_get(op.ptr, "custom_normal");
@@ -1209,6 +1213,17 @@ static wmOperatorStatus place_profile_modal(bContext *C, wmOperator *op, const w
 
 static void register_place_settings(wmOperatorType *ot)
 {
+  ot->ui = [](bContext *, wmOperator *op) {
+    ui::Layout &layout = *op->layout;
+    layout.prop(op->ptr, "width_rotation", UI_ITEM_NONE, IFACE_("Width"), ICON_NONE);
+    layout.prop(op->ptr, "height_rotation", UI_ITEM_NONE, IFACE_("Height"), ICON_NONE);
+    const bool alt = RNA_boolean_get(op->ptr, "use_alt_anchor");
+    layout.prop(op->ptr,
+                "use_alt_anchor",
+                ui::ITEM_R_TOGGLE,
+                alt ? IFACE_("Anchor: Point B") : IFACE_("Anchor: Point A"),
+                ICON_NONE);
+  };
   RNA_def_boolean(ot->srna,
                   "custom_normal",
                   false,
@@ -1229,6 +1244,7 @@ static void register_place_settings(wmOperatorType *ot)
                                      -float(M_PI),
                                      float(M_PI));
   RNA_def_property_subtype(width, PROP_ANGLE);
+  RNA_def_property_ui_range(width, -M_PI, M_PI, 100 * M_PI / 12, 0);
   PropertyRNA *height = RNA_def_float(ot->srna,
                                       "height_rotation",
                                       0,
@@ -1239,6 +1255,7 @@ static void register_place_settings(wmOperatorType *ot)
                                       -float(M_PI),
                                       float(M_PI));
   RNA_def_property_subtype(height, PROP_ANGLE);
+  RNA_def_property_ui_range(height, -M_PI, M_PI, 100 * M_PI / 12, 0);
 }
 
 }  // namespace

@@ -224,6 +224,9 @@ struct KnifeTool_OpData {
 
   Scene *scene;
 
+  /** Optional private edit mesh for a single-object projection. */
+  BMEditMesh *project_mesh = nullptr;
+
   /* Used for swapping current object when in multi-object edit mode. */
   Vector<Object *> objects;
 
@@ -1169,6 +1172,11 @@ static bool knife_bm_face_is_not_hidden(BMFace *f)
   return (BM_elem_flag_test(f, BM_ELEM_HIDDEN) == 0);
 }
 
+static BMEditMesh *knife_editmesh_get(const KnifeTool_OpData *kcd, Object *object)
+{
+  return kcd->project_mesh ? kcd->project_mesh : BKE_editmesh_from_object(object);
+}
+
 static void knife_bvh_init(KnifeTool_OpData *kcd)
 {
   Object *ob;
@@ -1194,7 +1202,7 @@ static void knife_bvh_init(KnifeTool_OpData *kcd)
   /* Calculate tottri. */
   for (Object *ob : kcd->objects) {
     ob_tottri = 0;
-    em = BKE_editmesh_from_object(ob);
+    em = knife_editmesh_get(kcd, ob);
 
     for (int i = 0; i < em->looptris.size(); i++) {
       f_test = em->looptris[i][0]->f;
@@ -1224,7 +1232,7 @@ static void knife_bvh_init(KnifeTool_OpData *kcd)
   tottri = 0;
   for (const int ob_index : kcd->objects.index_range()) {
     ob = kcd->objects[ob_index];
-    em = BKE_editmesh_from_object(ob);
+    em = knife_editmesh_get(kcd, ob);
     looptris = em->looptris;
 
     for (int i = 0; i < em->looptris.size(); i++) {
@@ -1282,7 +1290,7 @@ static void knife_bvh_raycast_cb(void *userdata,
   for (; ob_index < kcd->objects.size(); ob_index++) {
     index -= tottri;
     ob = kcd->objects[ob_index];
-    em = BKE_editmesh_from_object(ob);
+    em = knife_editmesh_get(kcd, ob);
     tottri = em->looptris.size();
     if (index < tottri) {
       ltri = em->looptris[index].data();
@@ -2205,7 +2213,7 @@ static int sort_verts_by_dist_cb(void *co_p, const void *cur_a_p, const void *cu
 static void knife_make_cuts(KnifeTool_OpData *kcd, int ob_index)
 {
   Object *ob = kcd->objects[ob_index];
-  BMEditMesh *em = BKE_editmesh_from_object(ob);
+  BMEditMesh *em = knife_editmesh_get(kcd, ob);
   BMesh *bm = em->bm;
   KnifeEdge *kfe;
   KnifeVert *kfv;
@@ -2446,7 +2454,7 @@ static bool knife_ray_intersect_face(KnifeTool_OpData *kcd,
                                      float hit_cageco[3])
 {
   Object *ob = kcd->objects[ob_index];
-  BMEditMesh *em = BKE_editmesh_from_object(ob);
+  BMEditMesh *em = knife_editmesh_get(kcd, ob);
 
   int tottri, tri_i;
   float raydir[3];
@@ -2525,7 +2533,7 @@ static void calc_ortho_extent(KnifeTool_OpData *kcd)
 
   for (int ob_index = 0; ob_index < kcd->objects.size(); ob_index++) {
     ob = kcd->objects[ob_index];
-    em = BKE_editmesh_from_object(ob);
+    em = knife_editmesh_get(kcd, ob);
 
     const Span<float3> positions_cage = kcd->objects_info[ob_index].positions_cage;
     if (!positions_cage.is_empty()) {
@@ -2837,7 +2845,7 @@ static void knife_find_line_hits(KnifeTool_OpData *kcd)
     BMLoop *const *ltri = nullptr;
     for (ob_index = 0; ob_index < kcd->objects.size(); ob_index++) {
       ob = kcd->objects[ob_index];
-      em = BKE_editmesh_from_object(ob);
+      em = knife_editmesh_get(kcd, ob);
       if (*result >= 0 && *result < em->looptris.size()) {
         ltri = em->looptris[*result].data();
         break;
@@ -3869,7 +3877,11 @@ static void knifetool_init_obinfo(KnifeTool_OpData *kcd,
 
   KnifeObjectInfo *obinfo = &kcd->objects_info[ob_index];
 
-  if (BKE_editmesh_eval_orig_map_available(mesh_eval, &mesh_orig)) {
+  if (kcd->project_mesh) {
+    obinfo->em = kcd->project_mesh;
+    obinfo->positions_cage = BM_mesh_vert_coords_alloc(obinfo->em->bm);
+  }
+  else if (BKE_editmesh_eval_orig_map_available(mesh_eval, &mesh_orig)) {
     BMEditMesh &em_eval = *mesh_eval.runtime->edit_mesh;
     obinfo->em = &em_eval;
     obinfo->positions_cage = BKE_editmesh_vert_coords_alloc(
@@ -3951,7 +3963,7 @@ static void knifetool_init(ViewContext *vc,
   kcd->objects_info.reinitialize(kcd->objects.size());
   for (int ob_index = 0; ob_index < kcd->objects.size(); ob_index++) {
     ob = kcd->objects[ob_index];
-    em = BKE_editmesh_from_object(ob);
+    em = knife_editmesh_get(kcd, ob);
     knifetool_init_obinfo(kcd, ob, ob_index, use_tri_indices);
 
     /* Can't usefully select resulting edges in face mode. */
@@ -4748,6 +4760,45 @@ static bool edbm_mesh_knife_point_isect(LinkNode *polys, const float cent_ss[2])
   return false;
 }
 
+static void knife_project_polyline(KnifeTool_OpData *kcd, const Span<float2> points)
+{
+  knife_start_cut(kcd, points.first());
+  kcd->mode = MODE_DRAGGING;
+  for (const float2 &point : points.drop_front(1)) {
+    knifetool_update_mval(kcd, point);
+    knife_add_cut(kcd);
+  }
+  knife_finish_cut(kcd);
+  kcd->mode = MODE_IDLE;
+}
+
+void EDBM_mesh_knife_project(ViewContext &vc,
+                            Object &object,
+                            BMEditMesh &edit_mesh,
+                            const Span<Span<float2>> polylines,
+                            const bool cut_through)
+{
+  KnifeTool_OpData *kcd = MEM_new<KnifeTool_OpData>(__func__);
+  kcd->project_mesh = &edit_mesh;
+  knifetool_init(&vc,
+                 kcd,
+                 {&object},
+                 false,
+                 cut_through,
+                 false,
+                 KNF_MEASUREMENT_NONE,
+                 KNF_CONSTRAIN_ANGLE_MODE_NONE,
+                 KNIFE_DEFAULT_ANGLE_SNAPPING_INCREMENT,
+                 false);
+  kcd->ignore_edge_snapping = true;
+  kcd->ignore_vert_snapping = true;
+  for (const Span<float2> polyline : polylines) {
+    knife_project_polyline(kcd, polyline);
+  }
+  knife_make_cuts(kcd, 0);
+  knifetool_exit_ex(kcd);
+}
+
 void EDBM_mesh_knife(
     ViewContext *vc, const Span<Object *> objects, LinkNode *polys, bool use_tag, bool cut_through)
 {
@@ -4786,20 +4837,8 @@ void EDBM_mesh_knife(
     knife_recalc_ortho(kcd);
 
     while (p) {
-      const float (*mval_fl)[2] = static_cast<const float (*)[2]>(p->link);
-      const int mval_tot = MEM_allocN_len(mval_fl) / sizeof(*mval_fl);
-      int i;
-
-      knife_start_cut(kcd, mval_fl[0]);
-      kcd->mode = MODE_DRAGGING;
-
-      for (i = 1; i < mval_tot; i++) {
-        knifetool_update_mval(kcd, mval_fl[i]);
-        knife_add_cut(kcd);
-      }
-
-      knife_finish_cut(kcd);
-      kcd->mode = MODE_IDLE;
+      const float2 *points = static_cast<const float2 *>(p->link);
+      knife_project_polyline(kcd, {points, int64_t(MEM_allocN_len(points) / sizeof(*points))});
       p = p->next;
     }
   }

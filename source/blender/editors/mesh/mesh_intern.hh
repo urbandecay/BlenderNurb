@@ -12,6 +12,7 @@
 
 #include <cstdarg>
 
+#include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 #include "BLI_sys_types.h"
 
@@ -160,8 +161,13 @@ void MESH_OT_dupli_extrude_cursor(wmOperatorType *ot);
 
 /* *** `editmesh_extrude_path.cc` *** */
 
+enum class ExtrudePathWorkflow { ProfileFirst, PathFirst };
+inline constexpr char mesh_tool_settings_panel_id[] = "MESH_PT_rcad_tool_settings";
+
 void MESH_OT_extrude_along_path(wmOperatorType *ot);
 void MESH_OT_carve_along_path(wmOperatorType *ot);
+void MESH_OT_store_sweep_path(wmOperatorType *ot);
+bool edbm_sweep_has_stored_path(const bContext *C, bool carve);
 void MESH_OT_store_place_profile(wmOperatorType *ot);
 void MESH_OT_place_stored_profile(wmOperatorType *ot);
 void MESH_OT_place_profile(wmOperatorType *ot);
@@ -178,6 +184,8 @@ bool edbm_weld_tools_poll(bContext *C);
 void MESH_OT_split_edges_at_intersections(wmOperatorType *ot);
 void MESH_OT_weld_edges(wmOperatorType *ot);
 void MESH_OT_face_weld(wmOperatorType *ot);
+wmOperatorStatus edbm_face_weld_exec(bContext *C, wmOperator *op);
+void MESH_OT_tool_settings_hud(wmOperatorType *ot);
 
 /* *** `editmesh_extrude_screw.cc` *** */
 
@@ -223,6 +231,16 @@ void MESH_OT_knife_project(wmOperatorType *ot);
  */
 void EDBM_mesh_knife(
     ViewContext *vc, Span<Object *> objects, LinkNode *polys, bool use_tag, bool cut_through);
+/** Project viewport-space polylines into a private edit-cage mesh. */
+void EDBM_mesh_knife_project(ViewContext &vc,
+                             Object &object,
+                             BMEditMesh &edit_mesh,
+                             Span<Span<float2>> polylines,
+                             bool cut_through);
+
+void MESH_OT_edge_project_knife(wmOperatorType *ot);
+void MESH_OT_edge_project_cut_faces(wmOperatorType *ot);
+void MESH_OT_edge_project_knife_panel(wmOperatorType *ot);
 
 wmKeyMap *knifetool_modal_keymap(wmKeyConfig *keyconf);
 
@@ -254,6 +272,10 @@ void MESH_OT_select_face_by_sides(wmOperatorType *ot);
 void MESH_OT_select_by_pole_count(wmOperatorType *ot);
 void MESH_OT_select_loose(wmOperatorType *ot);
 void MESH_OT_select_loose_parts(wmOperatorType *ot);
+void MESH_OT_projection(wmOperatorType *ot);
+void MESH_OT_project_geometry(wmOperatorType *ot);
+void MESH_OT_projection_settings(wmOperatorType *ot);
+void edbm_projection_weld_edges(Object &object);
 void MESH_OT_select_mirror(wmOperatorType *ot);
 void MESH_OT_select_more(wmOperatorType *ot);
 void MESH_OT_select_less(wmOperatorType *ot);

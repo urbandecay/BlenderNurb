@@ -593,7 +593,9 @@ static bool run_imprints(BMesh &bm,
   return changed;
 }
 
-static wmOperatorStatus face_weld_exec(bContext *C, wmOperator *op)
+}  // namespace
+
+wmOperatorStatus edbm_face_weld_exec(bContext *C, wmOperator *op)
 {
   Object &object = *CTX_data_edit_object(C);
   Mesh *mesh = id_cast<Mesh *>(object.data);
@@ -626,15 +628,13 @@ static wmOperatorStatus face_weld_exec(bContext *C, wmOperator *op)
   return OPERATOR_FINISHED;
 }
 
-}  // namespace
-
 void MESH_OT_face_weld(wmOperatorType *ot)
 {
   ot->name = "Face Weld";
   ot->description = "Weld the prepared edges or enclosed faces into the receiving face";
   ot->idname = "MESH_OT_face_weld";
   ot->poll = edbm_weld_tools_poll;
-  ot->exec = face_weld_exec;
+  ot->exec = edbm_face_weld_exec;
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
   RNA_def_float_distance(ot->srna,
                          "search_radius",

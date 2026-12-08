@@ -47,7 +47,26 @@ enum EdgeMode {
   Dot = 1 << 2,
   Heavy = 1 << 3,
   Crossings = 1 << 4,
+  Face = 1 << 5,
 };
+
+template<EdgeMode Mode> static void define_mode_checkbox(wmOperatorType *ot,
+                                                        const char *identifier,
+                                                        const char *label,
+                                                        const char *description)
+{
+  PropertyRNA *property = RNA_def_boolean(ot->srna, identifier, false, label, description);
+  RNA_def_property_flag(property, PROP_SKIP_SAVE);
+  RNA_def_property_boolean_funcs_runtime(
+      property,
+      [](PointerRNA *ptr, PropertyRNA *) { return (RNA_enum_get(ptr, "modes") & Mode) != 0; },
+      [](PointerRNA *ptr, PropertyRNA *, const bool enabled) {
+        const int modes = RNA_enum_get(ptr, "modes");
+        RNA_enum_set(ptr, "modes", enabled ? modes | Mode : modes & ~Mode);
+      },
+      nullptr,
+      nullptr);
+}
 
 constexpr double parameter_epsilon = 1e-8;
 constexpr double minimum_distance = 1e-10;
@@ -697,17 +716,43 @@ static wmOperatorStatus weld_edges_exec(bContext *C, wmOperator *op)
   if (modes & Crossings) {
     welded += weld_crossings(bm, space, radius);
   }
-  if (!welded) {
+  if (welded) {
+    update_edge_edit(object);
+    BKE_reportf(op->reports, RPT_INFO, "Welded %d vertices", welded);
+  }
+  if ((modes & Face) && edbm_face_weld_exec(C, op) == OPERATOR_FINISHED) {
+    return OPERATOR_FINISHED;
+  }
+  if (welded == 0) {
+    if (modes & Face) {
+      return OPERATOR_CANCELLED;
+    }
     BKE_report(op->reports, RPT_INFO, "No eligible welds in the selection");
     return OPERATOR_CANCELLED;
   }
 
-  update_edge_edit(object);
-  BKE_reportf(op->reports, RPT_INFO, "Welded %d vertices", welded);
   return OPERATOR_FINISHED;
 }
 
 }  // namespace
+
+void edbm_projection_weld_edges(Object &object)
+{
+  BMesh &bm = *BKE_editmesh_from_object(&object)->bm;
+  const double3x3 world(float3x3(object.object_to_world()));
+  bool invertible;
+  const double3x3 inverse = math::invert(world, invertible);
+  if (!invertible) {
+    return;
+  }
+  const WeldSpace space{world, inverse};
+  constexpr double radius = 0.0001;
+  const int heavy = weld_points_to_edges(bm, space, radius, Heavy);
+  const int crossings = weld_crossings(bm, space, radius);
+  if (heavy || crossings) {
+    update_edge_edit(object);
+  }
+}
 
 bool edbm_weld_tools_poll(bContext *C)
 {
@@ -727,8 +772,11 @@ void MESH_OT_split_edges_at_intersections(wmOperatorType *ot)
   ot->poll = edbm_weld_tools_poll;
   ot->exec = split_intersections_exec;
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
-  RNA_def_enum_flag(
-      ot->srna, "modes", modes, Crossings, "Cut At", "Geometry to use as cut guides");
+  RNA_def_property_flag(
+      RNA_def_enum_flag(ot->srna, "modes", modes, Crossings, "Cut At", "Geometry to use as cut guides"),
+      PROP_HIDDEN);
+  define_mode_checkbox<Crossings>(ot, "split_crossings", "X", "Split at crossings with other edges");
+  define_mode_checkbox<Dot>(ot, "split_vertices", ".", "Split at nearby visible vertices");
   RNA_def_boolean(ot->srna, "separate", false, "Separate", "Disconnect geometry at the new cuts");
   RNA_def_float_distance(ot->srna,
                          "search_radius",
@@ -749,6 +797,7 @@ void MESH_OT_weld_edges(wmOperatorType *ot)
       {Dot, "DOT", 0, ".", "Join loose vertices to the nearest selected edge"},
       {Heavy, "HEAVY", 0, "..", "Join each selected vertex to all selected edges within range"},
       {Crossings, "X", 0, "X", "Split and weld selected edges at crossings"},
+      {Face, "FACE", 0, "■", "Weld the selected edges or faces onto a receiving face"},
       {0, nullptr, 0, nullptr, nullptr},
   };
   ot->name = "Weld Edges";
@@ -757,12 +806,19 @@ void MESH_OT_weld_edges(wmOperatorType *ot)
   ot->poll = edbm_weld_tools_poll;
   ot->exec = weld_edges_exec;
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
-  RNA_def_enum_flag(ot->srna,
-                    "modes",
-                    modes,
-                    Endpoints | Junctions | Dot | Crossings,
-                    "Welds",
-                    "Edge welds to run in order");
+  RNA_def_property_flag(RNA_def_enum_flag(ot->srna,
+                                          "modes",
+                                          modes,
+                                          Endpoints | Junctions | Dot | Crossings,
+                                          "Welds",
+                                          "Edge welds to run in order"),
+                        PROP_HIDDEN);
+  define_mode_checkbox<Endpoints>(ot, "weld_endpoints", "L", "Weld nearby endpoints");
+  define_mode_checkbox<Junctions>(ot, "weld_junctions", "T", "Weld T junctions");
+  define_mode_checkbox<Dot>(ot, "weld_loose", ".", "Weld loose vertices onto edges");
+  define_mode_checkbox<Heavy>(ot, "weld_all_nearby", "..", "Weld each vertex to all nearby edges");
+  define_mode_checkbox<Crossings>(ot, "weld_crossings", "X", "Weld crossings between edges");
+  define_mode_checkbox<Face>(ot, "weld_face", "■", "Weld onto the receiving face");
   RNA_def_float_distance(ot->srna,
                          "search_radius",
                          0.0001f,

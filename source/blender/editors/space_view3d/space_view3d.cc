@@ -43,6 +43,7 @@
 #include "ED_asset_shelf.hh"
 #include "ED_curve.hh"
 #include "ED_geometry.hh"
+#include "ED_mesh.hh"
 #include "ED_info.hh"
 #include "ED_object.hh"
 #include "ED_outliner.hh"
@@ -1550,6 +1551,9 @@ void ED_spacetype_view3d()
 
   /* regions: hud */
   art = ui::ED_area_type_hud(st->spaceid);
+  ED_mesh_projection_hud_register(art);
+  ED_mesh_edge_project_knife_hud_register(art);
+  ED_mesh_tool_hud_register(art);
   BLI_addhead(&st->regiontypes, art);
 
   /* regions: xr */

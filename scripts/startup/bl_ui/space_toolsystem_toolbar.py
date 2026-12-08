@@ -590,16 +590,32 @@ class _defs_view3d_add:
 
 class _defs_edit_mesh:
 
-    def _path_sweep(name, label, icon, options, *, use_output=False):
+    @staticmethod
+    def _open_floating_tool_settings(context):
+        area = context.area
+        if not area or area.type != 'VIEW_3D':
+            return
+        region = next((region for region in area.regions if region.type == 'WINDOW'), None)
+        if region is not None:
+            with context.temp_override(region=region):
+                bpy.ops.mesh.tool_settings_hud('EXEC_DEFAULT')
+
+    def _path_sweep(name, label, icon):
         operator = "mesh." + name
         operator_type = "MESH_OT_" + name
+        extrude = name == "extrude_along_path"
 
-        def on_activate(context, _tool):
+        def on_activate(context, tool):
             area = context.area
             window = context.window
             if area is None or area.type != 'VIEW_3D' or window is None:
                 return
-            area.spaces.active.show_region_tool_header = True
+            _defs_edit_mesh._open_floating_tool_settings(context)
+            if extrude:
+                if tool.operator_properties(operator).workflow == 'PATH_FIRST':
+                    return
+            elif context.region and context.region.type == 'HEADER':
+                return
             if any(op.bl_idname == operator_type for op in window.modal_operators):
                 return
             region = next((region for region in area.regions if region.type == 'WINDOW'), None)
@@ -609,16 +625,6 @@ class _defs_edit_mesh:
                     if invoke.poll() and context.edit_object.data.total_vert_sel:
                         invoke('INVOKE_DEFAULT', from_tool=True)
 
-        def draw_settings(context, layout, tool, *, extra=False):
-            props = tool.operator_properties(operator)
-            if use_output and not extra:
-                layout.row(align=True).prop(props, "output", expand=True)
-                if context.region.type == 'TOOL_HEADER':
-                    layout.popover("TOPBAR_PT_tool_settings_extra", text="", icon='PREFERENCES')
-                    return
-            for option in options:
-                layout.prop(props, option)
-
         return dict(
             idname="builtin." + name,
             label=label,
@@ -626,18 +632,14 @@ class _defs_edit_mesh:
             cursor='CROSSHAIR',
             operator=operator,
             on_activate=on_activate,
-            keymap=(),
-            draw_settings=draw_settings,
+            keymap="3D View Tool: Edit Mesh, Extrude Along Path" if extrude else (),
         )
 
     extrude_along_path = ToolDef.from_dict(_path_sweep(
         "extrude_along_path", "Extrude Along Path", "ops.mesh.extrude_region_move",
-        ("use_rake", "use_fan", "flip_normals", "separate", "delete_path"),
-        use_output=True,
     ))
     carve_along_path = ToolDef.from_dict(_path_sweep(
         "carve_along_path", "Carve Along Path", "ops.mesh.knife_tool",
-        ("invert", "keep_profile"),
     ))
 
     @ToolDef.from_fn
@@ -645,19 +647,15 @@ class _defs_edit_mesh:
         def on_activate(context, _tool):
             if not context.area or context.area.type != 'VIEW_3D' or not context.window:
                 return
-            context.space_data.show_region_tool_header = True
+            _defs_edit_mesh._open_floating_tool_settings(context)
+            if context.region and context.region.type == 'HEADER':
+                return
             if any(op.bl_idname == "MESH_OT_place_profile" for op in context.window.modal_operators):
                 return
             region = next((r for r in context.area.regions if r.type == 'WINDOW'), None)
             if region is not None:
                 with context.temp_override(region=region):
                     bpy.ops.mesh.place_profile('INVOKE_DEFAULT', from_tool=True)
-
-        def draw_settings(context, layout, tool):
-            if not context.region or context.region.type != 'TOOL_HEADER':
-                return
-            settings = tool.operator_properties("mesh.place_profile")
-            layout.prop(settings, "custom_normal")
 
         return dict(
             idname="builtin.place_profile",
@@ -667,23 +665,13 @@ class _defs_edit_mesh:
             on_activate=on_activate,
             keymap=(),
             cursor='CROSSHAIR',
-            draw_settings=draw_settings,
         )
 
     @ToolDef.from_fn
     def two_rail_sweep():
         def on_activate(context, _tool):
             if context.space_data and context.space_data.type == 'VIEW_3D':
-                context.space_data.show_region_tool_header = True
-
-        def draw_settings(context, layout, _tool):
-            if not context.region or context.region.type != 'TOOL_HEADER':
-                return
-            settings = context.window_manager.operator_properties_last("mesh.sweep_two_rails")
-            row = layout.row(align=True)
-            row.operator("mesh.sweep_two_rails_store", text="Store Rails")
-            row.prop(settings, "scale_height")
-            row.operator("mesh.sweep_two_rails", text="Sweep").scale_height = settings.scale_height
+                _defs_edit_mesh._open_floating_tool_settings(context)
 
         return dict(
             idname="builtin.two_rail_sweep",
@@ -691,7 +679,6 @@ class _defs_edit_mesh:
             icon="ops.mesh.primitive_grid_add_gizmo",
             operator="mesh.sweep_two_rails",
             on_activate=on_activate,
-            draw_settings=draw_settings,
         )
 
     @ToolDef.from_fn
@@ -1074,31 +1061,7 @@ class _defs_edit_mesh:
     def weld_tools():
         def on_activate(context, _tool):
             if context.space_data and context.space_data.type == 'VIEW_3D':
-                context.space_data.show_region_tool_header = True
-
-        def draw_settings(context, layout, tool, *, extra=False):
-            split_settings = tool.operator_properties("mesh.split_edges_at_intersections")
-            if extra:
-                layout.row(align=True).prop(split_settings, "modes", expand=True)
-                layout.prop(split_settings, "separate")
-                return
-            if not context.region or context.region.type != 'TOOL_HEADER':
-                return
-            settings = tool.operator_properties("mesh.weld_edges")
-            layout.prop(settings, "search_radius")
-            layout.operator_context = 'EXEC_REGION_WIN'
-            split_row = layout.row(align=True)
-            split = split_row.operator("mesh.split_edges_at_intersections", text="Split")
-            split.modes = split_settings.modes
-            split.separate = split_settings.separate
-            split.search_radius = settings.search_radius
-            split_row.popover("TOPBAR_PT_tool_settings_extra", text="", icon='PREFERENCES')
-            weld_row = layout.row(align=True)
-            weld_row.prop(settings, "modes", expand=True)
-            weld = weld_row.operator("mesh.weld_edges", text="Weld")
-            weld.modes = settings.modes
-            weld.search_radius = settings.search_radius
-            layout.operator("mesh.face_weld").search_radius = settings.search_radius
+                _defs_edit_mesh._open_floating_tool_settings(context)
 
         return dict(
             idname="builtin.weld_tools",
@@ -1107,29 +1070,13 @@ class _defs_edit_mesh:
             operator="mesh.weld_edges",
             keymap="3D View Tool: Edit Mesh, Weld Tools",
             on_activate=on_activate,
-            draw_settings=draw_settings,
         )
 
     @ToolDef.from_fn
     def mirror_across_plane():
         def on_activate(context, _tool):
             if context.space_data and context.space_data.type == 'VIEW_3D':
-                context.space_data.show_region_tool_header = True
-
-        def draw_settings(context, layout, _tool, *, extra=False):
-            if not extra and (not context.region or context.region.type != 'TOOL_HEADER'):
-                return
-            settings = context.window_manager.operator_properties_last("mesh.mirror_across_plane")
-            layout.operator_context = 'EXEC_REGION_WIN'
-            if extra:
-                layout.operator("mesh.store_mirror_plane", text="Store Plane")
-                layout.prop(settings, "mirror_along_edge")
-                mirror = layout.operator("mesh.mirror_across_plane", text="Mirror Across Stored Plane")
-                mirror.use_stored_plane = True
-            else:
-                mirror = layout.operator("mesh.mirror_across_plane", text="Mirror")
-                layout.popover("TOPBAR_PT_tool_settings_extra", text="", icon='PREFERENCES')
-            mirror.mirror_along_edge = settings.mirror_along_edge
+                _defs_edit_mesh._open_floating_tool_settings(context)
 
         return dict(
             idname="builtin.mirror_across_plane",
@@ -1137,31 +1084,13 @@ class _defs_edit_mesh:
             icon="rna:MOD_MIRROR",
             operator="mesh.mirror_across_plane",
             on_activate=on_activate,
-            draw_settings=draw_settings,
         )
 
     @ToolDef.from_fn
     def cool_bool():
         def on_activate(context, _tool):
             if context.space_data and context.space_data.type == 'VIEW_3D':
-                context.space_data.show_region_tool_header = True
-
-        def draw_settings(context, layout, _tool):
-            if not context.region or context.region.type != 'TOOL_HEADER':
-                return
-            settings = context.window_manager.operator_properties_last("mesh.cool_boolean")
-            row = layout.row(align=True)
-            row.operator_context = 'EXEC_REGION_WIN'
-            for mode, label in (
-                    ('UNION', "Union"),
-                    ('SUBTRACT', "Subtract"),
-                    ('INTERSECT', "Intersect"),
-                    ('SPLIT', "Split"),
-            ):
-                op = row.operator("mesh.cool_boolean", text=label)
-                op.operation_mode = mode
-                op.solver = settings.solver
-            layout.prop(settings, "solver", text="")
+                _defs_edit_mesh._open_floating_tool_settings(context)
 
         return dict(
             idname="builtin.cool_bool",
@@ -1169,7 +1098,56 @@ class _defs_edit_mesh:
             icon="rna:MOD_BOOLEAN",
             operator="mesh.cool_boolean",
             on_activate=on_activate,
-            draw_settings=draw_settings,
+        )
+
+    @ToolDef.from_fn
+    def select_loose():
+        def on_activate(context, _tool):
+            if context.space_data and context.space_data.type == 'VIEW_3D':
+                _defs_edit_mesh._open_floating_tool_settings(context)
+
+        return dict(
+            idname="builtin.select_loose",
+            label="Select Loose",
+            icon="ops.mesh.select_loose",
+            operator="mesh.select_loose_parts",
+            on_activate=on_activate,
+        )
+
+    @ToolDef.from_fn
+    def projection():
+        def on_activate(context, _tool):
+            area = context.area
+            if area and area.type == 'VIEW_3D':
+                region = next((region for region in area.regions if region.type == 'WINDOW'), None)
+                if region is not None:
+                    with context.temp_override(region=region):
+                        bpy.ops.mesh.projection('EXEC_DEFAULT')
+
+        return dict(
+            idname="builtin.projection",
+            label="Projection",
+            icon="ops.mesh.knife_project",
+            operator="mesh.projection",
+            on_activate=on_activate,
+        )
+
+    @ToolDef.from_fn
+    def edge_project_knife():
+        def on_activate(context, _tool):
+            area = context.area
+            if area and area.type == 'VIEW_3D':
+                region = next((region for region in area.regions if region.type == 'WINDOW'), None)
+                if region is not None:
+                    with context.temp_override(region=region):
+                        bpy.ops.mesh.edge_project_knife_panel('EXEC_DEFAULT')
+
+        return dict(
+            idname="builtin.edge_project_knife",
+            label="Edge Project & Knife",
+            icon="ops.mesh.knife_project",
+            operator="mesh.edge_project_knife_panel",
+            on_activate=on_activate,
         )
 
     @ToolDef.from_fn
@@ -3315,9 +3293,18 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
                     yield item
 
     @classmethod
+    def tools_from_menu(cls, context, mode=None):
+        if mode is None:
+            mode = context.mode
+        edit_object = context.edit_object
+        if mode == 'EDIT_MESH' and edit_object is not None and not edit_object.data.is_solid_model:
+            yield from cls._tools_menu_only
+
+    @classmethod
     def tools_all(cls):
-        # The solid toolbar is selected from object data rather than a distinct mode.
         for mode, tools in cls._tools.items():
+            if mode == 'EDIT_MESH':
+                tools = (*tools, *cls._tools_menu_only)
             yield mode, tools
 
     # Private tool lists for convenient reuse in `_tools`.
@@ -3340,6 +3327,23 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
                           "ops.transform.rotate"),
         _mesh_sketch_tool("guide", "Construction Line", "Offset a parallel guide from an edge",
                           "rna:SNAP_EDGE"),
+    )
+
+    _tools_menu_only = (
+        _defs_edit_mesh.select_loose,
+        _defs_edit_mesh.projection,
+        _defs_edit_mesh.edge_project_knife,
+    )
+
+    ported_mesh_menu = (
+        _defs_edit_mesh.extrude_along_path,
+        _defs_edit_mesh.carve_along_path,
+        _defs_edit_mesh.two_rail_sweep,
+        _defs_edit_mesh.place_profile,
+        _defs_edit_mesh.cool_bool,
+        _defs_edit_mesh.mirror_across_plane,
+        _defs_edit_mesh.weld_tools,
+        *_tools_menu_only,
     )
 
     _brush_tool = ToolDef.from_dict(

@@ -38,6 +38,9 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_select_by_pole_count);
   WM_operatortype_append(MESH_OT_select_loose);
   WM_operatortype_append(MESH_OT_select_loose_parts);
+  WM_operatortype_append(MESH_OT_projection);
+  WM_operatortype_append(MESH_OT_project_geometry);
+  WM_operatortype_append(MESH_OT_projection_settings);
   WM_operatortype_append(MESH_OT_select_mirror);
   WM_operatortype_append(MESH_OT_normals_make_consistent);
   WM_operatortype_append(MESH_OT_merge);
@@ -65,6 +68,7 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_spin);
   WM_operatortype_append(MESH_OT_extrude_along_path);
   WM_operatortype_append(MESH_OT_carve_along_path);
+  WM_operatortype_append(MESH_OT_store_sweep_path);
   WM_operatortype_append(MESH_OT_store_place_profile);
   WM_operatortype_append(MESH_OT_place_stored_profile);
   WM_operatortype_append(MESH_OT_place_profile);
@@ -75,6 +79,7 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_split_edges_at_intersections);
   WM_operatortype_append(MESH_OT_weld_edges);
   WM_operatortype_append(MESH_OT_face_weld);
+  WM_operatortype_append(MESH_OT_tool_settings_hud);
   WM_operatortype_append(MESH_OT_screw);
 
   WM_operatortype_append(MESH_OT_extrude_region);
@@ -175,6 +180,9 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_face_make_planar);
   WM_operatortype_append(MESH_OT_knife_tool);
   WM_operatortype_append(MESH_OT_knife_project);
+  WM_operatortype_append(MESH_OT_edge_project_knife);
+  WM_operatortype_append(MESH_OT_edge_project_cut_faces);
+  WM_operatortype_append(MESH_OT_edge_project_knife_panel);
 
   WM_operatortype_append(MESH_OT_bevel);
 

@@ -140,10 +140,11 @@ def preserve_geometry():
     setup(profile + wire, ring + [(4, 5), (5, 6), (6, 7)], [], {0, 1, 2, 3})
     space.show_region_tool_header = False
     yield hover((.5, 0, 0))
-    yield from ui.call_menu(e, 'Mesh -> Extrude -> Extrude Along Path')
+    yield from ui.call_menu(e, 'Tools -> Extrude Along Path')
     tool = window.workspace.tools.from_space_view3d_mode('EDIT_MESH')
     t.assertEqual(tool.idname, 'builtin.extrude_along_path')
-    t.assertTrue(space.show_region_tool_header)
+    t.assertFalse(space.show_region_tool_header)
+    t.assertEqual(tool.operator_properties('mesh.extrude_along_path').workflow, 'PROFILE_FIRST')
     t.assertTrue(any(op.bl_idname == 'MESH_OT_extrude_along_path' for op in window.modal_operators))
 
     # The next click must still start the same toolbar tool after cancelling its modal preview.
@@ -157,14 +158,7 @@ def preserve_geometry():
     yield e.shift.leftmouse()
     t.assertEqual(counts(edit()), (8, 7, 0))
 
-    header = next(r for r in area.regions if r.type == 'TOOL_HEADER')
-    scale = bpy.context.preferences.view.ui_scale
-    header_y = header.y + header.height // 2
-    yield e.cursor_position_set(header.x + round(228 * scale), header_y, move=True)
-    yield e.leftmouse()
-    yield e.cursor_position_set(header.x + round(134 * scale), header_y - round(40 * scale), move=True)
-    yield e.leftmouse()
-    t.assertTrue(settings.use_rake)
+    settings.use_rake = True
 
     view = space.region_3d
     rotation = view.view_rotation.copy()
@@ -182,3 +176,12 @@ def preserve_geometry():
     t.assertEqual(set(op.properties.path.strip(',').split(',')), {'4', '5', '6'})
     t.assertEqual(counts(edit()), (20, 19, 0))
     assert_deselected(edit())
+
+    # Returning to Select Box must leave the sweep panel available until it is closed.
+    yield hover((1.5, 0, 0))
+    yield e.rightmouse()
+    t.assertEqual(tool.idname, 'builtin.select_box')
+    with context():
+        t.assertTrue(bpy.ops.mesh.tool_settings_hud.poll())
+        t.assertEqual(bpy.ops.mesh.tool_settings_hud(close=True), {'FINISHED'})
+        t.assertFalse(bpy.ops.mesh.tool_settings_hud.poll())

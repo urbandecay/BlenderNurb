@@ -779,6 +779,8 @@ enum eRegion_Flag : short {
   RGN_FLAG_INDICATE_OVERFLOW = (1 << 12),
   /** Anchor a floating region to the right side of the available space. */
   RGN_FLAG_FLOAT_ALIGN_RIGHT = (1 << 13),
+  /** Tool controls have their own floating region, separate from Adjust Last Operation. */
+  RGN_FLAG_HUD_PINNED = (1 << 14),
 };
 ENUM_OPERATORS(eRegion_Flag)
 

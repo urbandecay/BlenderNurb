@@ -716,6 +716,7 @@ class VIEW3D_MT_editor_menus(Menu):
                 layout.menu("VIEW3D_MT_edit_mesh_edges")
                 layout.menu("VIEW3D_MT_edit_mesh_faces")
                 layout.menu("VIEW3D_MT_uv_map", text="UV")
+                layout.menu("VIEW3D_MT_ported_tools")
                 layout.template_node_operator_asset_root_items()
             elif mode_string in {'EDIT_CURVE', 'EDIT_SURFACE'} and not is_native_nurbs:
                 layout.menu("VIEW3D_MT_edit_curve_ctrlpoints")
@@ -747,6 +748,18 @@ class VIEW3D_MT_editor_menus(Menu):
 
 
 # ********** Menu **********
+
+
+class VIEW3D_MT_ported_tools(Menu):
+    bl_label = "Tools"
+
+    def draw(self, context):
+        from bl_ui.space_toolsystem_toolbar import VIEW3D_PT_tools_active
+
+        layout = self.layout
+        layout.operator_context = 'EXEC_DEFAULT'
+        for tool in VIEW3D_PT_tools_active.ported_mesh_menu:
+            layout.operator("wm.tool_set_by_id", text=tool.label).name = tool.idname
 
 
 class VIEW3D_MT_select_edit_nurbs(Menu):
@@ -1257,7 +1270,6 @@ class VIEW3D_MT_edit_mesh_select_by_trait(Menu):
 
         if is_face_mode is False:
             layout.operator("mesh.select_non_manifold", text="Non Manifold")
-        layout.operator("mesh.select_loose", text="Loose Geometry")
         layout.operator("mesh.select_interior_faces", text="Interior Faces")
         layout.operator("mesh.select_face_by_sides", text="Faces by Sides")
         layout.operator("mesh.select_by_pole_count", text="Poles by Count")
@@ -1346,7 +1358,6 @@ class VIEW3D_MT_select_edit_mesh(Menu):
         # geometric
         layout.separator()
         layout.operator("mesh.edges_select_sharp", text="Sharp Edges")
-        layout.operator("mesh.select_loose_parts")
         layout.operator("mesh.select_axis", text="Side of Active")
 
         # attribute
@@ -3290,27 +3301,6 @@ class VIEW3D_MT_particle_showhide(ShowHideMenu, Menu):
 # ********** Edit Menus, suffix from ob.type **********
 
 
-class VIEW3D_MT_edit_mesh_weld_tools(Menu):
-    bl_label = "Split and Weld"
-
-    def draw(self, _context):
-        layout = self.layout
-        layout.operator("view3d.edit_mesh_weld_tools", text="Tool Settings")
-        layout.operator("mesh.split_edges_at_intersections")
-        layout.separator()
-        layout.operator("mesh.weld_edges")
-        for mode, label in (
-                ('L', "L Weld (Endpoints)"),
-                ('T', "T Weld (Junctions)"),
-                ('DOT', "Dot Weld (Loose Vertices)"),
-                ('HEAVY', "Heavy Weld (Multiple Edges)"),
-                ('X', "X Weld (Crossings)"),
-        ):
-            layout.operator("mesh.weld_edges", text=label).modes = {mode}
-        layout.separator()
-        layout.operator("mesh.face_weld")
-
-
 class VIEW3D_MT_edit_mesh(Menu):
     bl_label = "Mesh"
 
@@ -3321,23 +3311,15 @@ class VIEW3D_MT_edit_mesh(Menu):
 
         layout.menu("VIEW3D_MT_transform")
         layout.menu("VIEW3D_MT_mirror")
-        if not context.edit_object.data.is_solid_model:
-            layout.operator("view3d.edit_mesh_mirror_across_plane")
         layout.menu("VIEW3D_MT_snap")
 
         layout.separator()
 
         layout.operator("mesh.duplicate_move", text="Duplicate")
         layout.menu("VIEW3D_MT_edit_mesh_extrude")
-        if not context.edit_object.data.is_solid_model:
-            layout.operator("view3d.edit_mesh_two_rail_sweep")
-            layout.operator("view3d.edit_mesh_place_profile")
-
         layout.separator()
 
         layout.menu("VIEW3D_MT_edit_mesh_merge", text="Merge")
-        if not context.edit_object.data.is_solid_model:
-            layout.menu("VIEW3D_MT_edit_mesh_weld_tools")
         layout.menu("VIEW3D_MT_edit_mesh_split", text="Split")
         layout.operator_menu_enum("mesh.separate", "type")
 
@@ -3660,8 +3642,6 @@ class VIEW3D_MT_edit_mesh_extrude(Menu):
 
         layout.separator()
 
-        layout.operator("view3d.edit_mesh_extrude_along_path")
-        layout.operator("view3d.edit_mesh_carve_along_path")
         layout.operator("mesh.extrude_repeat")
         layout.operator("mesh.spin").angle = pi * 2
         layout.template_node_operator_asset_menu_items(catalog_path="Mesh/Extrude")
@@ -3850,8 +3830,6 @@ class VIEW3D_MT_edit_mesh_faces(Menu):
 
         layout.separator()
 
-        if not context.edit_object.data.is_solid_model:
-            layout.operator("view3d.edit_mesh_cool_bool")
         layout.operator("mesh.intersect")
         layout.operator("mesh.intersect_boolean")
 
@@ -6923,97 +6901,11 @@ class VIEW3D_AST_brush_vertex_paint(View3DAssetShelf, bpy.types.AssetShelf):
     brush_type_prop = "vertex_brush_type"
 
 
-class VIEW3D_PT_nurbs_arc_overlay(Panel):
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'HEADER'
-    bl_label = "Arc Overlays"
-    bl_ui_units_x = 14
-
-    def draw(self, context):
-        tool = context.workspace.tools.from_space_view3d_mode(context.mode, create=False)
-        if tool is None or tool.idname != "builtin.nurbs_draw_arc":
-            return
-        props = tool.operator_properties("curve.draw_arc")
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-        if props.mode == 'CENTER':
-            layout.prop(props, "show_compass")
-            row = layout.row()
-            row.active = props.show_compass
-            row.prop(props, "compass_size")
-        layout.prop(props, "use_axis_colors")
-        row = layout.row()
-        row.active = props.use_axis_colors
-        row.prop(props, "axis_color_dim")
-        if props.mode == 'CENTER':
-            layout.prop(props, "start_color")
-            layout.prop(props, "end_color")
-        else:
-            layout.prop(props, "overlay_color")
-        layout.separator()
-        layout.prop(props, "preview_point_size")
-        layout.prop(props, "show_measurements")
-
-
-class VIEW3D_PT_nurbs_circle_overlay(Panel):
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'HEADER'
-    bl_label = "Circle Overlays"
-    bl_ui_units_x = 14
-
-    def draw(self, context):
-        tool = context.workspace.tools.from_space_view3d_mode(context.mode, create=False)
-        if tool is None or tool.idname != "builtin.nurbs_draw_circle":
-            return
-        props = tool.operator_properties("curve.draw_circle")
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-        if props.mode in {'TAN_TAN', 'TAN_TAN_TAN'}:
-            layout.prop(props, "show_source_curves")
-            layout.prop(props, "tangent_color")
-            layout.prop(props, "source_width")
-            layout.prop(props, "show_tangents")
-            layout.prop(props, "anchor_tangent_markers")
-        else:
-            layout.prop(props, "use_axis_colors")
-            layout.prop(props, "axis_color_dim")
-            layout.prop(props, "overlay_color")
-        layout.prop(props, "preview_point_size")
-        layout.prop(props, "show_measurements")
-
-
-class VIEW3D_PT_nurbs_shape_overlay(Panel):
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'HEADER'
-    bl_label = "Drawing Overlays"
-    bl_ui_units_x = 14
-
-    def draw(self, context):
-        tool = context.workspace.tools.from_space_view3d_mode(context.mode, create=False)
-        if tool is None or tool.idname not in {
-            "builtin.nurbs_draw_ellipse", "builtin.nurbs_draw_polygon", "builtin.nurbs_draw_rectangle",
-        }:
-            return
-        props = tool.operator_properties("curve.draw_" + tool.idname.removeprefix("builtin.nurbs_draw_"))
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-        layout.prop(props, "use_axis_colors")
-        layout.prop(props, "axis_color_dim")
-        layout.prop(props, "overlay_color")
-        layout.prop(props, "preview_point_size")
-        layout.prop(props, "show_measurements")
-
-
 classes = (
-    VIEW3D_PT_nurbs_shape_overlay,
-    VIEW3D_PT_nurbs_circle_overlay,
-    VIEW3D_PT_nurbs_arc_overlay,
     VIEW3D_HT_header,
     VIEW3D_HT_tool_header,
     VIEW3D_MT_editor_menus,
+    VIEW3D_MT_ported_tools,
     VIEW3D_MT_select_edit_nurbs,
     VIEW3D_MT_transform,
     VIEW3D_MT_transform_object,
@@ -7030,7 +6922,6 @@ classes = (
     VIEW3D_MT_view_regions,
     VIEW3D_MT_select_object,
     VIEW3D_MT_select_particle,
-    VIEW3D_MT_edit_mesh_weld_tools,
     VIEW3D_MT_edit_mesh,
     VIEW3D_MT_edit_mesh_select_similar,
     VIEW3D_MT_edit_mesh_select_by_trait,
@@ -7057,8 +6948,8 @@ classes = (
     VIEW3D_MT_volume_add,
     VIEW3D_MT_lattice_add,
     VIEW3D_MT_solid_add,
-    VIEW3D_MT_edit_solid,
     VIEW3D_MT_solid_draw,
+    VIEW3D_MT_edit_solid,
     VIEW3D_MT_add,
     VIEW3D_MT_image_add,
     VIEW3D_MT_object,
