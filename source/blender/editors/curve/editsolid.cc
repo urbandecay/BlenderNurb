@@ -310,10 +310,12 @@ static bool update_display_vertices(Mesh &mesh,
   return true;
 }
 
-/* A flat bevel can keep the last published edit mesh while the width moves within the
+static void redraw_bevel(bContext *C, Mesh &mesh, bool same_triangles);
+
+/* A bevel can keep the last published edit mesh while the width moves within the
  * same topology. Verify the exact native geometry before touching the displayed vertices.
  * The complete source and display are published when the user confirms. */
-class PlanarBevelPreview {
+class BevelPreview {
   bke::solid_host::Snapshot base_;
   const BMesh *bmesh_;
   std::unordered_map<solid::Id, int> points_;
@@ -340,8 +342,144 @@ class PlanarBevelPreview {
            std::equal(b.begin(), start, a.end() - (start - b.begin()), same_use);
   }
 
+  /* Tessellate the exact moving patches with the normal edit-cage sampler.
+   * Keep the existing cage only when the original samples, connectivity and
+   * source identities prove a one-to-one correspondence. */
+  static std::optional<solid::DisplayMesh> patch_samples(
+      const solid::Model &model, const std::unordered_set<solid::Id> &patches, bool analytic)
+  {
+    solid::Model local;
+    local.next_id = model.next_id;
+    std::unordered_set<solid::Id> vertices, edges, curves, surfaces;
+    for (const auto &face : model.faces) {
+      if (!patches.contains(face.id)) {
+        continue;
+      }
+      if (face.group || !face.holes.empty()) {
+        return {};
+      }
+      local.faces.push_back(face);
+      surfaces.insert(face.surface);
+      for (const auto &use : face.outer) {
+        edges.insert(use.edge);
+      }
+    }
+    for (const auto &s : model.surfaces) {
+      if (surfaces.contains(s.id)) {
+        if (s.kind == solid::SurfaceKind::Ruled) {
+          curves.insert(s.curve);
+          curves.insert(s.other_curve);
+        }
+        else if (s.kind != solid::SurfaceKind::Plane) {
+          return {};
+        }
+        local.surfaces.push_back(s);
+      }
+    }
+    for (const auto &edge : model.edges) {
+      if (edges.contains(edge.id)) {
+        local.edges.push_back(edge);
+        vertices.insert(edge.vertices.begin(), edge.vertices.end());
+        curves.insert(edge.curve);
+      }
+    }
+    for (const auto &curve : model.curves) {
+      if (curves.contains(curve.id)) {
+        if (curve.kind != solid::CurveKind::Line &&
+            curve.kind != solid::CurveKind::RationalQuadratic)
+        {
+          return {};
+        }
+        local.curves.push_back(curve);
+      }
+    }
+    for (const auto &vertex : model.vertices) {
+      if (vertices.contains(vertex.id)) {
+        local.vertices.push_back(vertex);
+      }
+    }
+    return solid::tessellate(local, 64, nullptr, analytic);
+  }
+
+  using Positions = std::vector<std::pair<int, float3>>;
+
+  bool update_patches(BMesh &bm,
+                      const solid::Model &after,
+                      const std::unordered_set<solid::Id> &patches,
+                      Positions &positions,
+                      std::optional<solid::DisplayMesh> &patch,
+                      std::vector<int> &polygons) const
+  {
+    const auto &samples = *base_.display_samples;
+    const auto reference = patch_samples(*base_.model, patches, samples.has_analytic_normals);
+    if (!reference) {
+      return false;
+    }
+    patch = patch_samples(after, patches, samples.has_analytic_normals);
+    if (!patch || reference->face_patch != patch->face_patch ||
+        reference->vertex_source != patch->vertex_source || reference->edges != patch->edges ||
+        reference->edge_source != patch->edge_source || reference->polygons != patch->polygons)
+    {
+      return false;
+    }
+    for (size_t i = 0; i < samples.face_patch.size(); ++i) {
+      if (patches.contains(samples.face_patch[i])) {
+        polygons.push_back(int(i));
+      }
+    }
+    if (polygons.size() != patch->polygons.size() ||
+        (samples.has_analytic_normals && patch->corner_normals.size() != polygons.size()))
+    {
+      return false;
+    }
+    std::vector<int> mapped(patch->positions.size(), -1);
+    BM_mesh_elem_index_ensure(&bm, BM_VERT);
+    for (size_t i = 0; i < polygons.size(); ++i) {
+      const int index = polygons[i];
+      const auto &poly = samples.polygons[index];
+      BMFace *face = BM_face_at_index(&bm, index);
+      if (samples.face_patch[index] != patch->face_patch[i] ||
+          poly.size() != patch->polygons[i].size() || face->len != poly.size() ||
+          (samples.has_analytic_normals && patch->corner_normals[i].size() != poly.size()))
+      {
+        return false;
+      }
+      BMLoop *loop = BM_FACE_FIRST_LOOP(face);
+      for (size_t j = 0; j < poly.size(); ++j, loop = loop->next) {
+        const int local = patch->polygons[i][j], global = poly[j];
+        if (BM_elem_index_get(loop->v) != global ||
+            reference->positions[local] != samples.positions[global] ||
+            reference->vertex_source[local] != samples.vertex_source[global] ||
+            (mapped[local] != -1 && mapped[local] != global))
+        {
+          return false;
+        }
+        mapped[local] = global;
+      }
+    }
+    /* Original source vertices were already checked above. Only the additional
+     * samples on curves and in ruled faces need a second set of positions. */
+    for (size_t i = 0; i < mapped.size(); ++i) {
+      if (mapped[i] == -1) {
+        return false;
+      }
+      if (patch->vertex_source[i]) {
+        continue;
+      }
+      const auto p = patch->positions[i];
+      const float3 value(p.x, p.y, p.z);
+      if (!std::isfinite(value.x) || !std::isfinite(value.y) || !std::isfinite(value.z)) {
+        return false;
+      }
+      if (value != float3(BM_vert_at_index(&bm, mapped[i])->co)) {
+        positions.emplace_back(mapped[i], value);
+      }
+    }
+    return true;
+  }
+
  public:
-  PlanarBevelPreview(bke::solid_host::Snapshot base, const BMesh &bmesh)
+  BevelPreview(bke::solid_host::Snapshot base, const BMesh &bmesh)
       : base_(std::move(base)), bmesh_(&bmesh)
   {
     const solid::DisplayMesh &samples = *base_.display_samples;
@@ -364,14 +502,14 @@ class PlanarBevelPreview {
     }
   }
 
-  ~PlanarBevelPreview()
+  ~BevelPreview()
   {
     if (partial_) {
       BM_mesh_partial_destroy(partial_);
     }
   }
 
-  bool update(bContext *C, Mesh &mesh, const solid::EditResult &candidate)
+  bool update(bContext *C, Mesh &mesh, const solid::EditResult &candidate, bool rounded)
   {
     const solid::Model &before = *base_.model;
     const solid::Model &after = candidate.model;
@@ -396,7 +534,7 @@ class PlanarBevelPreview {
     std::unordered_set<solid::Id> moved;
     std::vector<std::pair<int, float3>> positions;
     for (const solid::Vertex &v : before.vertices) {
-      if (!vertices.contains(v.id)) {
+      if (!vertices.contains(v.id) || !points_.contains(v.id)) {
         return false;
       }
       const solid::Vec3 p = vertices.at(v.id)->position;
@@ -429,8 +567,8 @@ class PlanarBevelPreview {
       {
         continue;
       }
-      if (a.kind != solid::CurveKind::Line || b.kind != solid::CurveKind::Line ||
-          sampled_edges_.contains(edge.id))
+      if (!rounded && (a.kind != solid::CurveKind::Line || b.kind != solid::CurveKind::Line ||
+                       sampled_edges_.contains(edge.id)))
       {
         return false;
       }
@@ -467,6 +605,10 @@ class PlanarBevelPreview {
         }
         continue;
       }
+      if (rounded) {
+        changed_faces.insert(face.id);
+        continue;
+      }
       const auto index = faces_.find(face.id);
       if (a.kind != solid::SurfaceKind::Plane || b.kind != solid::SurfaceKind::Plane ||
           index == faces_.end() || index->second < 0 || !face.holes.empty() ||
@@ -489,6 +631,11 @@ class PlanarBevelPreview {
       if (changed) {
         changed_faces.insert(face.id);
       }
+    }
+    std::optional<solid::DisplayMesh> patch;
+    std::vector<int> polygons;
+    if (rounded && !update_patches(bm, after, changed_faces, positions, patch, polygons)) {
+      return false;
     }
     BitVector<> mask(bm.totvert, false);
     std::vector<bool> dirty(bm.totvert, false);
@@ -521,12 +668,42 @@ class PlanarBevelPreview {
         copy_v3_v3(BM_ELEM_CD_GET_FLOAT_P(loop, normal_offset), value);
       } while ((loop = loop->next) != BM_FACE_FIRST_LOOP(face));
     }
+    if (normal_offset >= 0 && patch && patch->has_analytic_normals) {
+      for (size_t i = 0; i < polygons.size(); ++i) {
+        BMFace *face = BM_face_at_index(&bm, polygons[i]);
+        BMLoop *loop = BM_FACE_FIRST_LOOP(face);
+        const bool flat = !BM_elem_flag_test(face, BM_ELEM_SMOOTH);
+        float flat_normal[3];
+        if (flat) {
+          BM_face_calc_normal(face, flat_normal);
+        }
+        for (const auto &n : patch->corner_normals[i]) {
+          copy_v3_v3(BM_ELEM_CD_GET_FLOAT_P(loop, normal_offset),
+                     flat ? float3(flat_normal) : float3(n.x, n.y, n.z));
+          loop = loop->next;
+        }
+      }
+    }
     previous_faces_ = std::move(changed_faces);
-    BKE_editmesh_looptris_and_normals_calc_with_partial(mesh.runtime->edit_mesh.get(), partial_);
-    EDBMUpdate_Params update{};
-    EDBM_update(&mesh, &update);
-    DEG_id_tag_update(&mesh.id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
-    WM_event_add_notifier(C, NC_GEOM | ND_DATA, &mesh);
+    /* The cage topology can be stable even when a polygon changes its
+     * diagonal. Only reuse GPU indices if the affected triangles still match. */
+    BMEditMesh &edit = *mesh.runtime->edit_mesh;
+    const bool have_triangles = !edit.looptris.is_empty();
+    Vector<std::array<BMLoop *, 3>> triangles;
+    const auto collect = [&]() {
+      Vector<std::array<BMLoop *, 3>> result;
+      for (BMFace *f : partial_->faces) {
+        const int offset = BM_elem_index_get(BM_FACE_FIRST_LOOP(f)) - 2 * BM_elem_index_get(f);
+        result.extend(edit.looptris.as_span().slice(offset, f->len - 2));
+      }
+      return result;
+    };
+    if (have_triangles) {
+      BM_mesh_elem_index_ensure(&bm, BM_LOOP | BM_FACE);
+      triangles = collect();
+    }
+    BKE_editmesh_looptris_and_normals_calc_with_partial(&edit, partial_);
+    redraw_bevel(C, mesh, have_triangles && triangles == collect());
     return true;
   }
 };
@@ -2280,7 +2457,8 @@ static void affine_display_update(
     Mesh &mesh,
     const bool update_normals = true,
     const eMeshBatchDirtyMode dirty = BKE_MESH_BATCH_DIRTY_RIGID_TRANSFORM,
-    Object *owner = nullptr)
+    Object *owner = nullptr,
+    const bool direct_redraw = false)
 {
   /* Reuse evaluated geometry only when it directly shares this BMesh and
    * no modifier, dependent geometry or render engine needs geometry evaluation. */
@@ -2329,7 +2507,9 @@ static void affine_display_update(
     evaluated_object->runtime->bounds_eval = bounds;
     BKE_mesh_batch_cache_dirty_tag(&mesh, dirty);
     BKE_mesh_batch_cache_dirty_tag(evaluated, dirty);
-    if (dirty == BKE_MESH_BATCH_DIRTY_EXTRUSION_CAP && redraw_extrusion_view(C)) {
+    if ((dirty == BKE_MESH_BATCH_DIRTY_EXTRUSION_CAP || direct_redraw) &&
+        redraw_extrusion_view(C))
+    {
       return;
     }
     /* Workbench may reuse its completed shaded image until the depsgraph changes.
@@ -2394,6 +2574,18 @@ static bool display_sample_order_matches(BMesh &bm, const solid::DisplayMesh &sa
     }
   }
   return true;
+}
+
+static void redraw_bevel(bContext *C, Mesh &mesh, const bool same_triangles)
+{
+  /* Like a rigid edit, a width drag with identical triangles can retain
+   * the index buffers. Refresh all position and normal buffers either way. */
+  affine_display_update(C,
+                        mesh,
+                        false,
+                        same_triangles ? BKE_MESH_BATCH_DIRTY_RIGID_TRANSFORM :
+                                         BKE_MESH_BATCH_DIRTY_ALL, nullptr,
+                        true);
 }
 
 bool Session::preview_affine(bContext *C,
@@ -3690,7 +3882,7 @@ struct ExtrudeModal {
   std::optional<solid::PreparedExtrusion> profile;
   std::optional<ExtrusionDrag> extrusion_drag;
   std::optional<solid::PreparedFaceRegionExtrusion> region_extrusion;
-  std::unique_ptr<ed::solid_editor::PlanarBevelPreview> planar_bevel_preview;
+  std::unique_ptr<ed::solid_editor::BevelPreview> bevel_preview;
   std::optional<solid::EditResult> pending_bevel;
   bool elements = false;
   bool bevel = false;
@@ -3861,7 +4053,7 @@ static void update(bContext *C, wmOperator *op)
   else if (data.bevel && data.distance <= 0) {
     data.valid = !data.bevel_has_valid_preview || data.preview->restore(C, &data.error);
     if (data.valid) {
-      data.planar_bevel_preview.reset();
+      data.bevel_preview.reset();
       data.pending_bevel.reset();
       data.bevel_has_valid_preview = false;
       data.bevel_limit_reached = false;
@@ -3871,11 +4063,10 @@ static void update(bContext *C, wmOperator *op)
     bool candidate_valid = false;
     if (result) {
       Mesh &mesh = *id_cast<Mesh *>(data.preview->object().data);
-      const bool planar_bevel = data.bevel && data.subdivisions == 0 &&
-                                data.preview->spline_display_cache() &&
-                                !ed::solid_editor::has_appearance(mesh);
-      if (planar_bevel && data.planar_bevel_preview &&
-          data.planar_bevel_preview->update(C, mesh, *result))
+      const bool local_bevel = data.bevel && data.owns_edit_motion && !mesh.key &&
+                               !ed::solid_editor::has_appearance(mesh);
+      if (local_bevel && data.bevel_preview &&
+          data.bevel_preview->update(C, mesh, *result, data.subdivisions > 0))
       {
         data.pending_bevel = std::move(result);
         candidate_valid = true;
@@ -3889,16 +4080,18 @@ static void update(bContext *C, wmOperator *op)
                                               nullptr,
                                               nullptr,
                                               !data.bevel && source.selection.mode == 2);
-        if (candidate_valid && data.owns_edit_motion && source.selection.edges.size() == 1) {
+        if (candidate_valid && !data.bevel && data.owns_edit_motion &&
+            source.selection.edges.size() == 1)
+        {
           data.extrusion_drag = ExtrusionDrag::create_edge(mesh, sweep);
         }
         if (data.bevel && candidate_valid) {
-          data.planar_bevel_preview.reset();
+          data.bevel_preview.reset();
           data.pending_bevel.reset();
-          if (planar_bevel) {
+          if (local_bevel) {
             auto displayed = bke::solid_host::read(mesh);
             if (displayed && displayed->display_samples && mesh.runtime->edit_mesh) {
-              data.planar_bevel_preview = std::make_unique<ed::solid_editor::PlanarBevelPreview>(
+              data.bevel_preview = std::make_unique<ed::solid_editor::BevelPreview>(
                   std::move(*displayed), *mesh.runtime->edit_mesh->bm);
             }
           }
@@ -3922,7 +4115,7 @@ static void update(bContext *C, wmOperator *op)
       data.valid = candidate_valid;
     }
   }
-  if (data.valid && data.extrusion_drag && !data.viewport_navigating) {
+  if (data.valid && (data.extrusion_drag || data.bevel_preview) && !data.viewport_navigating) {
     const View3D *view = CTX_wm_view3d(C);
     RegionView3D *rv3d = CTX_wm_region_view3d(C);
     if (view && rv3d && ELEM(view->shading.type, OB_SOLID, OB_WIRE) &&
@@ -4787,6 +4980,13 @@ static wmOperatorStatus bevel_invoke(bContext *C, wmOperator *op, const wmEvent 
   data->num.unit_sys = CTX_data_scene(C)->unit.system;
   data->num.unit_type[0] = B_UNIT_LENGTH;
   op->customdata = data;
+  /* Width changes can move the edit cage without publishing a new solid until
+   * confirmation. Shade that same cage throughout the drag, including segment
+   * changes. The shared modal cleanup restores the viewport budget. */
+  if (!G.moving) {
+    data->owns_edit_motion = true;
+    G.moving |= G_TRANSFORM_EDIT;
+  }
   data->draw_handle_pixel = ED_region_draw_cb_activate(data->region->runtime->type,
                                                        ED_region_draw_mouse_line_cb,
                                                        data->bevel_center,

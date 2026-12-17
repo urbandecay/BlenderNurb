@@ -1347,6 +1347,57 @@ std::optional<double> planar_hole_bevel_clearance(const Model &model,
       model, std::set<Id>(edges.begin(), edges.end()), faces, uses, 1e-9 * scale);
 }
 
+/* Conservative support bounds for faces away from the cut. Positive rational
+ * weights bound each profile by its control hull. A ruled blend stays between
+ * its two profiles, and a bounded plane stays inside its outer boundary hull. */
+static bool bevel_curve_hull(const Curve &c, double start, double end, std::vector<Vec3> &points)
+{
+  if (c.kind == CurveKind::Line) {
+    points.push_back(evaluate(c, start));
+    points.push_back(evaluate(c, end));
+    return true;
+  }
+  if (c.kind == CurveKind::BSpline && c.spline) {
+    points.insert(points.end(), c.spline->poles.begin(), c.spline->poles.end());
+    return true;
+  }
+  if (c.kind == CurveKind::RationalQuadratic && start >= 0 && start <= 1 && end >= 0 &&
+      end <= 1 && c.w.x > 0 && c.w.y > 0 && c.w.z > 0)
+  {
+    points.insert(points.end(), {c.origin, c.u, c.v});
+    return true;
+  }
+  return false;
+}
+
+static bool bevel_face_hull(const Model &model, const Face &face, std::vector<Vec3> &points)
+{
+  const Surface &s = *surface(model, face.surface);
+  if (s.kind == SurfaceKind::BSpline && s.spline) {
+    points = s.spline->poles;
+    return !points.empty();
+  }
+  if (s.kind == SurfaceKind::Ruled) {
+    const auto add = [&](Id id, bool reverse) {
+      return bevel_curve_hull(*curve(model, id),
+                              reverse ? 1 - s.start : s.start,
+                              reverse ? 1 - s.end : s.end,
+                              points);
+    };
+    return add(s.curve, s.reverse_first) && add(s.other_curve, s.reverse_second);
+  }
+  if (s.kind != SurfaceKind::Plane || face.outer.empty()) {
+    return false;
+  }
+  for (const Coedge &use : face.outer) {
+    const Edge &e = *edge(model, use.edge);
+    if (!bevel_curve_hull(*curve(model, e.curve), e.start, e.end, points)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /* An outward-facing convex cap with perpendicular straight walls may sit on a concave
  * body. Bound the bevel by the wall depth and the gap to the other bounded planar faces. */
 static std::optional<double> planar_cap_bevel_clearance(
@@ -1459,30 +1510,15 @@ static std::optional<double> planar_cap_bevel_clearance(
       continue;
     }
     const Face &remote = *face(model, id);
-    if (surface(model, remote.surface)->kind != SurfaceKind::Plane) {
-      return {};
-    }
     std::vector<Vec3> boundary;
-    const auto collect = [&](const std::vector<Coedge> &loop) {
-      for (const Coedge &use : loop) {
-        const Edge &edge = *solid::edge(model, use.edge);
-        if (curve(model, edge.curve)->kind != CurveKind::Line) {
-          return false;
-        }
-        boundary.push_back(vertex(model, edge.vertices[use.reversed ? 1 : 0])->position - origin);
-      }
-      return true;
-    };
-    if (!collect(remote.outer) || !std::ranges::all_of(remote.holes, collect)) {
+    if (!bevel_face_hull(model, remote, boundary)) {
       return {};
     }
-    /* Straight-sided planar faces lie within the convex hull of their boundary.
-     * A separating projection gives a conservative lower bound on the gap. */
     double gap = 0;
     for (size_t i = 0; i < axes.size(); ++i) {
       Interval projected;
       for (const Vec3 point : boundary) {
-        projected.add(dot(point, axes[i]));
+        projected.add(dot(point - origin, axes[i]));
       }
       gap = std::max({gap, projected.min - cap_bounds[i].max, cap_bounds[i].min - projected.max});
     }
@@ -1492,6 +1528,157 @@ static std::optional<double> planar_cap_bevel_clearance(
     }
   }
   return clearance > 8 * eps ? std::optional(clearance - 8 * eps) : std::nullopt;
+}
+
+/* A single straight edge of a prism can be either an inside or an outside
+ * corner. The two end profiles and the ruled strip between them stay inside
+ * the convex hull of the original edge and the four trimmed rail endpoints.
+ * Bound their displacement by separating the segment from every other face
+ * and from the non-incident boundaries of the faces being retrimmed. */
+static std::optional<double> planar_edge_clearance(const Model &model,
+                                                   const Edge &rim,
+                                                   const std::set<Id> &body_faces,
+                                                   const std::set<Id> &local_faces,
+                                                   const std::vector<Id> &sides,
+                                                   const std::set<Id> &seams,
+                                                   const double eps)
+{
+  if (sides.size() != 2 || local_faces.size() != 4 + seams.size() ||
+      curve(model, rim.curve)->kind != CurveKind::Line)
+  {
+    return {};
+  }
+  const Vec3 a = vertex(model, rim.vertices[0])->position;
+  const Vec3 b = vertex(model, rim.vertices[1])->position;
+  const double span = length(b - a);
+  if (span <= eps) {
+    return {};
+  }
+  const Vec3 axis = (b - a) / span;
+  std::vector<Vec3> axes{axis};
+  std::set<Id> rails;
+  std::map<Id, Vec3> rail_normals;
+  double limit = std::numeric_limits<double>::infinity();
+  for (Id id : sides) {
+    const Face &side = *face(model, id);
+    const auto normal = planar_loop_normal(model, side, eps);
+    const auto use = std::ranges::find(side.outer, rim.id, &Coedge::edge);
+    if (!normal || use == side.outer.end()) {
+      return {};
+    }
+    const Vec3 inward = cross(*normal, use->reversed != (side.orientation < 0) ?
+                                           axis * -1 : axis);
+    axes.push_back(*normal);
+    axes.push_back(inward);
+    for (const Coedge &coedge : side.outer) {
+      if (coedge.edge == rim.id) {
+        continue;
+      }
+      const Edge &rail = *edge(model, coedge.edge);
+      for (int i : {0, 1}) {
+        const Id end = rail.vertices[i];
+        if (end != rim.vertices[0] && end != rim.vertices[1]) {
+          continue;
+        }
+        const Vec3 delta = vertex(model, rail.vertices[1 - i])->position -
+                           vertex(model, end)->position;
+        const double depth = dot(delta, inward);
+        if (curve(model, rail.curve)->kind != CurveKind::Line || depth <= eps ||
+            length(delta - inward * depth) > eps || !rails.insert(rail.id).second)
+        {
+          return {};
+        }
+        rail_normals[rail.id] = *normal;
+        limit = std::min(limit, depth);
+      }
+    }
+  }
+  if (rails.size() != 4 || length(cross(axes[1], axes[3])) <= 1e-9) {
+    return {};
+  }
+
+  /* Projection intervals give lower bounds on Euclidean clearance. An
+   * inconclusive test must fall back to the other proofs, never assume a gap. */
+  const auto separate = [&](const std::vector<Vec3> &points) {
+    double gap = 0;
+    for (const Vec3 direction : axes) {
+      double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+      for (const Vec3 p : points) {
+        const double d = dot(p - a, direction);
+        lo = std::min(lo, d);
+        hi = std::max(hi, d);
+      }
+      const double end = dot(b - a, direction);
+      gap = std::max({gap, lo - std::max(0.0, end), std::min(0.0, end) - hi});
+    }
+    limit = std::min(limit, gap);
+    return gap > 8 * eps;
+  };
+  for (Id id : body_faces) {
+    const Face &f = *face(model, id);
+    const Surface &support = *surface(model, f.surface);
+    if (!local_faces.contains(id)) {
+      std::vector<Vec3> hull;
+      if (!bevel_face_hull(model, f, hull) || !separate(hull)) {
+        return {};
+      }
+      continue;
+    }
+    if (support.kind != SurfaceKind::Plane || !f.holes.empty()) {
+      return {};
+    }
+    /* A coplanar seam is a valid stopping point. Its two continuations
+     * must follow the side planes and meet along the same straight axis. */
+    Id continuation = 0;
+    if (id != sides[0] && id != sides[1]) {
+      const auto n = planar_loop_normal(model, f, eps);
+      if (!n) {
+        return {};
+      }
+      int shared = 0;
+      for (const Coedge &use : f.outer) {
+        const Edge &e = *edge(model, use.edge);
+        for (int i : {0, 1}) {
+          const Id v = e.vertices[i];
+          if (!seams.contains(v)) {
+            continue;
+          }
+          if (rails.contains(e.id)) {
+            if (length(rail_normals.at(e.id) - *n) > 1e-9) {
+              return {};
+            }
+            ++shared;
+            continue;
+          }
+          const Vec3 direction = v == rim.vertices[0] ? axis * -1 : axis;
+          const Vec3 delta = vertex(model, e.vertices[1 - i])->position - vertex(model, v)->position;
+          if (continuation || curve(model, e.curve)->kind != CurveKind::Line ||
+              dot(delta, direction) <= eps || length(cross(direction, delta)) > eps)
+          {
+            return {};
+          }
+          continuation = e.id;
+        }
+      }
+      if (continuation ? shared != 1 : (shared != 0 || length(cross(*n, axis)) > 1e-9)) {
+        return {};
+      }
+    }
+    std::vector<Vec3> boundary;
+    for (const Coedge &use : f.outer) {
+      const Edge &e = *edge(model, use.edge);
+      if (e.id == rim.id || e.id == continuation || rails.contains(e.id)) {
+        continue;
+      }
+      boundary.clear();
+      if (!bevel_curve_hull(*curve(model, e.curve), e.start, e.end, boundary) ||
+          !separate(boundary))
+      {
+        return {};
+      }
+    }
+  }
+  return limit > 8 * eps ? std::optional(limit - 8 * eps) : std::nullopt;
 }
 
 static std::optional<EditResult> bevel_with_local_trims(
@@ -1517,7 +1704,10 @@ static std::optional<EditResult> bevel_with_local_trims(
   selection = normalize_selection(model, std::move(selection));
   const bool selected_cap = selection.mode == 4 && selection.faces.size() == 1;
   const bool single_edge = selection.mode == 2 && selection.edges.size() == 1;
-  if (subdivisions == 0 && (vertices_only || !(single_edge || selected_cap) || model.faces.empty())) {
+  const bool rim_edges = selection.mode == 2 && selection.edges.size() > 1;
+  if (subdivisions == 0 &&
+      (vertices_only || !(single_edge || selected_cap || rim_edges) || model.faces.empty()))
+  {
     return reject("Select a straight edge or planar cap for a local chamfer");
   }
   if (model.faces.empty()) {
@@ -1586,6 +1776,33 @@ static std::optional<EditResult> bevel_with_local_trims(
   const double eps = 1e-9 * scale;
   const auto hole_clearance = planar_hole_bevel_clearance(model, selected, body_faces, uses, eps);
   auto clearance = hole_clearance;
+  /* Edge mode can select any subset of a raised rim. Certify the whole
+   * cap for clearance, then trim only the actual selected edges. */
+  const auto rim_clearance = [&]() -> std::optional<double> {
+    for (Id id : uses.at(selection.edges.front())) {
+      Selection cap;
+      cap.mode = 4;
+      cap.faces = {id};
+      for (const Coedge &use : face(model, id)->outer) {
+        cap.edges.push_back(use.edge);
+      }
+      if (std::ranges::all_of(selected, [&](Id edge) {
+            return std::ranges::find(cap.edges, edge) != cap.edges.end();
+          }))
+      {
+        if (auto gap = planar_cap_bevel_clearance(model, cap, body_faces, uses, eps)) {
+          return gap;
+        }
+      }
+    }
+    return {};
+  };
+  if (subdivisions == 0 && rim_edges && !clearance) {
+    clearance = rim_clearance();
+    if (!clearance) {
+      return reject("Select edges on one clear planar rim for a local chamfer");
+    }
+  }
   if (subdivisions == 0 && selected_cap) {
     clearance = planar_cap_bevel_clearance(model, selection, body_faces, uses, eps);
     if (!clearance) {
@@ -1614,6 +1831,22 @@ static std::optional<EditResult> bevel_with_local_trims(
       for (Id f : uses.at(incident))
         adjacent_faces.insert(f);
     vertex_faces[v].assign(adjacent_faces.begin(), adjacent_faces.end());
+  }
+  std::set<Id> seams;
+  if (single_edge && !hole_clearance) {
+    for (Id v : affected) {
+      if (vertex_faces.at(v).size() == 4) {
+        seams.insert(v);
+      }
+    }
+    if (!seams.empty()) {
+      const Id rim = selection.edges.front();
+      clearance = planar_edge_clearance(
+          model, *edge(model, rim), body_faces, local_faces, uses.at(rim), seams, eps);
+      if (!clearance) {
+        return reject("Bevel needs a clear perpendicular seam or a three-face endpoint");
+      }
+    }
   }
   for (Id id : local_faces) {
     const Face &f = *face(model, id);
@@ -1644,8 +1877,18 @@ static std::optional<EditResult> bevel_with_local_trims(
     const Vec3 origin = vertex(model, edge(model, f.outer.front().edge)->vertices[0])->position;
     const auto outside = [&](Vec3 point) { return dot(point - origin, *n) > eps; };
     if (std::ranges::any_of(body_vertices, [&](Id v) { return outside(vertex(model, v)->position); })) {
-      if (selected_cap) {
-        clearance = planar_cap_bevel_clearance(model, selection, body_faces, uses, eps);
+      if (single_edge) {
+        const Id rim = selection.edges.front();
+        clearance = planar_edge_clearance(
+            model, *edge(model, rim), body_faces, local_faces, uses.at(rim), seams, eps);
+        if (clearance) {
+          continue;
+        }
+      }
+      if (selected_cap || rim_edges) {
+        clearance = selected_cap ?
+                        planar_cap_bevel_clearance(model, selection, body_faces, uses, eps) :
+                        rim_clearance();
         if (clearance) {
           continue;
         }
@@ -1665,7 +1908,7 @@ static std::optional<EditResult> bevel_with_local_trims(
         }
         return result;
       }
-      return reject("Fillet currently supports convex bodies at the selected edge");
+      return reject("Cannot certify bevel clearance at this corner or its endpoints");
     }
     if (!legacy) {
       // Positive spline weights keep each original curve and patch in its
@@ -1689,6 +1932,7 @@ static std::optional<EditResult> bevel_with_local_trims(
                               normals,
                               uses,
                               vertex_faces,
+                              seams,
                               width,
                               subdivisions,
                               corner_topology,
@@ -1722,7 +1966,7 @@ std::optional<EditResult> fillet(const Model &model,
                             corner_topology);
 }
 
-std::optional<EditResult> chamfer_single_planar_edge(const Model &model,
+std::optional<EditResult> chamfer_planar_edges(const Model &model,
                                                     Selection selection,
                                                     double width,
                                                     std::string *error)
