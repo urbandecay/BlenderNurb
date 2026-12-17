@@ -4,6 +4,7 @@
 #include "SOL_geometry.hh"
 #include "fillet_corner_grid.hh"
 #include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -78,13 +79,14 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
                                                const std::map<Id, Vec3> &normals,
                                                const std::map<Id, std::vector<Id>> &uses,
                                                const std::map<Id, std::vector<Id>> &vertex_faces,
+                                               const std::set<Id> &seams,
                                                double width,
                                                int subdivisions,
                                                CornerTopology corner_topology,
                                                double eps,
                                                std::optional<double> clearance,
                                                std::string *error);
-std::optional<EditResult> chamfer_single_planar_edge(const Model &model,
+std::optional<EditResult> chamfer_planar_edges(const Model &model,
                                                     Selection selection,
                                                     double width,
                                                     std::string *error);

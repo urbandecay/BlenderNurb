@@ -48,6 +48,7 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
                                                const std::map<Id, Vec3> &normals,
                                                const std::map<Id, std::vector<Id>> &uses,
                                                const std::map<Id, std::vector<Id>> &vertex_faces,
+                                               const std::set<Id> &seams,
                                                double width,
                                                int subdivisions,
                                                CornerTopology corner_topology,
@@ -86,7 +87,7 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
     }
   }
   for (Id v : affected)
-    if (vertex_faces.at(v).size() != 3)
+    if (vertex_faces.at(v).size() != 3 && !seams.contains(v))
       return reject("Rounded bevel currently needs a three-face endpoint fan");
   for (const auto &[id, normal] : normals) {
     const Face &f = *face(model, id);
@@ -285,7 +286,9 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
   std::set<Id> generated_vertices;
   std::erase_if(out.faces, [&](const Face &f) { return normals.contains(f.id); });
   std::erase_if(out.edges, [&](const Edge &e) { return body_edges.contains(e.id); });
-  std::erase_if(out.vertices, [&](const Vertex &v) { return affected.contains(v.id); });
+  std::erase_if(out.vertices, [&](const Vertex &v) {
+    return affected.contains(v.id) && !seams.contains(v.id);
+  });
   auto point = [&](Vec3 p) {
     const Id id = out.next_id++;
     out.vertices.push_back({id, p});
@@ -513,6 +516,17 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
       if (affected.contains(next.vertex) && !face_station.contains({next.vertex, f})) {
         const Id a = station_vertex(next.vertex, next.incoming),
                  b = station_vertex(next.vertex, next.outgoing);
+        if (seams.contains(next.vertex)) {
+          /* Split the coplanar neighbor at the new rail endpoint. Keep the
+           * remainder of the original edge beyond the end of the bevel. */
+          if (a != next.vertex) {
+            loop.push_back(line(a, next.vertex));
+          }
+          if (b != next.vertex) {
+            loop.push_back(line(next.vertex, b));
+          }
+          continue;
+        }
         const Key key = std::minmax(a, b);
         if (!profiles.contains(key))
           return reject("Fillet cap lost its shared conic profile");
@@ -541,6 +555,45 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
       rebuilt.holes[&original_loop - original_face.holes.data()] = std::move(loop);
     }
     out.faces.push_back(std::move(rebuilt));
+  }
+  /* Close a bevel that stops between two coplanar side patches. The end
+   * shares its exact profile with the band and both lines with the neighbors. */
+  for (const Id v : seams) {
+    const auto &adjacent = uses.at(*selected.begin());
+    const Id a = stations[face_station.at({v, adjacent[0]})].vertex;
+    const Id b = stations[face_station.at({v, adjacent[1]})].vertex;
+    Ref ref = profiles.at(std::minmax(a, b));
+    ref.reverse = ref.a != a;
+    std::vector<Coedge> loop{line(v, a)};
+    for (int k = 0; k < divisions; ++k) {
+      const double start = parameter(k), end = parameter(k + 1);
+      loop.push_back(boundary(profile_point(ref, k),
+                              profile_point(ref, k + 1),
+                              ref.curve,
+                              ref.reverse ? 1 - start : start,
+                              ref.reverse ? 1 - end : end));
+    }
+    loop.push_back(line(b, v));
+    int orientation = 0;
+    for (const Face &neighbor : out.faces) {
+      const auto use = std::ranges::find(neighbor.outer, loop.front().edge, &Coedge::edge);
+      if (use != neighbor.outer.end()) {
+        orientation = use->reversed == loop.front().reversed ? -neighbor.orientation :
+                                                              neighbor.orientation;
+        break;
+      }
+    }
+    if (!orientation) {
+      return reject("Bevel lost a shared seam boundary");
+    }
+    const Vec3 origin = vertex(out, v)->position;
+    const Id plane = out.next_id++;
+    out.surfaces.push_back({plane,
+                            SurfaceKind::Plane,
+                            origin,
+                            vertex(out, a)->position - origin,
+                            vertex(out, b)->position - origin});
+    out.faces.push_back({out.next_id++, plane, std::move(loop), {}, orientation});
   }
   for (const auto &[v, o] : octants) {
     auto mapped = [&](Vec3 p) {

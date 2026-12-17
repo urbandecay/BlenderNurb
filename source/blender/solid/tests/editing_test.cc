@@ -233,6 +233,33 @@ int main()
       {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}});
   check(std::abs(volume(cube) - 8) < 1e-12, "Fixture volume");
   {
+    /* A re-entrant corner adds material. The end profiles lie in the two
+     * horizontal planes and the side faces stay tangent to the new strip. */
+    const auto inside = polyhedron(
+        {{-1, -1, -1}, {1, -1, -1}, {1, .25, -1}, {.25, .25, -1}, {.25, 1, -1}, {-1, 1, -1},
+         {-1, -1, 1}, {1, -1, 1}, {1, .25, 1}, {.25, .25, 1}, {.25, 1, 1}, {-1, 1, 1}},
+        {{0, 5, 4, 3, 2, 1}, {6, 7, 8, 9, 10, 11}, {0, 1, 7, 6}, {1, 2, 8, 7},
+         {2, 3, 9, 8}, {3, 4, 10, 9}, {4, 5, 11, 10}, {5, 0, 6, 11}});
+    Selection corner;
+    corner.mode = 2;
+    corner.active = inside.faces[4].outer[1].edge;
+    corner.edges = {corner.active};
+    for (int divisions : {0, 1, 4}) {
+      const auto trimmed = divisions ? fillet(inside, corner, .125, divisions, &error) :
+                                       chamfer(inside, corner, .125, false, &error);
+      check(bool(trimmed), "Inside bevel: " + error);
+      check(validate_source_body(trimmed->model, trimmed->selection.active, &error), error);
+      const double added = volume(trimmed->model) - volume(inside);
+      check(added > 0 && added < .02, "Inside bevel must add the corner volume");
+      if (divisions) {
+        check_shared_profile_joins(trimmed->model);
+      }
+      else {
+        check(std::abs(added - .125 * .125) < 1e-9, "Inside chamfer width changed");
+      }
+    }
+  }
+  {
     Selection roof;
     roof.mode = 4;
     roof.faces = {cube.faces[1].id};
@@ -244,6 +271,88 @@ int main()
     const auto step = extrude_elements(tower->model, lower_side, {2, 0, 0}, &error);
     check(bool(step), error);
     const Face &lower_cap = *face(step->model, step->selection.active);
+    /* Stop on an intermediate extrusion seam, including a section bounded
+     * by seams at both ends. The neighboring wall must remain intact. */
+    const auto taller = extrude_elements(tower->model, tower->selection, {0, 0, 2}, &error);
+    check(bool(taller), error);
+    for (const Model *body : {&tower->model, &taller->model}) {
+      const auto rail = std::ranges::find_if(body->edges, [&](const Edge &edge) {
+        const Vec3 a = vertex(*body, edge.vertices[0])->position;
+        const Vec3 b = vertex(*body, edge.vertices[1])->position;
+        return std::min(a.z, b.z) == 1 && std::max(a.z, b.z) == 3;
+      });
+      check(rail != body->edges.end(), "Missing extrusion seam fixture");
+      Selection segment;
+      segment.mode = 2;
+      segment.edges = {rail->id};
+      segment.active = rail->id;
+      for (int divisions : {0, 1, 4}) {
+        const auto trimmed = divisions ?
+                                 fillet(*body, segment, .125, divisions, &error) :
+                                 chamfer(*body, segment, .125, false, &error);
+        check(bool(trimmed), "Bevel stopping at an extrusion seam: " + error);
+        check(validate_source_body(trimmed->model, trimmed->selection.active, &error), error);
+        const double removed = volume(*body) - volume(trimmed->model);
+        check(removed > 0 && removed < .02, "Only the selected section must be trimmed");
+        if (!divisions) {
+          check(std::abs(removed - .125 * .125) < 1e-9, "Seam chamfer width or length changed");
+        }
+      }
+    }
+    /* The clearance proof may use the whole rim. The bevel must use the
+     * selected subset, even when another arm has already been rounded. */
+    const Face &roof_cap = *face(step->model, tower->selection.active);
+    Selection first;
+    first.mode = 2;
+    first.active = roof_cap.outer[0].edge;
+    first.edges = {first.active};
+    const auto rounded = fillet(step->model, first, .125, 3, &error);
+    check(bool(rounded), "First arm fillet: " + error);
+    for (int count : {1, 2, 3, 4}) {
+      Selection rim;
+      rim.mode = 2;
+      rim.active = lower_cap.outer[0].edge;
+      for (int i = 0; i < count; ++i) {
+        rim.edges.push_back(lower_cap.outer[i].edge);
+      }
+      for (int divisions : {0, 3}) {
+        const auto again = divisions ? fillet(rounded->model, rim, .125, divisions, &error) :
+                                       chamfer(rounded->model, rim, .125, false, &error);
+        check(bool(again), "Bevel the other arm after a fillet: " + error);
+        check(validate_source_body(again->model, again->selection.active, &error), error);
+        check(again->selection.faces.size() == size_t(count * std::max(1, divisions)),
+              "Only the selected rim sections must be beveled");
+        for (Id id : rounded->selection.faces) {
+          const Face *preserved = face(again->model, id);
+          check(preserved && preserved->surface == face(rounded->model, id)->surface,
+                "The existing fillet must remain intact");
+        }
+      }
+    }
+    /* Each rim is locally clear even though the other arm protrudes beyond it. */
+    for (const Selection &cap : {tower->selection, step->selection}) {
+      const Face &end = *face(step->model, cap.active);
+      for (const Coedge &use : end.outer) {
+        Selection rim;
+        rim.mode = 2;
+        rim.edges = {use.edge};
+        rim.active = use.edge;
+        for (int segments : {0, 1, 5}) {
+          const auto result = segments == 0 ?
+                                  chamfer(step->model, rim, .125, false, &error) :
+                                  fillet(step->model, rim, .125, segments, &error);
+          check(bool(result), "Stepped arm edge: " + error);
+          check(validate_source_body(result->model, result->selection.active, &error), error);
+          check(result->selection.faces.size() == size_t(std::max(1, segments)),
+                "Bevel must only trim the selected edge");
+          check(volume(result->model) < volume(step->model), "Outside edge must remove volume");
+          if (!segments) {
+            check(std::abs(volume(step->model) - volume(result->model) - .125 * .125) < 1e-9,
+                  "The chamfer must have exactly the requested width");
+          }
+        }
+      }
+    }
     for (const int segments : {0, 1, 5}) {
       const auto bevel = segments == 0 ?
                              chamfer(step->model, tower->selection, .125, false, &error) :

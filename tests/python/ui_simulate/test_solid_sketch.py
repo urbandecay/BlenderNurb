@@ -504,6 +504,71 @@ def edge_extrusion_axis_cancel_and_undo():
     t.assertEqual(window.view_layer.objects.active.data.solid_faces_count, 2)
 
 
+def bevel_live_shading_matches_edit_cage():
+    """Check the shaded mesh on width changes, including the flat stage before scrolling."""
+    import bpy
+    import bmesh
+
+    e, t, window = ui.test_window()
+    area = ui.get_window_area_by_type(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    yield e.cursor_position_set(*ui.get_area_center(area), move=True)
+    yield e.a().x().ret()
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        window.scene.tessellation_viewport_detail = 'LOW'
+        bpy.ops.solid.sketch_add(type='RECTANGLE')
+        bpy.ops.solid.extrude(distance=2)
+        bpy.ops.mesh.select_mode(type='FACE')
+        bpy.ops.mesh.select_all(action='DESELECT')
+        mesh = window.view_layer.objects.active.data
+        bm = bmesh.from_edit_mesh(mesh)
+        top = max(bm.faces, key=lambda f: f.calc_center_median().z)
+        top.select_set(True)
+        bm.faces.active = top
+        bm.select_history.add(top)
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(mesh)
+        bpy.ops.ed.undo_push(message="Select the top of the solid")
+
+    def cage():
+        mesh = window.view_layer.objects.active.data
+        return sorted(tuple(v.co) for v in bmesh.from_edit_mesh(mesh).verts)
+
+    def live():
+        obj = window.view_layer.objects.active
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            shaded = evaluated.to_mesh()
+            try:
+                t.assertEqual(sorted(tuple(v.co) for v in shaded.vertices), cage())
+            finally:
+                evaluated.to_mesh_clear()
+        return cage()
+
+    before = cage()
+    yield e.ctrl.b().text('0.1')
+    narrow = live()
+    t.assertNotEqual(before, narrow)
+    yield e.text('8')
+    wider = live()
+    t.assertNotEqual(narrow, wider)
+    yield e.wheelupmouse()
+    rounded = live()
+    t.assertGreater(len(rounded), len(wider))
+    yield e.text('5')
+    t.assertNotEqual(live(), rounded)
+    yield e.esc()
+    t.assertEqual(before, cage())
+    yield e.ctrl.b().text('0.1').wheelupmouse().text('8')
+    final = live()
+    yield e.ret()
+    t.assertEqual(final, cage())
+    yield e.ctrl.z()
+    t.assertEqual(before, cage())
+    yield e.ctrl.shift.z()
+    t.assertEqual(final, cage())
+
+
 def bevel_shortcuts_cancel_and_undo():
     import bpy
     e, t, window = ui.test_window()

@@ -2449,7 +2449,7 @@ std::optional<EditResult> chamfer(const Model &model,
       if (error) {
         error->clear();
       }
-      return chamfer_single_planar_edge(model, std::move(selection), width, error);
+      return chamfer_planar_edges(model, std::move(selection), width, error);
     }
     if (!validate_source(model, error)) {
       return {};
@@ -2605,8 +2605,10 @@ std::optional<EditResult> chamfer(const Model &model,
     if (!component.contains(f.id))
       continue;
     if (!linear_face(model, f)) {
-      if (can_chamfer_locally()) {
-        return chamfer_single_planar_edge(model, std::move(selection), width, error);
+      if (!vertices_only && selection.mode == 2 && !selection.edges.empty() &&
+          corner_style == BevelCornerStyle::Sharp)
+      {
+        return chamfer_planar_edges(model, std::move(selection), width, error);
       }
       fail(error, "Planar bevel currently requires straight edges and planar faces");
       return {};
@@ -2643,6 +2645,30 @@ std::optional<EditResult> chamfer(const Model &model,
     fail(error, "Bevel one connected body at a time");
     return {};
   }
+  /* A cutting plane would also trim the unselected continuation beyond
+   * a coplanar extrusion seam. Bound the bevel to the selected interval. */
+  if (can_chamfer_locally()) {
+    const Edge &rim = *edge(model, selection.edges.front());
+    for (int i : {0, 1}) {
+      const Id v = rim.vertices[i];
+      const Vec3 p = vertex(model, v)->position;
+      const Vec3 axis = p - vertex(model, rim.vertices[1 - i])->position;
+      for (const Edge &other : model.edges) {
+        if (other.id == rim.id || !uses.contains(other.id) ||
+            (other.vertices[0] != v && other.vertices[1] != v))
+        {
+          continue;
+        }
+        const Id end = other.vertices[0] == v ? other.vertices[1] : other.vertices[0];
+        const Vec3 extension = vertex(model, end)->position - p;
+        if (dot(axis, extension) > 0 &&
+            length(cross(axis, extension)) <= tolerance(model) * length(axis))
+        {
+          return chamfer_planar_edges(model, std::move(selection), width, error);
+        }
+      }
+    }
+  }
   // A global half-space construction is certified only for one convex boundary.
   const double eps = tolerance(model);
   for (const Polygon &p : polygons) {
@@ -2657,6 +2683,11 @@ std::optional<EditResult> chamfer(const Model &model,
             restore_inward_bevel_winding(result->model, model.next_id, faces);
           }
           return result;
+        }
+        if (!vertices_only && selection.mode == 2 && !selection.edges.empty() &&
+            corner_style == BevelCornerStyle::Sharp)
+        {
+          return chamfer_planar_edges(model, std::move(selection), width, error);
         }
         if (!vertices_only && selection.mode == 4 && selection.faces.size() == 1 &&
             corner_style == BevelCornerStyle::Sharp)
