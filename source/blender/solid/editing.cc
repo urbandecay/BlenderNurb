@@ -2438,18 +2438,18 @@ std::optional<EditResult> chamfer(const Model &model,
                                   BevelCornerStyle corner_style)
 {
   const detail::ScopedParameterCurveProofs parameter_proofs;
-  const auto can_chamfer_locally = [&]() {
+  const auto single_sharp_edge = [&]() {
     return !vertices_only && selection.mode == 2 && selection.edges.size() == 1 &&
            corner_style == BevelCornerStyle::Sharp;
   };
   std::string legacy_error;
   const bool legacy = validate(model, &legacy_error);
   if (!legacy) {
-    if (can_chamfer_locally()) {
+    if (single_sharp_edge()) {
       if (error) {
         error->clear();
       }
-      return chamfer_planar_edges(model, std::move(selection), width, error);
+      return chamfer_planar_rim(model, std::move(selection), width, error);
     }
     if (!validate_source(model, error)) {
       return {};
@@ -2601,14 +2601,18 @@ std::optional<EditResult> chamfer(const Model &model,
       fail(error, "Bevel one connected body at a time");
       return {};
     }
+  /* A straight cap and its perimeter edges describe the same cut. A curved
+   * patch elsewhere on the body rules out global plane clipping, but the
+   * local trim can still certify the rim and its clearance. */
+  const bool local_rim = !vertices_only && corner_style == BevelCornerStyle::Sharp &&
+                         ((selection.mode == 2 && !selection.edges.empty()) ||
+                          (selection.mode == 4 && selection.faces.size() == 1));
   for (const Face &f : model.faces) {
     if (!component.contains(f.id))
       continue;
     if (!linear_face(model, f)) {
-      if (!vertices_only && selection.mode == 2 && !selection.edges.empty() &&
-          corner_style == BevelCornerStyle::Sharp)
-      {
-        return chamfer_planar_edges(model, std::move(selection), width, error);
+      if (local_rim) {
+        return chamfer_planar_rim(model, std::move(selection), width, error);
       }
       fail(error, "Planar bevel currently requires straight edges and planar faces");
       return {};
@@ -2647,7 +2651,7 @@ std::optional<EditResult> chamfer(const Model &model,
   }
   /* A cutting plane would also trim the unselected continuation beyond
    * a coplanar extrusion seam. Bound the bevel to the selected interval. */
-  if (can_chamfer_locally()) {
+  if (single_sharp_edge()) {
     const Edge &rim = *edge(model, selection.edges.front());
     for (int i : {0, 1}) {
       const Id v = rim.vertices[i];
@@ -2664,7 +2668,7 @@ std::optional<EditResult> chamfer(const Model &model,
         if (dot(axis, extension) > 0 &&
             length(cross(axis, extension)) <= tolerance(model) * length(axis))
         {
-          return chamfer_planar_edges(model, std::move(selection), width, error);
+          return chamfer_planar_rim(model, std::move(selection), width, error);
         }
       }
     }
@@ -2684,18 +2688,8 @@ std::optional<EditResult> chamfer(const Model &model,
           }
           return result;
         }
-        if (!vertices_only && selection.mode == 2 && !selection.edges.empty() &&
-            corner_style == BevelCornerStyle::Sharp)
-        {
-          return chamfer_planar_edges(model, std::move(selection), width, error);
-        }
-        if (!vertices_only && selection.mode == 4 && selection.faces.size() == 1 &&
-            corner_style == BevelCornerStyle::Sharp)
-        {
-          std::string local_error;
-          if (auto local = chamfer_planar_cap(model, selection, width, &local_error)) {
-            return local;
-          }
+        if (local_rim) {
+          return chamfer_planar_rim(model, std::move(selection), width, error);
         }
         fail(error,
              "This bevel construction supports convex planar solids; concave trimming is not "

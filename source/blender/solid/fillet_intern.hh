@@ -86,11 +86,7 @@ std::optional<EditResult> fillet_trimmed_edges(const Model &model,
                                                double eps,
                                                std::optional<double> clearance,
                                                std::string *error);
-std::optional<EditResult> chamfer_planar_edges(const Model &model,
-                                                    Selection selection,
-                                                    double width,
-                                                    std::string *error);
-std::optional<EditResult> chamfer_planar_cap(const Model &model,
+std::optional<EditResult> chamfer_planar_rim(const Model &model,
                                             Selection selection,
                                             double width,
                                             std::string *error);

@@ -1966,10 +1966,10 @@ std::optional<EditResult> fillet(const Model &model,
                             corner_topology);
 }
 
-std::optional<EditResult> chamfer_planar_edges(const Model &model,
-                                                    Selection selection,
-                                                    double width,
-                                                    std::string *error)
+std::optional<EditResult> chamfer_planar_rim(const Model &model,
+                                            Selection selection,
+                                            double width,
+                                            std::string *error)
 {
   if (!std::isfinite(width) || width <= 0) {
     if (error) {
@@ -1977,15 +1977,6 @@ std::optional<EditResult> chamfer_planar_edges(const Model &model,
     }
     return {};
   }
-  return bevel_with_local_trims(
-      model, std::move(selection), width, 0, error, false, nullptr, CornerTopology::Quads);
-}
-
-std::optional<EditResult> chamfer_planar_cap(const Model &model,
-                                            Selection selection,
-                                            double width,
-                                            std::string *error)
-{
   return bevel_with_local_trims(
       model, std::move(selection), width, 0, error, false, nullptr, CornerTopology::Quads);
 }

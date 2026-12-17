@@ -308,6 +308,40 @@ int main()
     first.edges = {first.active};
     const auto rounded = fillet(step->model, first, .125, 3, &error);
     check(bool(rounded), "First arm fillet: " + error);
+    /* Ctrl-B starts with a flat chamfer. A previous fillet elsewhere on the
+     * same body must not make the new cap depend on the last segment count. */
+    const auto extension = extrude_elements(rounded->model, step->selection, {1, 0, 0}, &error);
+    check(bool(extension), "Extend the planar arm past an existing fillet: " + error);
+    const Face &end_face = *face(extension->model, extension->selection.active);
+    Selection perimeter;
+    perimeter.mode = 2;
+    for (const Coedge &use : end_face.outer) {
+      perimeter.edges.push_back(use.edge);
+    }
+    perimeter.active = perimeter.edges.front();
+    for (int divisions : {0, 1, 3}) {
+      const auto bevel = [&](const Selection &selection) {
+        return divisions ? fillet(extension->model, selection, .125, divisions, &error) :
+                           chamfer(extension->model, selection, .125, false, &error);
+      };
+      const auto by_face = bevel(extension->selection);
+      check(bool(by_face), "Bevel a freshly extruded face on a rounded solid: " + error);
+      const auto by_edges = bevel(perimeter);
+      check(bool(by_edges), "Bevel the same perimeter in edge mode: " + error);
+      check(validate_source_body(by_face->model, by_face->selection.active, &error), error);
+      check(by_face->selection.faces.size() == size_t(4 * std::max(1, divisions)),
+            "The extruded cap must trim all four sides");
+      check(std::abs(volume(by_face->model) - volume(by_edges->model)) < 1e-10 &&
+                volume(by_face->model) < volume(extension->model),
+            "Face and perimeter bevels must remove the same volume");
+      for (const Id id : rounded->selection.faces) {
+        const Face *kept = face(by_face->model, id);
+        const Id support = face(rounded->model, id)->surface;
+        check(kept && kept->surface == support &&
+                  *surface(by_face->model, support) == *surface(rounded->model, support),
+              "The previous rounded strip must keep its exact support");
+      }
+    }
     for (int count : {1, 2, 3, 4}) {
       Selection rim;
       rim.mode = 2;
