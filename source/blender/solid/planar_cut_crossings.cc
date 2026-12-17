@@ -278,13 +278,29 @@ bool separated_parallel_trims(const NativeCut &a, const NativeCut &b, double tol
   if (!threshold || !accumulate_scaled(separation,*threshold,-1)) return false;
   return separation.back() > 0;
 }
-// Find a single geometric contact of finite collinear trims. Opposite outgoing
-// directions rule out overlap; exact endpoint expressions rule out near contacts.
-// Native vertex identity is handled by the common event reconciliation path.
-std::optional<std::array<int,2>> collinear_endpoint(const NativeCut &a, const NativeCut &b)
+// Newly discovered, nearly parallel cuts require angular resolution. For two
+// original rims on different faces, their exact common endpoint and opposite
+// progress on one coordinate already prove disjoint open intervals.
+std::optional<std::array<int, 2>> opposing_trim_endpoint(const NativeCut &a, const NativeCut &b)
 {
-  const auto parallel = parallel_lines(a,b);
-  if (!parallel || !*parallel) return {};
+  const auto parallel = parallel_lines(a, b);
+  if (!parallel) {
+    return {};
+  }
+  if (!*parallel) {
+    const auto rim_face = [](const NativeCut &cut) -> Id {
+      if (cut.cut->uses.size() != 2 ||
+          cut.cut->uses[0].source_boundary == cut.cut->uses[1].source_boundary)
+      {
+        return 0;
+      }
+      return cut.cut->uses[cut.cut->uses[0].source_boundary ? 0 : 1].face;
+    };
+    const Id left = rim_face(a), right = rim_face(b);
+    if (!left || !right || left == right) {
+      return {};
+    }
+  }
   int axis = 0;
   for (int i = 1; i < 3; ++i)
     if (std::abs(a.curve->u[i]) > std::abs(a.curve->u[axis])) axis = i;
@@ -437,7 +453,7 @@ PlanarCutCrossings discover_planar_cut_crossings(
         if (!shared && (separated_from_line_plane(a, b, tolerance) ||
                         separated_from_line_plane(b, a, tolerance)))
           continue;
-        contact = collinear_endpoint(a,b);
+        contact = opposing_trim_endpoint(a,b);
         if (!contact)
           throw Failure{Status::Unresolved,"Candidate cuts need parallel/overlap or angular resolution"};
         const std::array<const NativeCut *,2> pair{&a,&b};

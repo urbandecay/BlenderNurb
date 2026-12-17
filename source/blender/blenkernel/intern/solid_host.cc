@@ -15,6 +15,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "DNA_mesh_types.h"
+#include "DNA_scene_types.h"
 #include "DNA_solid_types.h"
 
 #include "BKE_attribute.hh"
@@ -31,13 +32,25 @@
 
 namespace blender::bke::solid_host {
 namespace {
+/* The edit cage and the selected viewport budget usually have different sizes.
+ * Keep at most one retired allocation for each. Never mutate an active sample. */
+struct DisplayBuffers {
+  std::mutex mutex;
+  std::unique_ptr<solid::DisplayMesh> retired[2];
+};
+
 // Evaluated copies share immutable samples with their source. Never hold the
 // lock during tessellation or publish this preview as the editable cage.
 struct BudgetSamples {
   std::mutex mutex;
+  std::shared_ptr<DisplayBuffers> buffers = std::make_shared<DisplayBuffers>();
   solid::BudgetDisplayCache cache;
   std::weak_ptr<const solid::Model> owner;
   std::shared_ptr<const solid::DisplayMesh> selected;
+  /* One material-free mesh for the selected layout. Attribute storage is shared
+   * with evaluated instances until the first writer. */
+  std::shared_ptr<Mesh> layout;
+  solid::Selection layout_selection;
   int percent = 0, target = 0, reference = 0;
   bool adaptive = false;
 };
@@ -105,9 +118,49 @@ std::shared_ptr<const solid::DisplayMesh> budget_samples(
     shared.target = target;
     shared.reference = reference;
     shared.adaptive = adaptive;
+    shared.layout.reset();
     shared.selected = result->polygons.size() <= 200000 ? result : nullptr;
   }
   return result;
+}
+
+std::shared_ptr<solid::DisplayMesh> copy_display_for_transform(
+    const Mesh &mesh, const solid::DisplayMesh &source, const bool budget)
+{
+  if (source.polygons.size() < 512 || source.polygons.size() > 65536 ||
+      source.positions.size() > 100000 || source.edges.size() > 200000)
+  {
+    return std::make_shared<solid::DisplayMesh>(source);
+  }
+  size_t corners = 0;
+  for (const auto &polygon : source.polygons) {
+    corners += polygon.size();
+  }
+  if (corners > 200000) {
+    return std::make_shared<solid::DisplayMesh>(source);
+  }
+  const auto &buffers = ensure(*mesh.solid_storage).budget->buffers;
+  std::unique_ptr<solid::DisplayMesh> display;
+  {
+    std::lock_guard lock(buffers->mutex);
+    display = std::move(buffers->retired[budget]);
+  }
+  if (display && display->polygons.size() == source.polygons.size()) {
+    /* Vector assignment reuses the nested per-face allocations. Copy all attributes
+     * and parameters even if face count stayed the same across a topology edit. */
+    *display = source;
+  }
+  else {
+    display = std::make_unique<solid::DisplayMesh>(source);
+  }
+  auto retire = [weak = std::weak_ptr(buffers), budget](solid::DisplayMesh *data) {
+    std::unique_ptr<solid::DisplayMesh> ownership(data);
+    if (auto live = weak.lock()) {
+      std::lock_guard lock(live->mutex);
+      ownership.swap(live->retired[budget]);
+    }
+  };
+  return std::shared_ptr<solid::DisplayMesh>(display.release(), std::move(retire));
 }
 
 void transport_budget_samples(
@@ -129,9 +182,20 @@ void transport_budget_samples(
   /* A dependency graph copy may have published another detail level in the meantime. */
   auto moved = transport(samples);
   if (moved) {
+    const bool same_layout = moved->positions.size() == samples->positions.size() &&
+                             moved->has_analytic_normals == samples->has_analytic_normals &&
+                             moved->edges == samples->edges &&
+                             moved->polygons == samples->polygons &&
+                             moved->vertex_source == samples->vertex_source &&
+                             moved->edge_source == samples->edge_source &&
+                             moved->face_source == samples->face_source &&
+                             moved->face_patch == samples->face_patch;
     std::lock_guard lock(shared.mutex);
     if (shared.owner.lock() == original && shared.selected == samples) {
       shared.owner = runtime.model;
+      if (!same_layout) {
+        shared.layout.reset();
+      }
       shared.selected = std::move(moved);
     }
   }
@@ -155,7 +219,7 @@ void append_budget_samples(const Mesh &mesh, const std::shared_ptr<const solid::
     target = shared.target;
   }
   auto result = solid::append_budget_preview(
-      *original, *runtime.validation, *samples, target, reference, cache);
+      *original, *runtime.validation, *samples, target, reference, cache, runtime.display_samples.get());
   if (result) {
     auto display = std::make_shared<const solid::DisplayMesh>(std::move(*result));
     std::lock_guard lock(shared.mutex);
@@ -163,6 +227,7 @@ void append_budget_samples(const Mesh &mesh, const std::shared_ptr<const solid::
       shared.owner = runtime.model;
       shared.reference = reference;
       shared.cache = std::move(cache);
+      shared.layout.reset();
       shared.selected = std::move(display);
     }
   }
@@ -277,8 +342,11 @@ std::optional<Snapshot> read_edit(const Mesh &mesh, std::string *error)
     return source;
   const BMesh &bm = *mesh.runtime->edit_mesh->bm;
   auto &selection = source->selection;
-  const std::unordered_set<solid::Id> previous_edges(selection.edges.begin(), selection.edges.end());
   selection.mode = bm.selectmode & 4 ? 4 : bm.selectmode & 2 ? 2 : 1;
+  std::unordered_set<solid::Id> unrepresented;
+  if (selection.mode == 2) {
+    unrepresented.insert(selection.edges.begin(), selection.edges.end());
+  }
   auto read_domain =
       [&](const CustomData &data, int iter_type, const char *name, std::vector<solid::Id> &ids) {
         const int offset = CustomData_get_offset_named(&data, CD_PROP_INT32_2D, name);
@@ -304,6 +372,9 @@ std::optional<Snapshot> read_edit(const Mesh &mesh, std::string *error)
         std::vector<solid::Id> selected_ids;
         const std::unordered_set<solid::Id> previous(ids.begin(), ids.end());
         for (const auto &[id, count] : counts) {
+          if (iter_type == BM_EDGES_OF_MESH) {
+            unrepresented.erase(id);
+          }
           const bool was_selected = previous.contains(id);
           if ((was_selected && count.selected == count.total) ||
               (!was_selected && count.selected > 0))
@@ -312,36 +383,40 @@ std::optional<Snapshot> read_edit(const Mesh &mesh, std::string *error)
         ids = std::move(selected_ids);
         std::sort(ids.begin(), ids.end());
       };
-  read_domain(bm.vdata, BM_VERTS_OF_MESH, ".solid_vertex_id", selection.vertices);
-  read_domain(bm.edata, BM_EDGES_OF_MESH, ".solid_edge_id", selection.edges);
-  read_domain(bm.pdata, BM_FACES_OF_MESH, ".solid_face_id", selection.faces);
-  if (selection.mode == 2) {
-    /* A periodic face's closing rail is source topology, but its two uses belong to the same
-     * logical face and are suppressed in the sampled edge IDs. Preserve that implicit edge
-     * when its endpoints are selected, so switching to edge mode does not drop the curved wall. */
-    std::unordered_set<solid::Id> represented;
-    const int offset = CustomData_get_offset_named(&bm.edata, CD_PROP_INT32_2D, ".solid_edge_id");
-    if (offset >= 0) {
-      BMIter iter;
-      BMEdge *edge;
-      BM_ITER_MESH (edge, &iter, const_cast<BMesh *>(&bm), BM_EDGES_OF_MESH) {
-        const int2 &id = *static_cast<const int2 *>(BM_ELEM_CD_GET_VOID_P(edge, offset));
-        represented.insert(uint64_t(uint32_t(id.x)) | (uint64_t(uint32_t(id.y)) << 32));
-      }
-      const std::unordered_set<solid::Id> vertices(selection.vertices.begin(), selection.vertices.end());
+  /* Normalization derives the other domains from the active one. A periodic edge
+   * hidden inside a logical face is the one exception: its selected endpoints and
+   * its previous selection determine whether to retain it. */
+  if (selection.mode == 4) {
+    read_domain(bm.pdata, BM_FACES_OF_MESH, ".solid_face_id", selection.faces);
+  }
+  else if (selection.mode == 1) {
+    read_domain(bm.vdata, BM_VERTS_OF_MESH, ".solid_vertex_id", selection.vertices);
+  }
+  else {
+    read_domain(bm.edata, BM_EDGES_OF_MESH, ".solid_edge_id", selection.edges);
+    if (!unrepresented.empty() &&
+        CustomData_get_offset_named(&bm.edata, CD_PROP_INT32_2D, ".solid_edge_id") >= 0)
+    {
+      bool read_vertices = false;
       for (const solid::Edge &edge : source->model->edges) {
-        if (previous_edges.contains(edge.id) && !represented.contains(edge.id) && vertices.contains(edge.vertices[0]) &&
-            vertices.contains(edge.vertices[1]))
-        {
+        if (!unrepresented.contains(edge.id)) {
+          continue;
+        }
+        if (!read_vertices) {
+          read_domain(bm.vdata, BM_VERTS_OF_MESH, ".solid_vertex_id", selection.vertices);
+          read_vertices = true;
+        }
+        const auto selected = [&](solid::Id id) {
+          return std::binary_search(selection.vertices.begin(), selection.vertices.end(), id);
+        };
+        if (selected(edge.vertices[0]) && selected(edge.vertices[1])) {
           selection.edges.push_back(edge.id);
         }
       }
     }
   }
-  std::vector<solid::Id> ordered;
-  std::unordered_set<solid::Id> ordered_ids;
-  const std::unordered_set<solid::Id> selected_vertices(selection.vertices.begin(),
-                                                       selection.vertices.end());
+  /* The source stores sorted IDs in the active domain. BMesh owns the ordered
+   * history, and only the last item carrying an analytic ID sets the active ID. */
   for (const BMEditSelection *item = static_cast<const BMEditSelection *>(bm.selected.first); item;
        item = item->next)
   {
@@ -359,13 +434,7 @@ std::optional<Snapshot> read_edit(const Mesh &mesh, std::string *error)
     if (!id)
       continue;
     selection.active = id;
-    if (item->htype == BM_VERT && selected_vertices.contains(id) && ordered_ids.insert(id).second)
-      ordered.push_back(id);
   }
-  for (solid::Id id : selection.vertices)
-    if (ordered_ids.insert(id).second)
-      ordered.push_back(id);
-  selection.vertices = std::move(ordered);
   selection = solid::normalize_selection(*source->model, std::move(selection));
   return source;
 }
@@ -375,18 +444,22 @@ void sync_edit_selection(Mesh &mesh)
   auto source = read_edit(mesh);
   if (!source || !mesh.runtime->edit_mesh)
     return;
-  if (!publish(mesh, *source, source->revision, nullptr))
-    return;
-  BMesh &bm = *mesh.runtime->edit_mesh->bm;
-  /* Deselecting the sampled display also clears BMesh selection history. Keep its ordered
-   * elements so source-selection synchronization preserves the native active white highlight. */
-  std::vector<BMElem *> history;
-  for (const BMEditSelection *item = static_cast<const BMEditSelection *>(bm.selected.first); item;
-       item = item->next)
+  /* read_edit has already normalized the component selection against this exact
+   * immutable model. Do not rebuild the same topology index for a second normalization.
+   * Retain the normal publication path for an uncertified or replaced source. */
+  auto &runtime = ensure(*mesh.solid_storage);
+  if (source->validation && source->validation->matches(source->model) &&
+      runtime.model == source->model && source->revision == mesh.solid_storage->revision &&
+      source->revision != std::numeric_limits<uint64_t>::max())
   {
-    history.push_back(item->ele);
+    runtime.selection = source->selection;
+    runtime.error.clear();
+    mesh.solid_storage->revision++;
   }
-  BM_mesh_elem_hflag_disable_all(&bm, BM_VERT | BM_EDGE | BM_FACE, BM_ELEM_SELECT, false);
+  else if (!publish(mesh, *source, source->revision, nullptr)) {
+    return;
+  }
+  BMesh &bm = *mesh.runtime->edit_mesh->bm;
   auto source_id = [](const BMElem *element, int offset) -> solid::Id {
     if (offset < 0)
       return 0;
@@ -401,12 +474,59 @@ void sync_edit_selection(Mesh &mesh)
   BMVert *v;
   BMEdge *e;
   BMFace *f;
+  const std::unordered_set<solid::Id> faces(source->selection.faces.begin(),
+                                            source->selection.faces.end());
+  /* Select All on a fully surfaced display is already synchronized if each polygon
+   * is selected by its source and there are no hidden or loose elements. Prove that
+   * all lower domains are covered before skipping the deselect and propagation. */
+  if (bm.selectmode == SCE_SELECT_FACE && bm.totface > 0 && bm.totfacesel == bm.totface &&
+      bm.totedgesel == bm.totedge && bm.totvertsel == bm.totvert)
+  {
+    const auto already_selected = [&]() {
+      BM_ITER_MESH (f, &iter, &bm, BM_FACES_OF_MESH) {
+        if (!BM_elem_flag_test(f, BM_ELEM_SELECT) || BM_elem_flag_test(f, BM_ELEM_HIDDEN) ||
+            !faces.contains(source_id(reinterpret_cast<BMElem *>(f), f_offset)))
+        {
+          return false;
+        }
+      }
+      BM_ITER_MESH (e, &iter, &bm, BM_EDGES_OF_MESH) {
+        if (!e->l || !BM_elem_flag_test(e, BM_ELEM_SELECT) || BM_elem_flag_test(e, BM_ELEM_HIDDEN))
+        {
+          return false;
+        }
+      }
+      BM_ITER_MESH (v, &iter, &bm, BM_VERTS_OF_MESH) {
+        if (!v->e || !BM_elem_flag_test(v, BM_ELEM_SELECT) || BM_elem_flag_test(v, BM_ELEM_HIDDEN))
+        {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (already_selected()) {
+      return;
+    }
+  }
+  /* Deselecting the sampled display also clears BMesh selection history. Keep its ordered
+   * elements so source-selection synchronization preserves the native active white highlight. */
+  std::vector<BMElem *> history;
+  for (const BMEditSelection *item = static_cast<const BMEditSelection *>(bm.selected.first); item;
+       item = item->next)
+  {
+    history.push_back(item->ele);
+  }
+  BM_mesh_elem_hflag_disable_all(&bm, BM_VERT | BM_EDGE | BM_FACE, BM_ELEM_SELECT, false);
+  if (source->selection.vertices.empty() && source->selection.edges.empty() &&
+      source->selection.faces.empty())
+  {
+    /* The full deselect above clears history and all three selection counters. */
+    return;
+  }
   const std::unordered_set<solid::Id> vertices(source->selection.vertices.begin(),
                                                source->selection.vertices.end());
   const std::unordered_set<solid::Id> edges(source->selection.edges.begin(),
                                             source->selection.edges.end());
-  const std::unordered_set<solid::Id> faces(source->selection.faces.begin(),
-                                            source->selection.faces.end());
   BM_ITER_MESH (v, &iter, &bm, BM_VERTS_OF_MESH)
     if (vertices.contains(source_id(reinterpret_cast<BMElem *>(v), v_offset)))
       BM_vert_select_set(&bm, v, true);
@@ -416,7 +536,11 @@ void sync_edit_selection(Mesh &mesh)
   BM_ITER_MESH (f, &iter, &bm, BM_FACES_OF_MESH)
     if (faces.contains(source_id(reinterpret_cast<BMElem *>(f), f_offset)))
       BM_face_select_set(&bm, f, true);
-  BM_mesh_select_mode_flush(&bm);
+  /* In pure face mode the setters already propagate to vertices and edges and
+   * maintain the counts. Vertex, edge and mixed modes still require upward flushing. */
+  if (bm.selectmode != SCE_SELECT_FACE) {
+    BM_mesh_select_mode_flush(&bm);
+  }
   for (BMElem *element : history) {
     if (BM_elem_flag_test(element, BM_ELEM_SELECT)) {
       BM_select_history_store(&bm, element);
@@ -588,6 +712,46 @@ void MeshDeleter::operator()(Mesh *mesh) const
     BKE_id_free(nullptr, mesh);
 }
 
+static bool store_positions(Mesh &mesh, const solid::DisplayMesh &display, std::string *error)
+{
+  auto positions = mesh.vert_positions_for_write();
+  for (const int i : positions.index_range()) {
+    const auto &p = display.positions[i];
+    const double limit = std::numeric_limits<float>::max();
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+        std::abs(p.x) > limit || std::abs(p.y) > limit || std::abs(p.z) > limit)
+    {
+      if (error)
+        *error = "Analytic display exceeds the viewport coordinate range";
+      return false;
+    }
+    positions[i] = float3(p.x, p.y, p.z);
+  }
+  return true;
+}
+
+static bool store_corner_normals(Mesh &mesh, const solid::DisplayMesh &display)
+{
+  int64_t count = 0;
+  for (const auto &polygon : display.corner_normals) {
+    count += polygon.size();
+  }
+  if (count != mesh.corners_num || !count) {
+    return false;
+  }
+  /* Already normalized in the analytic evaluator. Write each output once. */
+  auto normals = mesh.attributes_for_write().lookup_or_add_for_write_only_span<float3>(
+      "custom_normal", AttrDomain::Corner);
+  int i = 0;
+  for (const auto &polygon : display.corner_normals) {
+    for (const auto &n : polygon) {
+      normals.span[i++] = float3(n.x, n.y, n.z);
+    }
+  }
+  normals.finish();
+  return true;
+}
+
 OwnedMesh display_mesh(const Snapshot &source,
                        int circle_segments,
                        std::string *error,
@@ -626,18 +790,8 @@ OwnedMesh display_mesh(const Snapshot &source,
       });
   OwnedMesh mesh(BKE_mesh_new_nomain(
       display->positions.size(), edges.size(), display->polygons.size(), corners));
-  auto positions = mesh->vert_positions_for_write();
-  for (const int i : positions.index_range()) {
-    const auto &p = display->positions[i];
-    const double limit = std::numeric_limits<float>::max();
-    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
-        std::abs(p.x) > limit || std::abs(p.y) > limit || std::abs(p.z) > limit)
-    {
-      if (error)
-        *error = "Analytic display exceeds the viewport coordinate range";
-      return {};
-    }
-    positions[i] = float3(p.x, p.y, p.z);
+  if (!store_positions(*mesh, *display, error)) {
+    return {};
   }
   mesh->edges_for_write().copy_from(edges);
   if (built) {
@@ -730,22 +884,52 @@ OwnedMesh display_mesh(const Snapshot &source,
     attributes.add<bool>(".solid_blender_normals", AttrDomain::Point, AttributeInitValue(true));
     return mesh;
   }
-  Vector<float3> normals;
-  normals.reserve(corners);
-  for (const auto &polygon : display->corner_normals) {
-    for (const auto &n : polygon)
-      normals.append(float3(n.x, n.y, n.z));
-  }
-  if (normals.size() == corners && corners) {
-    /* The analytic evaluator already supplies normalized corner normals. Store those
-     * vectors directly, as the native NURBS display does. Encoding them in legacy fan
-     * spaces recalculates mesh normals and sharp edges on every source update. */
-    auto custom_normals = attributes.lookup_or_add_for_write_span<float3>("custom_normal",
-                                                                          AttrDomain::Corner);
-    custom_normals.span.copy_from(normals);
-    custom_normals.finish();
-  }
+  store_corner_normals(*mesh, *display);
   return mesh;
+}
+
+OwnedMesh budget_display_mesh(const Mesh &mesh, const Snapshot &source)
+{
+  if (!source.model || !source.display_samples) {
+    return {};
+  }
+  BudgetSamples &shared = *ensure(*mesh.solid_storage).budget;
+  const auto &samples = source.display_samples;
+  const bool analytic = samples->has_analytic_normals;
+  const auto &selection = source.selection;
+  std::shared_ptr<Mesh> layout;
+  {
+    std::lock_guard lock(shared.mutex);
+    const auto &stored = shared.layout_selection;
+    if (shared.selected == samples && shared.layout && stored.vertices == selection.vertices &&
+        stored.edges == selection.edges && stored.faces == selection.faces)
+    {
+      layout = shared.layout;
+    }
+  }
+  if (layout) {
+    OwnedMesh result(BKE_mesh_copy_for_eval(*layout));
+    if (!store_positions(*result, *samples, nullptr)) {
+      return {};
+    }
+    result->tag_positions_changed();
+    if (!analytic || store_corner_normals(*result, *samples)) {
+      return result;
+    }
+  }
+  auto result = display_mesh(source, 64, nullptr, analytic);
+  if (result && result->faces_num >= 512 && result->corners_num <= 600000 &&
+      result->verts_num <= 200000 && result->edges_num <= 600000)
+  {
+    /* Copy before the caller adds object-specific materials, shading and UVs. */
+    std::shared_ptr<Mesh> fresh(BKE_mesh_copy_for_eval(*result), MeshDeleter{});
+    std::lock_guard lock(shared.mutex);
+    if (shared.selected == samples) {
+      shared.layout = std::move(fresh);
+      shared.layout_selection = selection;
+    }
+  }
+  return result;
 }
 
 OwnedMesh display_mesh_after_read(Mesh &mesh, Snapshot source, std::string *error)

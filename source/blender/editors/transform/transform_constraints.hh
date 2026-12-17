@@ -31,6 +31,9 @@ void transform_constraint_snap_axis_to_face(const TransInfo *t,
                                             const float axis[3],
                                             float r_out[3]);
 
+/** True when translation needs no further per-element projection. */
+bool transform_constraint_vector_is_uniform(const TransInfo *t);
+
 void transform_constraint_get_nearest(const TransInfo *t, const float3 &vec, float r_vec[3]);
 
 void setConstraint(TransInfo *t, int mode, const char text[]);

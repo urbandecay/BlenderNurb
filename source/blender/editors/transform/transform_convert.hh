@@ -128,6 +128,7 @@ int special_transform_moving(TransInfo *t);
  */
 void special_aftertrans_update(bContext *C, TransInfo *t);
 void sort_trans_data_dist(TransInfo *t);
+void sort_trans_data_selected_first_container(TransDataContainer *tc);
 void create_trans_data(bContext *C, TransInfo *t);
 void clipUVData(TransInfo *t);
 void transform_convert_flush_handle2D(TransData *td, TransData2D *td2d, float y_fac);
@@ -168,6 +169,8 @@ void calc_distanceCurveVerts(TransData *head, TransData *tail, bool cyclic);
  * Utility function for getting the handle data from bezier's.
  */
 TransDataCurveHandleFlags *initTransDataCurveHandles(TransData *td, BezTriple *bezt);
+TransDataCurveHandleFlags *initTransDataCurveHandles(
+    TransData *td, BezTriple *bezt, TransDataCurveHandleFlags *pooled_hdata);
 /**
  * Used for `TFM_TIME_EXTEND`.
  */
@@ -244,6 +247,7 @@ void solid_translation_update(TransInfo *t, const double3 &offset);
 Array<TransDataVertSlideVert> transform_nurbs_vert_slide_data_create(
     TransDataContainer *tc, Vector<float3> &targets);
 void nurbs_translation_init(TransInfo *t, wmOperator *op);
+bool nurbs_take_initial_extrude_constraint(TransInfo *t);
 void nurbs_affine_update(TransInfo *t, const float matrix[3][3]);
 void nurbs_transform_reset(TransInfo *t);
 bool nurbs_translation_replay(TransInfo *t, double3 &r_space, double3 &r_world);

@@ -1787,12 +1787,26 @@ void DepsgraphNodeBuilder::build_object_data_geometry_datablock(ID *obdata)
   /* Parameters for driver sources. */
   build_parameters(obdata);
   /* Batch cache. */
-  add_operation_node(obdata,
-                     NodeType::BATCH_CACHE,
-                     OperationCode::GEOMETRY_SELECT_UPDATE,
-                     [obdata_cow](blender::Depsgraph *depsgraph) {
-                       BKE_object_data_select_update(depsgraph, obdata_cow);
-                     });
+  op_node = add_operation_node(obdata,
+                               NodeType::BATCH_CACHE,
+                               OperationCode::GEOMETRY_SELECT_UPDATE,
+                               [obdata_cow](blender::Depsgraph *depsgraph) {
+                                 BKE_object_data_select_update(depsgraph, obdata_cow);
+                               });
+  if (GS(obdata->name) == ID_CU_LEGACY) {
+    /* Keep component-level dependencies on the original operation. */
+    op_node->set_as_entry();
+    op_node->set_as_exit();
+    /* A separate entry point flushes to the object selection caches without
+     * following the active-spline geometry relation. The ordinary batch-cache
+     * component still evaluates its data selection callback. */
+    OperationNode *selection = add_operation_node(obdata,
+                                                  NodeType::BATCH_CACHE,
+                                                  OperationCode::GEOMETRY_SELECT_UPDATE,
+                                                  nullptr,
+                                                  "Curve Point Selection");
+    selection->flag |= OperationFlag::DEPSOP_FLAG_PINNED;
+  }
   /* Shading (No-Op).
    * Needed to allow the Material shading updates reach the Object. */
   add_operation_node(obdata, NodeType::SHADING, OperationCode::SHADING);

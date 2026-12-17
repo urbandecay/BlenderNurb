@@ -32,6 +32,7 @@
 #include "UI_view2d.hh"
 
 #include "transform.hh"
+#include "transform_constraints.hh"
 #include "transform_convert.hh"
 #include "transform_mode.hh"
 #include "transform_snap.hh"
@@ -412,6 +413,35 @@ static void applyTranslationValue(TransInfo *t, const float vec[3])
       }
     }
 
+    /* All conventional curve handles and points share the inverse matrix
+     * set by createTransCurveVerts. Preserve the per-element falloff. */
+    if (t->data_type == &TransConvertType_Curve && rotate_mode == TRANSLATE_ROTATE_OFF &&
+        transform_constraint_vector_is_uniform(t) && tc->data_len > 0)
+    {
+      float local[3];
+      mul_v3_m3v3(local, tc->data[0].smtx, vec);
+      for (TransData &td : MutableSpan(tc->data, tc->data_len)) {
+        if (td.flag & TD_SKIP) {
+          continue;
+        }
+        if (td.loc && !td.protectflag && !td.con) {
+          float delta[3];
+          mul_v3_v3fl(delta, local, td.factor);
+          add_v3_v3v3(td.loc, td.iloc, delta);
+        }
+        else {
+          const int i = int(&td - tc->data);
+          TransDataExtension *td_ext = tc->data_ext ? &tc->data_ext[i] : nullptr;
+          transdata_elem_translate(t, tc, &td, td_ext, snap_source_local, vec, rotate_mode);
+        }
+      }
+      continue;
+    }
+
+    /* The common point-edit path has no snap rotation or constraint callback.
+     * Preserve each point's deformation matrix and proportional falloff. */
+    const bool simple_points = (t->flag & T_POINTS) && rotate_mode == TRANSLATE_ROTATE_OFF &&
+                               !t->con.applyVec;
     threading::parallel_for(IndexRange(tc->data_len), 1024, [&](const IndexRange range) {
       for (const int i : range) {
         TransData *td = &tc->data[i];
@@ -419,7 +449,16 @@ static void applyTranslationValue(TransInfo *t, const float vec[3])
         if (td->flag & TD_SKIP) {
           continue;
         }
-        transdata_elem_translate(t, tc, td, td_ext, snap_source_local, vec, rotate_mode);
+        if (simple_points && td->loc && !td->protectflag && !td->con) {
+          float delta[3];
+          copy_v3_v3(delta, vec);
+          mul_m3_v3(td->smtx, delta);
+          mul_v3_fl(delta, td->factor);
+          add_v3_v3v3(td->loc, td->iloc, delta);
+        }
+        else {
+          transdata_elem_translate(t, tc, td, td_ext, snap_source_local, vec, rotate_mode);
+        }
       }
     });
   }

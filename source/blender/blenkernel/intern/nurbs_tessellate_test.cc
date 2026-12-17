@@ -66,6 +66,23 @@ TEST(nurbs_surface_preview, PlanarSheetRetainsSourceFaceAndBoundaryIdentity)
   EXPECT_EQ(source->edges.count(), 4);
 }
 
+TEST(nurbs_surface_preview, CopySharesLayoutUntilTriangleRepair)
+{
+  const auto source = make_planar_sheet();
+  ASSERT_NE(source, nullptr);
+  std::string error;
+  const auto original = tessellate_surfaces(*source, preview_options(), &error);
+  ASSERT_TRUE(original) << error;
+  ASSERT_FALSE(original->triangles.is_empty());
+  SurfacePreview copy = *original;
+  EXPECT_EQ(copy.triangles.begin(), original->triangles.begin());
+  const int3 points = original->triangles[0].points;
+  std::swap(copy.triangles.for_write()[0].points.x, copy.triangles.for_write()[0].points.y);
+  EXPECT_NE(copy.triangles.begin(), original->triangles.begin());
+  EXPECT_EQ(original->triangles[0].points, points);
+  EXPECT_NE(copy.triangles[0].points, points);
+}
+
 TEST(nurbs_surface_preview, DisplayGridFollowsEachFaceChartIncludingReversedOrientation)
 {
   auto source = make_planar_sheet();

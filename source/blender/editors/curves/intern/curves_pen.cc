@@ -1157,6 +1157,11 @@ float3 PenToolOperation::screen_to_layer(const float4x4 &layer_to_world,
   return math::transform_point(math::invert(layer_to_world), proj_point);
 }
 
+static bool pen_starts_stroke(const wmEvent &event)
+{
+  return event.type == LEFTMOUSE && ELEM(event.val, KM_PRESS, KM_DBL_CLICK);
+}
+
 wmOperatorStatus PenToolOperation::invoke(bContext *C, wmOperator *op, const wmEvent *event)
 {
   /* If in tools region, wait till we get to the main (3D-space)
@@ -1193,7 +1198,10 @@ wmOperatorStatus PenToolOperation::invoke(bContext *C, wmOperator *op, const wmE
 
   this->handle_moved = false;
 
-  if (!(ELEM(event->type, LEFTMOUSE) && ELEM(event->val, KM_PRESS, KM_DBL_CLICK))) {
+  if (!pen_starts_stroke(*event)) {
+    /* Menu and Python invocation may have no initial mouse press. The window
+     * manager must own this operation while we wait for the stroke. */
+    WM_event_add_modal_handler(C, op);
     return OPERATOR_RUNNING_MODAL;
   }
 
@@ -1281,6 +1289,7 @@ wmOperatorStatus PenToolOperation::modal(bContext *C, wmOperator *op, const wmEv
 
 class CurvesPenToolOperation : public PenToolOperation {
  public:
+  bool waiting_for_press = false;
   Vector<Curves *> all_curves;
 
   float3 project(const float2 &screen_co) const override
@@ -1415,6 +1424,7 @@ static wmOperatorStatus curves_pen_invoke(bContext *C, wmOperator *op, const wmE
   op->customdata = ptd_pointer;
   CurvesPenToolOperation &ptd = *ptd_pointer;
 
+  ptd.waiting_for_press = !pen_starts_stroke(*event);
   const wmOperatorStatus result = ptd.invoke(C, op, event);
   if (result != OPERATOR_RUNNING_MODAL) {
     curves_pen_exit(C, op);
@@ -1427,6 +1437,25 @@ static wmOperatorStatus curves_pen_modal(bContext *C, wmOperator *op, const wmEv
 {
   CurvesPenToolOperation &ptd = *reinterpret_cast<CurvesPenToolOperation *>(op->customdata);
 
+  if (ptd.waiting_for_press) {
+    if (ELEM(event->type, EVT_ESCKEY, RIGHTMOUSE)) {
+      curves_pen_exit(C, op);
+      return OPERATOR_CANCELLED;
+    }
+    if (!pen_starts_stroke(*event)) {
+      return OPERATOR_RUNNING_MODAL;
+    }
+    ptd.waiting_for_press = false;
+    ptd.vc = ED_view3d_viewcontext_init(C, CTX_data_depsgraph_pointer(C));
+    ptd.projection = ED_view3d_ob_project_mat_get(ptd.vc.rv3d, ptd.vc.obact);
+    ptd.mouse_co = float2(event->mval);
+    if (const auto result = ptd.initialize(C, op, event)) {
+      curves_pen_exit(C, op);
+      return *result;
+    }
+    invoke_curves(ptd, C, op, event);
+    return OPERATOR_RUNNING_MODAL;
+  }
   const wmOperatorStatus result = ptd.modal(C, op, event);
   if (result != OPERATOR_RUNNING_MODAL) {
     curves_pen_exit(C, op);
@@ -1512,6 +1541,7 @@ static void CURVES_OT_pen(wmOperatorType *ot)
   /* Callbacks. */
   ot->invoke = pen_tool::curves_pen_invoke;
   ot->modal = pen_tool::curves_pen_modal;
+  ot->cancel = pen_tool::curves_pen_exit;
 
   /* Flags. */
   ot->flag = OPTYPE_UNDO;

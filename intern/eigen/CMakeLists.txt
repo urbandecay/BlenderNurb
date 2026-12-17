@@ -27,4 +27,12 @@ set(LIB
   PRIVATE bf::dependencies::eigen
 )
 
+# Optimize the dense SVD used by spline fitting while retaining the project's
+# floating-point contraction and precision flags.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set_property(SOURCE intern/svd.cc APPEND PROPERTY
+    COMPILE_OPTIONS "$<$<CONFIG:Release>:-O3>"
+  )
+endif()
+
 blender_add_lib(bf_intern_eigen "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")

@@ -194,7 +194,13 @@ struct BevelOffsetLimit {
     if (!limit.valid() || limit.value <= limit.error) {
       return false;
     }
-    offset = std::min(offset, std::nextafter(limit.value - limit.error, 0.0));
+    /* A positive gap of only a few ULPs can still collapse the retained trim's parameter
+     * grid. Reserve one relative rounding interval per station at the maximum Curve
+     * resolution (2 * 1024 - 1). Keep this bound independent of current viewport settings
+     * so replay, render and subsequent edits use the same source width. */
+    constexpr double station_clearance = 2048 * std::numeric_limits<double>::epsilon();
+    const double safe_limit = (limit.value - limit.error) * (1.0 - station_clearance);
+    offset = std::min(offset, std::nextafter(safe_limit, 0.0));
     return offset > 0;
   }
 };

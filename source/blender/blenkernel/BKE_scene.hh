@@ -355,4 +355,7 @@ TransformOrientation *BKE_scene_transform_orientation_find(const Scene *scene, i
 int BKE_scene_transform_orientation_get_index(const Scene *scene,
                                               const TransformOrientation *orientation);
 
+/** Count original objects sharing the scene's triangle target, using live edit sources. */
+int BKE_scene_geometry_budget_participants(Scene *scene);
+
 }  // namespace blender

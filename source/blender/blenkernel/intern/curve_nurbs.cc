@@ -6,6 +6,10 @@
  * \ingroup bke
  */
 
+#include <algorithm>
+#include <cmath>
+#include <type_traits>
+
 #include "BLI_task.hh"
 
 #include "BKE_attribute_math.hh"
@@ -217,20 +221,30 @@ static void calculate_basis_for_point(const Span<float> knots,
 
   r_start_index = span_index - degree;
 
-  Array<float, 12> left(order);
-  Array<float, 12> right(order);
-  r_weights[0] = 1.0f;
+  /* Fixed-size local storage lets the compiler unroll the common cubic recurrence. */
+  const auto calculate = [&](const int n, float *left, float *right) {
+    r_weights[0] = 1.0f;
 
-  for (const int j : IndexRange(1, degree)) {
-    left[j] = parameter - knots[span_index + 1 - j];
-    right[j] = knots[span_index + j] - parameter;
-    float saved = 0.0f;
-    for (const int r : IndexRange(j)) {
-      const float temp = r_weights[r] / (right[r + 1] + left[j - r]);
-      r_weights[r] = saved + right[r + 1] * temp;
-      saved = left[j - r] * temp;
+    for (const int j : IndexRange(1, n)) {
+      left[j] = parameter - knots[span_index + 1 - j];
+      right[j] = knots[span_index + j] - parameter;
+      float saved = 0.0f;
+      for (const int r : IndexRange(j)) {
+        const float temp = r_weights[r] / (right[r + 1] + left[j - r]);
+        r_weights[r] = saved + right[r + 1] * temp;
+        saved = left[j - r] * temp;
+      }
+      r_weights[j] = saved;
     }
-    r_weights[j] = saved;
+  };
+  if (degree == 3) {
+    float left[4], right[4];
+    calculate(3, left, right);
+  }
+  else {
+    Array<float, 12> left(order);
+    Array<float, 12> right(order);
+    calculate(degree, left.data(), right.data());
   }
 }
 
@@ -290,8 +304,35 @@ void calculate_basis_cache(const int points_num,
       const float knot_step = knot_delta / resolution;
       BLI_assert(knot_delta > 0.0f);
 
+      /* A generated cubic often repeats the same six knot differences. Use the
+       * preceding span only inside this range, where its samples are complete.
+       * Check the actual rounded parameter too, including exponent boundaries. */
+      bool regular = order == 4 && index > range.start() &&
+                     span_offsets[index - 1] == span_index - 1 &&
+                     knots_mode != NURBS_KNOT_MODE_CUSTOM;
+      const float base = knots[span_index];
+      if (regular) {
+        regular = base >= 4.0f && base <= 16777213.0f && base == std::trunc(base);
+        for (int j = -3; regular && j <= 3; ++j) {
+          regular = knots[span_index + j] == base + j;
+        }
+      }
       for (const int step : IndexRange::from_begin_size(0, resolution)) {
-        const float parameter = knots[span_index] + step * knot_step;
+        const float parameter = base + step * knot_step;
+        if (regular) {
+          const float previous_base = base - 1.0f;
+          const float previous_parameter = previous_base + step * knot_step;
+          /* Both subtractions are exact for two nearby positive floats. Equal
+           * offsets from integer knots imply identical inputs to the recurrence. */
+          if (parameter - base == previous_parameter - previous_base) {
+            const int offset = eval_point * 4;
+            std::copy_n(basis_weights.data() + offset - resolution * 4,
+                        4,
+                        basis_weights.data() + offset);
+            basis_start_indices[eval_point++] = span_index - 3;
+            continue;
+          }
+        }
         calculate_basis_for_point(knots,
                                   degree,
                                   parameter,
@@ -312,47 +353,52 @@ void calculate_basis_cache(const int points_num,
   }
 }
 
-template<typename T>
-static void interpolate_to_evaluated(const BasisCache &basis_cache,
-                                     const int8_t order,
-                                     const Span<T> src,
-                                     MutableSpan<T> dst)
+template<typename T, bool rational>
+static void interpolate_samples(const BasisCache &basis_cache,
+                                const int8_t order,
+                                const Span<float> control_weights,
+                                const Span<T> src,
+                                MutableSpan<T> dst)
 {
-  attribute_math::DefaultMixer<T> mixer{dst};
-
-  threading::parallel_for(dst.index_range(), 128, [&](const IndexRange range) {
-    for (const int i : range) {
-      Span<float> point_weights = basis_cache.weights.as_span().slice(i * order, order);
-      for (const int j : point_weights.index_range()) {
-        const int point_index = (basis_cache.start_indices[i] + j) % src.size();
-        mixer.mix_in(i, src[point_index], point_weights[j]);
+  using Mixer = attribute_math::DefaultMixer<T>;
+  if constexpr (std::is_same_v<Mixer, attribute_math::SimpleMixer<T>>) {
+    /* All contributions to an evaluated point are consecutive. Keep the same
+     * running totals in local storage instead of allocating a weight per point
+     * and then traversing the output again to normalize it. */
+    threading::parallel_for(dst.index_range(), 128, [&](const IndexRange range) {
+      for (const int i : range) {
+        const int start = basis_cache.start_indices[i];
+        BLI_assert(start >= 0 && start < src.size());
+        const float *weights = basis_cache.weights.data() + i * order;
+        T value{};
+        float total = 0.0f;
+        int index = start;
+        for (int j = 0; j < order; ++j) {
+          const float weight = rational ? weights[j] * control_weights[index] : weights[j];
+          value += src[index] * weight;
+          total += weight;
+          if (++index == src.size()) {
+            index = 0;
+          }
+        }
+        dst[i] = total > 0.0f ? value * (1.0f / total) : T{};
       }
-    }
-    mixer.finalize(range);
-  });
-}
-
-template<typename T>
-static void interpolate_to_evaluated_rational(const BasisCache &basis_cache,
-                                              const int8_t order,
-                                              const Span<float> control_weights,
-                                              const Span<T> src,
-                                              MutableSpan<T> dst)
-{
-  attribute_math::DefaultMixer<T> mixer{dst};
-
-  threading::parallel_for(dst.index_range(), 128, [&](const IndexRange range) {
-    for (const int i : range) {
-      Span<float> point_weights = basis_cache.weights.as_span().slice(i * order, order);
-
-      for (const int j : point_weights.index_range()) {
-        const int point_index = (basis_cache.start_indices[i] + j) % src.size();
-        const float weight = point_weights[j] * control_weights[point_index];
-        mixer.mix_in(i, src[point_index], weight);
+    });
+  }
+  else {
+    Mixer mixer{dst};
+    threading::parallel_for(dst.index_range(), 128, [&](const IndexRange range) {
+      for (const int i : range) {
+        const Span<float> weights = basis_cache.weights.as_span().slice(i * order, order);
+        for (const int j : weights.index_range()) {
+          const int index = (basis_cache.start_indices[i] + j) % src.size();
+          const float weight = rational ? weights[j] * control_weights[index] : weights[j];
+          mixer.mix_in(i, src[index], weight);
+        }
       }
-    }
-    mixer.finalize(range);
-  });
+      mixer.finalize(range);
+    });
+  }
 }
 
 void interpolate_to_evaluated(const BasisCache &basis_cache,
@@ -370,10 +416,10 @@ void interpolate_to_evaluated(const BasisCache &basis_cache,
   attribute_math::to_static_type(src.type(), [&]<typename T>() {
     if constexpr (!std::is_void_v<attribute_math::DefaultMixer<T>>) {
       if (control_weights.is_empty()) {
-        interpolate_to_evaluated(basis_cache, order, src.typed<T>(), dst.typed<T>());
+        interpolate_samples<T, false>(basis_cache, order, {}, src.typed<T>(), dst.typed<T>());
       }
       else {
-        interpolate_to_evaluated_rational(
+        interpolate_samples<T, true>(
             basis_cache, order, control_weights, src.typed<T>(), dst.typed<T>());
       }
     }

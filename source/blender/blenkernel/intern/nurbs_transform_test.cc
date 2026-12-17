@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
 
 #include "BLI_listbase.h"
 #include "BLI_math_vector.hh"
@@ -363,6 +364,87 @@ class NurbsControlPointTest : public BlenderGTestBase {
   }
 };
 
+struct RoundChartTestTarget {
+  int64_t face_id;
+  int64_t surface_id;
+  std::array<int64_t, 3> station_ids;
+};
+
+static std::optional<RoundChartTestTarget> find_round_chart_test_target(
+    const NurbsGeometry &geometry, const TopologyIndex &index)
+{
+  Map<int64_t, const NurbsSurfaceGeometry *> surfaces;
+  for (const auto &surface : geometry.surfaces) {
+    surfaces.add_new(surface.id, &surface);
+  }
+  for (const auto &face : geometry.faces) {
+    if (!face.loops.is_single()) {
+      continue;
+    }
+    const auto &loop = *static_cast<const NurbsTopologyLoop *>(face.loops.first);
+    if (loop.is_inner || loop.edge_uses.count() != 3) {
+      continue;
+    }
+    const auto *surface_ptr = surfaces.lookup_ptr(face.surface_id);
+    if (!surface_ptr) {
+      continue;
+    }
+    const auto &surface = **surface_ptr;
+    if (surface.order_u != 3 || surface.order_v != 3 || surface.points_u != 3 ||
+        surface.points_v != 3 || surface.points_num != 9 || surface.knots_u_num != 6 ||
+        surface.knots_v_num != 6)
+    {
+      continue;
+    }
+    const double low = surface.knots_u[0], high = surface.knots_u[5];
+    if (!((low == -0.625 && high == 0.625) || (low == 0 && high == 1)) ||
+        surface.knots_v[0] != low || surface.knots_v[5] != high ||
+        !std::all_of(surface.knots_u, surface.knots_u + 3, [&](const double knot) {
+          return knot == low;
+        }) ||
+        !std::all_of(surface.knots_u + 3, surface.knots_u + 6, [&](const double knot) {
+          return knot == high;
+        }) ||
+        !std::all_of(surface.knots_v, surface.knots_v + 3, [&](const double knot) {
+          return knot == low;
+        }) ||
+        !std::all_of(surface.knots_v + 3, surface.knots_v + 6, [&](const double knot) {
+          return knot == high;
+        }))
+    {
+      continue;
+    }
+    const std::array<double, 3> squared{low * low, low * high, high * high};
+    bool weights_match = true;
+    for (int v = 0; v < 3; v++) {
+      for (int u = 0; u < 3; u++) {
+        weights_match &= surface.points[v * 3 + u].weight == 1 + squared[u] + squared[v];
+      }
+    }
+    if (!weights_match) {
+      continue;
+    }
+    Vector<int64_t> station_ids;
+    for (const auto &use : loop.edge_uses) {
+      const auto *edge = index.edge(use.edge_id);
+      if (!edge) {
+        return std::nullopt;
+      }
+      for (const int64_t id : edge->vertex_ids) {
+        if (!station_ids.contains(id)) {
+          station_ids.append(id);
+        }
+      }
+    }
+    if (station_ids.size() == 3) {
+      return RoundChartTestTarget{face.id,
+                                  surface.id,
+                                  {station_ids[0], station_ids[1], station_ids[2]}};
+    }
+  }
+  return std::nullopt;
+}
+
 TEST_F(NurbsControlPointTest, SubdivisionBevelBoundaryHandlesEditAllIncidentPatches)
 {
   auto sheet = make_planar_sheet();
@@ -460,6 +542,87 @@ TEST_F(NurbsControlPointTest, BeveledBoxVerticesMoveWithTheControlCageHidden)
     EXPECT_TRUE(tessellate_surfaces(*moved->geometry, preview_options(), &error)) << error;
     expect_source_geometry_equal(*bevel->geometry, *before);
   }
+}
+
+TEST_F(NurbsControlPointTest, RoundChartRejectsCollapsedStationFrame)
+{
+  auto sheet = make_planar_sheet();
+  const int64_t face = static_cast<const NurbsTopologyFace *>(sheet->faces.first)->id;
+  auto box = extrude_components(*sheet, {{}, {}, {&face, 1}}, {0, 0, 2}, 0);
+  ASSERT_TRUE(box);
+  Vector<int64_t> edges;
+  for (const auto &edge : box->geometry->edges) {
+    edges.append(edge.id);
+  }
+  std::string error;
+  auto bevel = bevel_edges(*box->geometry,
+                           edges,
+                           {.offset = 0.25,
+                            .segments = 1,
+                            .surface_shape = BevelSurfaceShape::Circular},
+                           &error);
+  ASSERT_TRUE(bevel) << error;
+  const auto index = TopologyIndex::build(*bevel->geometry, &error);
+  ASSERT_TRUE(index) << error;
+  const auto target = find_round_chart_test_target(*bevel->geometry, *index);
+  ASSERT_TRUE(target);
+
+  const double3 collapsed_to(11, -8, 4);
+  Vector<VertexTransform> transforms;
+  for (const int64_t id : target->station_ids) {
+    const auto *vertex = index->vertex(id);
+    ASSERT_TRUE(vertex);
+    auto matrix = double4x4::identity();
+    matrix.location() = collapsed_to - double3(vertex->position);
+    transforms.append({id, matrix});
+  }
+  const OwnedGeometry before(geometry_copy(bevel->geometry.get()));
+  EXPECT_FALSE(transform_vertices(*bevel->geometry, transforms, 1e-9, &error));
+  EXPECT_NE(error.find("collapsed, inverted"), std::string::npos) << error;
+  expect_source_geometry_equal(*bevel->geometry, *before);
+}
+
+TEST_F(NurbsControlPointTest, RoundChartRejectsUnsupportedSupportWithoutMutation)
+{
+  auto sheet = make_planar_sheet();
+  const int64_t face = static_cast<const NurbsTopologyFace *>(sheet->faces.first)->id;
+  auto box = extrude_components(*sheet, {{}, {}, {&face, 1}}, {0, 0, 2}, 0);
+  ASSERT_TRUE(box);
+  Vector<int64_t> edges;
+  for (const auto &edge : box->geometry->edges) {
+    edges.append(edge.id);
+  }
+  std::string error;
+  auto bevel = bevel_edges(*box->geometry,
+                           edges,
+                           {.offset = 0.25,
+                            .segments = 1,
+                            .surface_shape = BevelSurfaceShape::Circular},
+                           &error);
+  ASSERT_TRUE(bevel) << error;
+  const auto index = TopologyIndex::build(*bevel->geometry, &error);
+  ASSERT_TRUE(index) << error;
+  const auto target = find_round_chart_test_target(*bevel->geometry, *index);
+  ASSERT_TRUE(target);
+  NurbsSurfaceGeometry *surface = nullptr;
+  for (auto &item : bevel->geometry->surfaces) {
+    if (item.id == target->surface_id) {
+      surface = &item;
+      break;
+    }
+  }
+  ASSERT_NE(surface, nullptr);
+  surface->points[4].position[0] += 0.01;
+  const OwnedGeometry before(geometry_copy(bevel->geometry.get()));
+
+  const double3 offset(0.03, 0.02, 0.04);
+  EXPECT_FALSE(translate_vertices(*bevel->geometry,
+                                 {target->station_ids[0]},
+                                 offset,
+                                 1e-9,
+                                 &error));
+  EXPECT_NE(error.find("outside the certified octant class"), std::string::npos) << error;
+  expect_source_geometry_equal(*bevel->geometry, *before);
 }
 
 template<typename T> static T &first_transform_item(const ListBaseT<T> &list)

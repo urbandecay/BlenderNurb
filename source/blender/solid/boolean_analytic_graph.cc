@@ -1075,16 +1075,39 @@ bool prove_contact_with_planar_spline_charts(
     const std::array<std::vector<AnalyticFaceRegion>, 2> &operands,
     PlanarQuadricBatchOptions policy)
 {
+  /* A saved split can retain a planar support with a fitted spatial trim.
+   * Apply the same bounded projection proof as for temporary planar charts.
+   * Never publish the projected model or accept a new vertex, split or cut. */
+  const auto prove = [&](const Model &working, const auto &regions) {
+    std::vector<Id> planar;
+    const IdIndex<Face> faces(working.faces);
+    const IdIndex<Surface> supports(working.surfaces);
+    for (const auto &side : regions) {
+      for (const auto &region : side) {
+        if (supports.at(faces.at(region.face)->surface)->kind == SurfaceKind::Plane) {
+          planar.push_back(region.face);
+        }
+      }
+    }
+    if (planar.empty()) {
+      return false;
+    }
+    std::ranges::sort(planar);
+    auto contact = policy;
+    contact.planar_contact_projections = planar;
+    const auto proof = build_analytic_operand_graph(working, regions[0], regions[1], contact);
+    return proof && graph_only_reports_native_rims(*proof, source);
+  };
+  if (prove(source, operands)) {
+    return true;
+  }
   const auto projected = project_planar_spline_operands(
       source, {operands[0], operands[1]}, policy, false);
   if (!projected) {
     return false;
   }
   policy.discovery.max_junction_visits -= projected->visits;
-  policy.planar_contact_projections = projected->faces;
-  const auto proof = build_analytic_operand_graph(
-      projected->model, projected->operands[0], projected->operands[1], policy);
-  return proof && graph_only_reports_native_rims(*proof, source);
+  return prove(projected->model, projected->operands);
 }
 
 struct TrimBezierSpan {

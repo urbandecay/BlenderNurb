@@ -411,8 +411,7 @@ bool Source::transform_selection(bContext *C,
       affine.columns[i] = {matrix[i].x, matrix[i].y, matrix[i].z};
     }
     affine.translation = {matrix[3].x, matrix[3].y, matrix[3].z};
-    const auto &snapshot = analytic_->source();
-    auto result = solid::transform_selected(*snapshot.model, snapshot.selection, affine, &error);
+    auto result = analytic_->transformed(affine, &error);
     return result && analytic_->apply(C, std::move(*result), &error, true, &affine);
   }
   const auto &snapshot = legacy_->source();

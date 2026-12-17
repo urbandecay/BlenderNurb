@@ -77,6 +77,42 @@ TEST_F(NurbsMeshEvaluationTest, SharedBoundaryCheckerHandlesRoundoffAndKeepsSmal
   }
 }
 
+TEST_F(NurbsMeshEvaluationTest, SharedCurveFramesMatchIndependentRationalSamples)
+{
+  auto source = make_arc_sheet(true);
+  ASSERT_TRUE(source);
+  auto &curve = *static_cast<NurbsCurveGeometry *>(source->curves.first);
+  ASSERT_EQ(curve.order, 3);
+  ASSERT_EQ(curve.points_num, 9);
+  for (const bool zero_weight : {false, true}) {
+    if (zero_weight) {
+      curve.points[1].weight = 0;
+      curve.points[3].weight = 1e30;
+      for (const int i : IndexRange(curve.points_num)) {
+        curve.points[i].position[0] += 1e12;
+      }
+    }
+    detail::CurvePointFrame frame;
+    for (const double t : {0.0, 0.25, 0.7, 1.0, 1.1, 1.2, 2.0, 2.25, 2.75, 3.5, 4.0, 0.65}) {
+      std::string error;
+      const auto expected = evaluate_curve(curve, t, &error);
+      ASSERT_TRUE(expected) << error;
+      double values[3];
+      detail::CurveBasisCacheOutput written{0, {values, 3}};
+      const auto fresh = detail::evaluate_validated_curve(
+          curve, t, &error, nullptr, &written, &frame);
+      ASSERT_TRUE(fresh) << error;
+      const detail::CurveBasisCacheView view{written.first_coefficient, {values, 3}};
+      const auto cached = detail::evaluate_validated_curve(curve, t, &error, &view, nullptr, &frame);
+      ASSERT_TRUE(cached) << error;
+      EXPECT_EQ(fresh->position, expected->position);
+      EXPECT_EQ(cached->position, expected->position);
+      EXPECT_EQ(fresh->weight_condition, expected->weight_condition);
+      EXPECT_EQ(cached->weight_condition, expected->weight_condition);
+    }
+  }
+}
+
 TEST_F(NurbsMeshEvaluationTest, BoundaryCacheMatchesFreshEvaluationAndRejectsChangedInputs)
 {
   auto original = make_planar_sheet();
@@ -84,7 +120,7 @@ TEST_F(NurbsMeshEvaluationTest, BoundaryCacheMatchesFreshEvaluationAndRejectsCha
   const auto previous = evaluate_boundaries(*original, options);
   ASSERT_TRUE(previous);
   const BoundaryEvaluationCache cache{*original, options, *previous};
-  for (int mutation = 0; mutation < 6; mutation++) {
+  for (int mutation = 0; mutation < 7; mutation++) {
     auto candidate = OwnedGeometry(geometry_copy(original.get()));
     auto settings = options;
     if (mutation == 1) {
@@ -107,9 +143,30 @@ TEST_F(NurbsMeshEvaluationTest, BoundaryCacheMatchesFreshEvaluationAndRejectsCha
         }
       }
     }
+    if (mutation == 6) {
+      /* Same p-curves and native parameters, new curves and support. */
+      for (auto &vertex : candidate->vertices) {
+        vertex.position[2] += 0.25;
+      }
+      for (auto &curve : candidate->curves) {
+        if (curve.dimension == 3) {
+          for (const int i : IndexRange(curve.points_num)) {
+            curve.points[i].position[2] += 0.25;
+          }
+        }
+      }
+      for (auto &surface : candidate->surfaces) {
+        for (const int i : IndexRange(surface.points_num)) {
+          surface.points[i].position[2] += 0.25;
+        }
+      }
+    }
     const auto fresh = evaluate_boundaries(*candidate, settings);
     const auto cached = evaluate_boundaries(*candidate, settings, nullptr, &cache);
     ASSERT_EQ(bool(cached), bool(fresh)) << mutation;
+    if (mutation == 6) {
+      ASSERT_TRUE(fresh);
+    }
     if (fresh) {
       EXPECT_EQ(cached->positions, fresh->positions);
       EXPECT_EQ(cached->vertex_ids, fresh->vertex_ids);
@@ -117,6 +174,9 @@ TEST_F(NurbsMeshEvaluationTest, BoundaryCacheMatchesFreshEvaluationAndRejectsCha
       ASSERT_EQ(cached->uses.size(), fresh->uses.size());
       for (const int i : cached->uses.index_range()) {
         EXPECT_EQ(cached->uses[i].parameters, fresh->uses[i].parameters);
+        EXPECT_EQ(cached->uses[i].max_weight_condition, fresh->uses[i].max_weight_condition);
+        EXPECT_EQ(cached->uses[i].max_curve_support_deviation,
+                  fresh->uses[i].max_curve_support_deviation);
         EXPECT_EQ(cached->uses[i].max_display_support_deviation,
                   fresh->uses[i].max_display_support_deviation);
       }
@@ -195,6 +255,9 @@ TEST_F(NurbsMeshEvaluationTest, TranslationPreviewMovesDuplicatedFaceAndKeepsOri
   EXPECT_TRUE(preview->reused_normals);
   EXPECT_EQ(preview->mesh_to_preview_triangle, original.result->mesh_to_preview_triangle);
   EXPECT_EQ(preview->corner_normals, original.result->corner_normals);
+  EXPECT_EQ(preview->corner_normals.begin(), original.result->corner_normals.begin());
+  EXPECT_EQ(preview->mesh_to_preview_triangle.begin(),
+            original.result->mesh_to_preview_triangle.begin());
   for (const SurfacePreviewTriangle &triangle : original.result->preview->triangles) {
     const double3 expected_offset = triangle.face_id == duplicate_face ? offset : double3(0);
     for (const int corner : IndexRange(3)) {
@@ -216,6 +279,42 @@ TEST_F(NurbsMeshEvaluationTest, TranslationPreviewMovesDuplicatedFaceAndKeepsOri
   ASSERT_EQ(final->preview->points_num(), preview->preview->points_num());
   for (const int i : IndexRange(final->preview->points_num())) {
     EXPECT_EQ(final->preview->position(i), preview->preview->position(i));
+  }
+}
+
+TEST_F(NurbsMeshEvaluationTest, NewAndRemovedFacesMatchFreshRebuilds)
+{
+  for (const bool rational : {false, true}) {
+    SCOPED_TRACE(rational);
+    auto source = rational ? make_arc_sheet(true) : make_planar_sheet();
+    ASSERT_TRUE(source);
+    const int64_t face_id = static_cast<const NurbsTopologyFace *>(source->faces.first)->id;
+    const auto duplicate = duplicate_components(*source, {{}, {}, {&face_id, 1}});
+    ASSERT_TRUE(duplicate);
+    auto single = EditData::create(*source);
+    auto pair = EditData::create(*duplicate->geometry);
+    ASSERT_TRUE(single && pair);
+    ObjectEvaluation previous;
+    previous.options = preview_options();
+    previous.result = evaluate_mesh(single->read_snapshot(), previous.options);
+    ASSERT_TRUE(previous.result);
+    ASSERT_FALSE(previous.result->preview->interior.is_empty());
+    for (const auto *edit : {pair.get(), single.get()}) {
+      const auto snapshot = edit->read_snapshot();
+      auto cached = evaluate_mesh(snapshot, previous.options, nullptr, &previous);
+      auto fresh = evaluate_mesh(snapshot, previous.options);
+      ASSERT_TRUE(cached && fresh);
+      EXPECT_EQ(cached->mesh_to_preview_triangle, fresh->mesh_to_preview_triangle);
+      EXPECT_EQ(cached->corner_normals, fresh->corner_normals);
+      EXPECT_EQ(cached->mesh->corner_verts(), fresh->mesh->corner_verts());
+      EXPECT_EQ(cached->mesh->corner_edges(), fresh->mesh->corner_edges());
+      EXPECT_EQ(cached->mesh->vert_positions(), fresh->mesh->vert_positions());
+      ASSERT_EQ(cached->preview->points_num(), fresh->preview->points_num());
+      for (const int i : IndexRange(cached->preview->points_num())) {
+        EXPECT_EQ(cached->preview->position(i), fresh->preview->position(i));
+      }
+      previous.result = std::move(cached);
+    }
   }
 }
 
@@ -525,6 +624,40 @@ TEST_F(NurbsMeshEvaluationTest, RegularSourceNormalsUseFreeFloatStorageAndSurviv
   }
 }
 
+TEST_F(NurbsMeshEvaluationTest, SharedPreviewNormalsDetachAndSurviveEitherOwner)
+{
+  auto geometry = make_arc_sheet(false);
+  auto edit = EditData::create(*geometry);
+  ASSERT_NE(edit, nullptr);
+  auto evaluated = evaluate_mesh(edit->read_snapshot(), preview_options());
+  ASSERT_TRUE(evaluated);
+  ASSERT_GT(evaluated->corner_normals.size(), 0);
+  const float3 original = evaluated->corner_normals[0];
+  {
+    const auto attribute = evaluated->mesh->attributes().lookup<float3>("custom_normal");
+    ASSERT_TRUE(attribute);
+    ASSERT_EQ(attribute.sharing_info, &evaluated->corner_normals.sharing_info());
+    ASSERT_EQ(attribute.varray.get_internal_span().data(), evaluated->corner_normals.begin());
+  }
+  auto writer = evaluated->mesh->attributes_for_write().lookup_for_write_span<float3>(
+      "custom_normal");
+  ASSERT_TRUE(writer);
+  EXPECT_NE(writer.span.data(), evaluated->corner_normals.begin());
+  writer.span[0] = -original;
+  writer.finish();
+  EXPECT_EQ(evaluated->corner_normals[0], original);
+  evaluated->mesh.reset();
+  EXPECT_EQ(evaluated->corner_normals[0], original);
+
+  auto second = evaluate_mesh(edit->read_snapshot(), preview_options());
+  ASSERT_TRUE(second);
+  OwnedMesh mesh = std::move(second->mesh);
+  second.reset();
+  const auto attribute = mesh->attributes().lookup<float3>("custom_normal");
+  ASSERT_TRUE(attribute);
+  EXPECT_EQ(attribute.varray[0], original);
+}
+
 TEST_F(NurbsMeshEvaluationTest, UndefinedInteriorSourceFramesRetainAutomaticNormalFallback)
 {
   auto geometry = make_planar_sheet();
@@ -756,6 +889,24 @@ TEST_F(NurbsMeshEvaluationTest, TranslationNormalsIgnoreUnusedParentsButRejectCo
   ASSERT_TRUE(evaluated);
   EXPECT_TRUE(evaluated->reused_tessellation);
   EXPECT_TRUE(evaluated->reused_normals);
+  EXPECT_EQ(evaluated->corner_normals.begin(), previous.result->corner_normals.begin());
+  EXPECT_EQ(evaluated->mesh->corner_verts().data(), previous.result->mesh->corner_verts().data());
+  EXPECT_NE(evaluated->mesh->vert_positions().data(),
+            previous.result->mesh->vert_positions().data());
+  auto painted = current_edit->read_snapshot().copy_for_edit();
+  static_cast<NurbsTopologyFace *>(painted.geometry->faces.first)->material_index = 2;
+  const auto painted_edit = EditData::create(std::move(painted));
+  ASSERT_NE(painted_edit, nullptr);
+  auto painted_result = evaluate_mesh(
+      painted_edit->read_snapshot(), previous.options, nullptr, &previous);
+  ASSERT_TRUE(painted_result);
+  const auto new_material = painted_result->mesh->attributes().lookup<int>(
+      "material_index", AttrDomain::Face);
+  const auto old_material = previous.result->mesh->attributes().lookup<int>(
+      "material_index", AttrDomain::Face);
+  ASSERT_TRUE(new_material && old_material);
+  EXPECT_EQ(new_material.varray[0], 2);
+  EXPECT_EQ(old_material.varray[0], 0);
   const auto a = evaluated->mesh->corner_normals();
   const auto b = previous.result->mesh->corner_normals();
   ASSERT_EQ(a.size(), b.size());

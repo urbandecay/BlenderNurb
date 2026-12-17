@@ -6,7 +6,9 @@
  * \ingroup bke
  */
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -71,6 +73,21 @@ static Interval operator-(const Interval a, const Interval b)
 {
   return a + Interval(-b.high, -b.low);
 }
+/* Only exactness matters for outward rounding. The least nonzero bit of the
+ * exact product has the sum of the operand exponents. If it fits the grid of the
+ * rounded result, the product is exact. This also covers rounding across a power
+ * of two, where the grid below the boundary is finer. For subnormals the grid
+ * stops at 2^-1074. Avoid computing a full FMA residual for every interval end. */
+static bool product_is_exact(const double a, const double b, const double product)
+{
+  if (a == 0.0 || b == 0.0) {
+    return true;
+  }
+  const int exponent = int((std::bit_cast<uint64_t>(product) >> 52) & 0x7ff);
+  const int grid = std::max(exponent, 1) - 1075;
+  return detail::least_bit_exponent(a) + detail::least_bit_exponent(b) >= grid;
+}
+
 static Interval operator*(const Interval a, const Interval b)
 {
   if (!a.valid() || !b.valid()) {
@@ -86,12 +103,14 @@ static Interval operator*(const Interval a, const Interval b)
     return a;
   }
   auto product = [](const double x, const double y) {
-    double value, error;
-    if (!detail::product_with_error(x, y, value, error)) {
+    const double value = x * y;
+    if (!std::isfinite(value)) {
       return Interval::invalid();
     }
-    return Interval(error ? std::nextafter(value, -INFINITY) : value,
-                    error ? std::nextafter(value, INFINITY) : value);
+    if (product_is_exact(x, y, value)) {
+      return Interval(value);
+    }
+    return Interval(std::nextafter(value, -INFINITY), std::nextafter(value, INFINITY));
   };
   /* Multiplication is monotone within each sign quadrant. Only the two extremal
    * corners matter, except when both intervals cross zero. Keep the same outward
@@ -147,11 +166,11 @@ static Interval operator/(const Interval a, const Interval b)
   }
   auto quotient = [](const double x, const double y) {
     const double value = x / y;
-    double product, error;
-    if (!std::isfinite(value) || !detail::product_with_error(value, y, product, error)) {
+    const double product = value * y;
+    if (!std::isfinite(value) || !std::isfinite(product)) {
       return Interval::invalid();
     }
-    const bool exact = error == 0 && product == x;
+    const bool exact = product == x && product_is_exact(value, y, product);
     return Interval(exact ? value : std::nextafter(value, -INFINITY),
                     exact ? value : std::nextafter(value, INFINITY));
   };

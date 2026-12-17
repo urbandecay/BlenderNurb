@@ -164,6 +164,47 @@ class NurbsObjectEvaluationTest : public BlenderGTestBase {
   }
 };
 
+TEST_F(NurbsObjectEvaluationTest, ObjectRefreshKeepsDisplayButRechecksAppearance)
+{
+  ASSERT_TRUE(curve_edit_flush_to_id(*curve));
+  BKE_curve_editNurb_free(curve);
+  object->mode = OB_MODE_OBJECT;
+  this->build_graph();
+  const auto before = this->evaluated()->runtime->nurbs_evaluation;
+  ASSERT_TRUE(before && before->result);
+  const Curve *evaluated_curve = id_cast<const Curve *>(this->evaluated()->data);
+  ASSERT_NE(evaluated_curve->nurbs_eval_source, nullptr);
+  EXPECT_EQ(evaluated_curve->nurbs_geometry, nullptr);
+  ASSERT_NE(curve->nurbs_geometry, nullptr);
+  Curve *copy = id_cast<Curve *>(
+      BKE_id_copy_ex(nullptr, &evaluated_curve->id, nullptr, LIB_ID_COPY_LOCALIZE));
+  ASSERT_NE(copy, nullptr);
+  EXPECT_NE(copy->nurbs_geometry, nullptr);
+  EXPECT_NE(copy->nurbs_geometry, curve->nurbs_geometry);
+  if (copy->nurbs_geometry) {
+    EXPECT_TRUE(geometry_validate_structure(*copy->nurbs_geometry));
+    EXPECT_TRUE(geometry_display_inputs_equal(*copy->nurbs_geometry, *curve->nurbs_geometry));
+  }
+  BKE_id_free(nullptr, copy);
+  const auto recapture = [&]() {
+    DEG_id_tag_update_ex(bmain, &curve->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
+    this->refresh();
+    return this->evaluated()->runtime->nurbs_evaluation;
+  };
+  const auto second = recapture();
+  ASSERT_TRUE(second && second->result);
+  EXPECT_TRUE(second->result->reused_evaluation);
+  EXPECT_NE(second->result->source, before->result->source);
+  EXPECT_EQ(&second->result->source.geometry(), &before->result->source.geometry());
+  EXPECT_EQ(second->result->preview, before->result->preview);
+  static_cast<NurbsTopologyFace *>(curve->nurbs_geometry->faces.first)->material_index = 1;
+  const auto changed = recapture();
+  ASSERT_TRUE(changed && changed->result);
+  EXPECT_FALSE(changed->result->reused_evaluation);
+  EXPECT_EQ(static_cast<const NurbsTopologyFace *>(changed->result->source.geometry().faces.first)->material_index, 1);
+  EXPECT_EQ(static_cast<const NurbsTopologyFace *>(before->result->source.geometry().faces.first)->material_index, 0);
+}
+
 TEST_F(NurbsObjectEvaluationTest, DependencyGraphDisplaysLiveSheetAndRetainsPreviousFrameSource)
 {
   this->build_graph();
@@ -208,6 +249,50 @@ TEST_F(NurbsObjectEvaluationTest, DependencyGraphDisplaysLiveSheetAndRetainsPrev
   ASSERT_NE(mesh, nullptr);
   EXPECT_FLOAT_EQ(mesh->vert_positions()[0].z, 3);
   write_preview_fixture_if_requested();
+}
+
+TEST_F(NurbsObjectEvaluationTest, HistoryReusesOnlyMatchingCommittedDisplayAndRetainsNewLease)
+{
+  this->build_graph();
+  EditData &edit = *curve->editnurb->nurbs_edit;
+  const auto original = edit.snapshot();
+  const auto first = this->evaluated()->runtime->nurbs_evaluation;
+  ASSERT_TRUE(first && first->result);
+  auto changed = edit.snapshot();
+  double4x4 matrix = double4x4::identity();
+  matrix.location().z = 3;
+  auto moved = transform_geometry(*changed.geometry, matrix, 0);
+  ASSERT_TRUE(moved);
+  changed.geometry = std::move(moved->geometry);
+  ASSERT_TRUE(ed::nurbs::edit_commit(*bmain, *curve, std::move(changed), edit.read_snapshot()));
+  this->refresh();
+  const auto latest = edit.snapshot();
+  const auto second = this->evaluated()->runtime->nurbs_evaluation;
+  ASSERT_TRUE(second && second->result && second->alternate);
+  EXPECT_FALSE(second->result->reused_evaluation);
+  const auto restore = [&](const EditSnapshot &saved) {
+    EXPECT_TRUE(edit.restore(saved));
+    DEG_id_tag_update_ex(bmain, &curve->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
+    this->refresh();
+    return this->evaluated()->runtime->nurbs_evaluation;
+  };
+  const auto undo = restore(original);
+  ASSERT_TRUE(undo && undo->result && undo->alternate);
+  EXPECT_TRUE(undo->result->reused_evaluation);
+  EXPECT_EQ(undo->result->preview, first->result->preview);
+  EXPECT_NE(undo->result->source, first->result->source);
+  EXPECT_EQ(undo->result->source, edit.read_snapshot());
+  EXPECT_EQ(undo->alternate->alternate, nullptr);
+  const auto redo = restore(latest);
+  ASSERT_TRUE(redo && redo->result && redo->alternate);
+  EXPECT_EQ(redo->result->preview, second->result->preview);
+  EXPECT_EQ(redo->result->source, edit.read_snapshot());
+  EXPECT_EQ(redo->alternate->alternate, nullptr);
+  curve->resolu = curve->resolv = 8;
+  const auto resized = restore(original);
+  ASSERT_TRUE(resized && resized->result);
+  EXPECT_FALSE(resized->result->reused_evaluation);
+  EXPECT_NE(resized->result->preview, first->result->preview);
 }
 
 TEST_F(NurbsObjectEvaluationTest, TranslationPreviewHandoffAndFinalSourceEvaluation)

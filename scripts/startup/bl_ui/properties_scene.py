@@ -476,12 +476,20 @@ def _supports_tessellation(obj):
     return False
 
 
+# Older executables can share the same scripts directory during a rollback.
+try:
+    from _bpy import _geometry_budget_participants
+except ImportError:
+    def _geometry_budget_participants(scene):
+        return sum(1 for ob in scene.objects if ob.tessellation_use_scene and _supports_tessellation(ob))
+
+
 _budget_counts = {}
 
 
 def _refresh_budget(scene):
     members = [ob for ob in scene.objects if _supports_tessellation(ob) and ob.tessellation_use_scene]
-    _budget_counts[scene.session_uid] = len(members)
+    _budget_counts[scene.session_uid] = _geometry_budget_participants(scene)
     for ob in members:
         ob.update_tag(refresh={'DATA'})
 
@@ -496,7 +504,8 @@ def _update_budget(owner, _context):
 def _update_inheritance(owner, _context):
     owner.update_tag(refresh={'DATA'})
     for scene in owner.users_scene:
-        if scene.tessellation_viewport > 0:
+        if (scene.tessellation_viewport > 0 and
+                _budget_counts.get(scene.session_uid) != _geometry_budget_participants(scene)):
             _refresh_budget(scene)
 
 
@@ -507,7 +516,7 @@ def _check_budget_members(scene, depsgraph):
     if not (depsgraph.id_type_updated('COLLECTION') or depsgraph.id_type_updated('SCENE') or
             depsgraph.id_type_updated('MESH') or depsgraph.id_type_updated('CURVE')):
         return
-    count = sum(1 for ob in scene.objects if _supports_tessellation(ob) and ob.tessellation_use_scene)
+    count = _geometry_budget_participants(scene)
     if _budget_counts.setdefault(scene.session_uid, count) != count:
         _refresh_budget(scene)
 

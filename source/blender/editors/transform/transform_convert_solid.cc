@@ -51,41 +51,11 @@ struct SolidTransform {
   std::chrono::steady_clock::time_point profile_last_face_update{};
   size_t profile_face_update_count = 0;
 };
-void create_solid(bContext *C, TransInfo *t)
+void create_solid_data(TransDataContainer &tc, std::unique_ptr<solid_editor::Session> session)
 {
-  if (t->data_container_len != 1) {
-    if (t->mode != TFM_DUMMY) {
-      BKE_report(
-          t->reports, RPT_ERROR, "Analytic solid component transforms require one edit object");
-    }
-    return;
-  }
-  if (!ELEM(t->mode, TFM_TRANSLATION, TFM_ROTATION, TFM_TRACKBALL, TFM_RESIZE, TFM_DUMMY)) {
-    if (t->mode != TFM_DUMMY) {
-      BKE_report(t->reports,
-                 RPT_ERROR,
-                 "Analytic solids support move, rotate and scale of exact components");
-    }
-    return;
-  }
-  if (t->flag & T_PROP_EDIT_ALL) {
-    if (t->mode != TFM_DUMMY) {
-      BKE_report(t->reports,
-                 RPT_ERROR,
-                 "Analytic solid transforms do not support proportional editing; turn it off");
-    }
-    return;
-  }
-  std::string error;
-  auto session = solid_editor::Session::begin(C, &error);
-  if (!session) {
-    BKE_report(t->reports, RPT_ERROR, error.c_str());
-    return;
-  }
   session->reuse_spline_display();
   auto *data = MEM_new<SolidTransform>(__func__);
   data->session = std::move(session);
-  auto &tc = t->data_container[0];
   tc.custom.type.data = data;
   tc.custom.type.free_cb = [](TransInfo *, TransDataContainer *, TransCustomData *custom) {
     MEM_delete(static_cast<SolidTransform *>(custom->data));
@@ -135,6 +105,52 @@ void create_solid(bContext *C, TransInfo *t)
     copy_m3_m3(td.mtx, tc.mat3);
     copy_m3_m3(td.smtx, tc.imat3);
     unit_m3(td.axismtx);
+  }
+}
+void create_solid(bContext */*C*/, TransInfo *t)
+{
+  if (!ELEM(t->mode, TFM_TRANSLATION, TFM_ROTATION, TFM_TRACKBALL, TFM_RESIZE, TFM_DUMMY)) {
+    if (t->mode != TFM_DUMMY) {
+      BKE_report(t->reports,
+                 RPT_ERROR,
+                 "Analytic solids support move, rotate and scale of exact components");
+    }
+    return;
+  }
+  if (t->flag & T_PROP_EDIT_ALL) {
+    if (t->mode != TFM_DUMMY) {
+      BKE_report(t->reports,
+                 RPT_ERROR,
+                 "Analytic solid transforms do not support proportional editing; turn it off");
+    }
+    return;
+  }
+  /* Read every source before allocating TransData. A mixed or invalid selection
+   * must never leave a subset of the edit objects transformable. */
+  Vector<std::unique_ptr<solid_editor::Session>> sessions;
+  std::unordered_set<const ID *> seen;
+  FOREACH_TRANS_DATA_CONTAINER (t, tc) {
+    if (!seen.insert(tc->obedit->data).second) {
+      BKE_report(t->reports, RPT_ERROR, "Multiple transforms cannot write the same solid");
+      return;
+    }
+    std::string error;
+    auto session = solid_editor::Session::begin(*tc->obedit, &error);
+    if (!session) {
+      if (t->mode != TFM_DUMMY) {
+        BKE_report(t->reports, RPT_ERROR, error.c_str());
+      }
+      return;
+    }
+    sessions.append(std::move(session));
+  }
+  for (const int index : sessions.index_range()) {
+    auto &session = sessions[index];
+    if (session->source().selection.vertices.empty()) {
+      continue;
+    }
+    auto &tc = t->data_container[index];
+    create_solid_data(tc, std::move(session));
   }
 }
 void recalc_solid(TransInfo *t)
@@ -224,13 +240,24 @@ void recalc_solid(TransInfo *t)
     const auto local = translating ? double3x3::identity() : inverse * data->linear * world;
     const double3 center = inverse * (double3(t->center_global) -
                                       double3(tc->obedit->object_to_world().location()));
-    const double3 translation = translating ? inverse * data->offset : center - local * center;
+    double3 pivot = center;
+    if (!translating && t->data_container_len > 1 && t->around == V3D_AROUND_LOCAL_ORIGINS &&
+        !(t->flag & T_OVERRIDE_CENTER))
+    {
+      pivot = double3(0);
+      for (const int i : IndexRange(tc->data_len)) {
+        pivot += double3(tc->data[i].center);
+      }
+      pivot /= double(tc->data_len);
+    }
+    const double3 translation = translating ? inverse * data->offset : pivot - local * pivot;
     solid::Affine matrix;
     for (int i = 0; i < 3; ++i)
       matrix.columns[i] = {local[i].x, local[i].y, local[i].z};
     matrix.translation = {translation.x, translation.y, translation.z};
     const View3D *view = CTX_wm_view3d(t->context);
-    if (view && (t->flag & T_MODAL) && !data->session->has_affine_preview() &&
+    if (t->data_container_len == 1 && view && (t->flag & T_MODAL) &&
+        !data->session->has_affine_preview() &&
         ELEM(view->shading.type, OB_WIRE, OB_SOLID) && tc->obedit->modifiers.is_empty() &&
         source.selection.vertices.size() == source.model->vertices.size() &&
         data->session->can_preview_affine(matrix) && (!data->changed || data->pending))
@@ -273,7 +300,7 @@ void recalc_solid(TransInfo *t)
     if (source.validation && source.validation->matches(source.model)) {
       parameter_proofs.reuse_verified_spline_trims(*source.validation);
     }
-    auto candidate = solid::transform_selected(*source.model, source.selection, matrix, &error);
+    auto candidate = data->session->transformed(matrix, &error);
     const bool complete = source.selection.vertices.size() == source.model->vertices.size();
     if (!candidate ||
         !data->session->apply(t->context, std::move(*candidate), &error, complete, &matrix))
@@ -307,15 +334,19 @@ void finish_solid(bContext *C, TransInfo *t)
       if (!data->session->preview_affine(C, final, &error)) {
         BKE_report(t->reports, RPT_ERROR, "Could not apply the solid preview");
         t->state = TRANS_CANCEL;
-        continue;
+        break;
       }
     }
     if (!data->session->commit_affine(C, &error)) {
       BKE_report(t->reports, RPT_ERROR, error.c_str());
-      data->session->restore(C, nullptr);
       t->state = TRANS_CANCEL;
-      data->changed = false;
+      break;
     }
+  }
+  if (t->state == TRANS_CANCEL) {
+    /* Restoration also covers sessions already committed before a later
+     * object's exact transform failed. */
+    recalc_solid(t);
   }
 }
 }  // namespace

@@ -181,6 +181,36 @@ static std::optional<WeightedFrame> weighted_frame(const Span<WeightedPoint> poi
   return WeightedFrame{origin, weight_scale};
 }
 
+static std::optional<WeightedEvaluation> finish_weighted_evaluation(
+    const double3 &origin,
+    const double weight_scale,
+    const CompensatedSum &denominator,
+    const CompensatedSum &absolute_weight,
+    const CompensatedSum (&numerator)[3],
+    std::string *r_error)
+{
+  if (denominator.value == 0.0) {
+    return evaluation_error(r_error, "NURBS rational denominator is zero");
+  }
+  WeightedEvaluation result;
+  result.origin = origin;
+  result.denominator = denominator.value;
+  result.weight_scale = weight_scale;
+  result.point.weight_condition = absolute_weight.value / std::abs(denominator.value);
+  if (!std::isfinite(result.point.weight_condition)) {
+    return evaluation_error(r_error,
+                            "NURBS denominator conditioning exceeds double precision range");
+  }
+  for (int axis = 0; axis < 3; axis++) {
+    result.relative_position[axis] = numerator[axis].value / denominator.value;
+    result.point.position[axis] = origin[axis] + result.relative_position[axis];
+    if (!std::isfinite(result.point.position[axis])) {
+      return evaluation_error(r_error, "NURBS position cannot be evaluated in double precision");
+    }
+  }
+  return result;
+}
+
 static std::optional<WeightedEvaluation> evaluate_weighted_points(
     const Span<WeightedPoint> points, std::string *r_error, const WeightedFrame *frame = nullptr)
 {
@@ -207,26 +237,8 @@ static std::optional<WeightedEvaluation> evaluate_weighted_points(
       numerator[axis].add(weight * (term.point->position[axis] - origin[axis]));
     }
   }
-  if (denominator.value == 0.0) {
-    return evaluation_error(r_error, "NURBS rational denominator is zero");
-  }
-  WeightedEvaluation result;
-  result.origin = origin;
-  result.denominator = denominator.value;
-  result.weight_scale = weight_scale;
-  result.point.weight_condition = absolute_weight.value / std::abs(denominator.value);
-  if (!std::isfinite(result.point.weight_condition)) {
-    return evaluation_error(r_error,
-                            "NURBS denominator conditioning exceeds double precision range");
-  }
-  for (int axis = 0; axis < 3; axis++) {
-    result.relative_position[axis] = numerator[axis].value / denominator.value;
-    result.point.position[axis] = origin[axis] + result.relative_position[axis];
-    if (!std::isfinite(result.point.position[axis])) {
-      return evaluation_error(r_error, "NURBS position cannot be evaluated in double precision");
-    }
-  }
-  return result;
+  return finish_weighted_evaluation(
+      origin, weight_scale, denominator, absolute_weight, numerator, r_error);
 }
 
 std::optional<CurveBasis> evaluate_curve_basis(const NurbsCurveGeometry &curve,
@@ -297,15 +309,64 @@ std::optional<PointEvaluation> detail::evaluate_validated_curve(const NurbsCurve
                                                                 const double parameter,
                                                                 std::string *r_error)
 {
-  const auto basis = calculate_basis(
-      curve.knots, curve.points_num, curve.order, parameter, r_error);
-  if (!basis) {
-    return std::nullopt;
+  return detail::evaluate_validated_curve(curve, parameter, r_error, nullptr, nullptr);
+}
+
+std::optional<PointEvaluation> detail::evaluate_validated_curve(
+    const NurbsCurveGeometry &curve,
+    const double parameter,
+    std::string *r_error,
+    const detail::CurveBasisCacheView *cached_basis,
+    detail::CurveBasisCacheOutput *r_basis,
+    detail::CurvePointFrame *frame)
+{
+  std::optional<BasisWeights> calculated_basis;
+  int first_coefficient;
+  Span<double> basis_values;
+  if (cached_basis != nullptr) {
+    const int degree = curve.order - 1;
+    if (!std::isfinite(parameter) || parameter < curve.knots[degree] ||
+        parameter > curve.knots[curve.points_num])
+    {
+      return evaluation_error(r_error, "NURBS parameter is outside the source domain");
+    }
+    if (cached_basis->values.size() != curve.order) {
+      return evaluation_error(r_error, "NURBS cached basis value count does not match curve order");
+    }
+    if (cached_basis->first_coefficient < 0 ||
+        cached_basis->first_coefficient > curve.points_num - curve.order)
+    {
+      return evaluation_error(r_error, "NURBS cached basis coefficient range is invalid");
+    }
+    for (const double value : cached_basis->values) {
+      if (!std::isfinite(value)) {
+        return evaluation_error(r_error, "NURBS cached basis is not finite");
+      }
+    }
+    first_coefficient = cached_basis->first_coefficient;
+    basis_values = cached_basis->values;
+  }
+  else {
+    calculated_basis = calculate_basis(
+        curve.knots, curve.points_num, curve.order, parameter, r_error);
+    if (!calculated_basis) {
+      return std::nullopt;
+    }
+    first_coefficient = calculated_basis->start;
+    basis_values = calculated_basis->values.as_span().take_front(curve.order);
+  }
+  if (r_basis != nullptr) {
+    if (r_basis->values.size() != curve.order) {
+      return evaluation_error(r_error, "NURBS basis cache output has an invalid size");
+    }
+    r_basis->first_coefficient = first_coefficient;
+    std::copy(basis_values.begin(), basis_values.end(), r_basis->values.begin());
   }
   if (curve.dimension == 2 && curve.order == 2) {
-    const auto &a = curve.points[basis->start], &b = curve.points[basis->start + 1];
+    const auto &a = curve.points[first_coefficient], &b = curve.points[first_coefficient + 1];
     if (a.weight != 0 && a.weight == b.weight) {
-      const double start = curve.knots[basis->start + 1], end = curve.knots[basis->start + 2];
+      const double start = curve.knots[first_coefficient + 1];
+      const double end = curve.knots[first_coefficient + 2];
       double3 position;
       bool canonical = true;
       for (const int axis : IndexRange(3)) {
@@ -327,21 +388,73 @@ std::optional<PointEvaluation> detail::evaluate_validated_curve(const NurbsCurve
       }
     }
   }
-  Vector<WeightedPoint, 12> points;
-  for (int i = 0; i < curve.order; i++) {
-    points.append({&curve.points[basis->start + i], basis->values[i]});
+  /* The weighted sums depend on the parameter. Centering and weight scaling
+   * only depend on the active coefficients. Preserve the compensated summation
+   * order and fall through for knots that drop a term or exact 2D identities. */
+  if (frame && frame->has_terms && frame->first_coefficient == first_coefficient &&
+      !basis_values.contains(0.0))
+  {
+    CompensatedSum denominator, absolute_weight;
+    CompensatedSum numerator[3];
+    for (const int i : basis_values.index_range()) {
+      const double4 &term = frame->terms[i];
+      const double weight = basis_values[i] * term.w;
+      denominator.add(weight);
+      absolute_weight.add(std::abs(weight));
+      for (const int axis : IndexRange(3)) {
+        numerator[axis].add(weight * term[axis]);
+      }
+    }
+    const auto value = finish_weighted_evaluation(
+        frame->origin, frame->weight_scale, denominator, absolute_weight, numerator, r_error);
+    if (!value) {
+      return std::nullopt;
+    }
+    return value->point;
   }
-  const auto evaluated = evaluate_weighted_points(points, r_error);
+  Vector<WeightedPoint, 12> points;
+  bool full_span = frame != nullptr;
+  for (int i = 0; i < curve.order; i++) {
+    const NurbsControlPoint &point = curve.points[first_coefficient + i];
+    points.append({&point, basis_values[i]});
+    full_span = full_span && (basis_values[i] != 0 || point.weight == 0);
+  }
+  WeightedFrame active;
+  if (full_span) {
+    if (frame->first_coefficient != first_coefficient) {
+      const auto calculated = weighted_frame(points, r_error);
+      if (!calculated) {
+        return std::nullopt;
+      }
+      frame->first_coefficient = first_coefficient;
+      frame->origin = calculated->origin;
+      frame->weight_scale = calculated->weight_scale;
+      frame->has_terms = curve.order <= 4 && curve.dimension == 3;
+      if (frame->has_terms) {
+        for (const int i : points.index_range()) {
+          const NurbsControlPoint &point = *points[i].point;
+          if (point.weight == 0.0) {
+            frame->has_terms = false;
+            break;
+          }
+          frame->terms[i] = double4(double3(point.position) - frame->origin,
+                                    point.weight / frame->weight_scale);
+        }
+      }
+    }
+    active = {frame->origin, frame->weight_scale};
+  }
+  const auto evaluated = evaluate_weighted_points(points, r_error, full_span ? &active : nullptr);
   if (!evaluated) {
     return std::nullopt;
   }
   PointEvaluation result = evaluated->point;
   if (curve.dimension == 2 && curve.order == 2) {
-    const NurbsControlPoint &a = curve.points[basis->start];
-    const NurbsControlPoint &b = curve.points[basis->start + 1];
+    const NurbsControlPoint &a = curve.points[first_coefficient];
+    const NurbsControlPoint &b = curve.points[first_coefficient + 1];
     if (a.weight != 0.0 && a.weight == b.weight) {
-      const double start = curve.knots[basis->start + 1];
-      const double end = curve.knots[basis->start + 2];
+      const double start = curve.knots[first_coefficient + 1];
+      const double end = curve.knots[first_coefficient + 2];
       for (int axis = 0; axis < curve.dimension; axis++) {
         if (a.position[axis] == start && b.position[axis] == end) {
           /* A degree-one span with equal weights and these coefficients is exactly t.
@@ -488,6 +601,36 @@ std::optional<Vector<PointEvaluation>> evaluate_surface_points(const NurbsSurfac
   return result;
 }
 
+static std::optional<SurfaceDifferential> finish_surface_derivatives(
+    const WeightedEvaluation &value,
+    const double3 &numerator_u,
+    const double3 &numerator_v,
+    std::string *r_error)
+{
+  SurfaceDifferential result;
+  result.point = value.point;
+  for (const int axis : IndexRange(3)) {
+    result.tangent_u[axis] = numerator_u[axis] / value.denominator;
+    result.tangent_v[axis] = numerator_v[axis] / value.denominator;
+    if (!std::isfinite(result.tangent_u[axis]) || !std::isfinite(result.tangent_v[axis])) {
+      return evaluation_error(r_error, "NURBS surface derivative exceeds double precision range");
+    }
+  }
+  const double scale_u = std::max(
+      {std::abs(result.tangent_u.x), std::abs(result.tangent_u.y), std::abs(result.tangent_u.z)});
+  const double scale_v = std::max(
+      {std::abs(result.tangent_v.x), std::abs(result.tangent_v.y), std::abs(result.tangent_v.z)});
+  if (scale_u != 0 && scale_v != 0) {
+    /* Scale before crossing to avoid unnecessary overflow/underflow in model units. */
+    const double3 cross = math::cross(result.tangent_u / scale_u, result.tangent_v / scale_v);
+    const double length = std::hypot(cross.x, cross.y, cross.z);
+    if (length != 0) {
+      result.normal = cross / length;
+    }
+  }
+  return result;
+}
+
 static std::optional<SurfaceDifferential> evaluate_surface_derivatives(
     const NurbsSurfaceGeometry &surface,
     const BasisWeights &u_basis,
@@ -520,28 +663,10 @@ static std::optional<SurfaceDifferential> evaluate_surface_derivatives(
       }
     }
   }
-  SurfaceDifferential result;
-  result.point = value.point;
-  for (const int axis : IndexRange(3)) {
-    result.tangent_u[axis] = numerator_u[axis].value / value.denominator;
-    result.tangent_v[axis] = numerator_v[axis].value / value.denominator;
-    if (!std::isfinite(result.tangent_u[axis]) || !std::isfinite(result.tangent_v[axis])) {
-      return evaluation_error(r_error, "NURBS surface derivative exceeds double precision range");
-    }
-  }
-  const double scale_u = std::max(
-      {std::abs(result.tangent_u.x), std::abs(result.tangent_u.y), std::abs(result.tangent_u.z)});
-  const double scale_v = std::max(
-      {std::abs(result.tangent_v.x), std::abs(result.tangent_v.y), std::abs(result.tangent_v.z)});
-  if (scale_u != 0 && scale_v != 0) {
-    /* Scale before crossing to avoid unnecessary overflow/underflow in model units. */
-    const double3 cross = math::cross(result.tangent_u / scale_u, result.tangent_v / scale_v);
-    const double length = std::hypot(cross.x, cross.y, cross.z);
-    if (length != 0) {
-      result.normal = cross / length;
-    }
-  }
-  return result;
+  return finish_surface_derivatives(value,
+                                    {numerator_u[0].value, numerator_u[1].value, numerator_u[2].value},
+                                    {numerator_v[0].value, numerator_v[1].value, numerator_v[2].value},
+                                    r_error);
 }
 
 std::optional<SurfaceDifferential> evaluate_surface_differential(
@@ -569,6 +694,114 @@ std::optional<SurfaceDifferential> evaluate_surface_differential(
                                       *derivative_v,
                                       r_error);
 }
+
+/* Full-span grids use the same recentering frame for each interior sample.
+ * Prepare the scaled coefficients once. Keep the scalar path for partial
+ * support (including basis underflow), signed weights and unusual orders. */
+class PreparedSurfaceSpan {
+  struct Coefficient {
+    double3 position;
+    double weight;
+  };
+  Vector<Coefficient, 16> coefficients_;
+  WeightedFrame frame_;
+
+  struct Sum {
+    double4 value = double4(0);
+    double4 correction = double4(0);
+
+    void add(const double4 &term)
+    {
+      const double4 corrected = term - correction;
+      const double4 next = value + corrected;
+      correction = (next - value) - corrected;
+      value = next;
+    }
+  };
+
+ public:
+  void prepare(const NurbsSurfaceGeometry &surface)
+  {
+    if (surface.order_u != surface.points_u || surface.order_v != surface.points_v ||
+        surface.order_u > 4 || surface.order_v > 4)
+    {
+      return;
+    }
+    Vector<WeightedPoint, 16> points;
+    for (const int i : IndexRange(surface.points_u * surface.points_v)) {
+      if (surface.points[i].weight <= 0) {
+        return;
+      }
+      points.append({&surface.points[i], 1.0});
+    }
+    const auto frame = weighted_frame(points, nullptr);
+    if (!frame) {
+      return;
+    }
+    frame_ = *frame;
+    for (const WeightedPoint &term : points) {
+      coefficients_.append({double3(term.point->position) - frame_.origin,
+                            term.point->weight / frame_.weight_scale});
+    }
+  }
+
+  bool ready() const
+  {
+    return !coefficients_.is_empty();
+  }
+
+  std::optional<SurfaceDifferential> sample(const BasisWeights &u,
+                                            const BasisWeights &v,
+                                            const Span<double> derivative_u,
+                                            const Span<double> derivative_v) const
+  {
+    /* Accumulate the three coordinates and denominator in independent lanes.
+     * All weights and basis values are positive, so the absolute-weight sum
+     * follows exactly the same arithmetic as the denominator. */
+    Sum point;
+    double du[16], dv[16];
+    int k = 0;
+    for (const int j : v.values.index_range()) {
+      for (const int i : u.values.index_range()) {
+        const double basis = u.values[i] * v.values[j];
+        const double a = derivative_u[i] * v.values[j];
+        const double b = u.values[i] * derivative_v[j];
+        if (!(basis > 0) || (a == 0 && b == 0)) {
+          return std::nullopt;
+        }
+        const Coefficient &c = coefficients_[k];
+        const double weight = basis * c.weight;
+        point.add(double4(c.position, 1.0) * weight);
+        du[k] = c.weight * a;
+        dv[k] = c.weight * b;
+        k++;
+      }
+    }
+    const double denominator = point.value.w;
+    if (!(denominator > 0) || !std::isfinite(denominator)) {
+      return std::nullopt;
+    }
+    WeightedEvaluation value;
+    value.denominator = denominator;
+    value.origin = frame_.origin;
+    value.weight_scale = frame_.weight_scale;
+    value.relative_position = point.value.xyz() / denominator;
+    value.point.position = value.origin + value.relative_position;
+    value.point.weight_condition = 1;
+    for (const int axis : IndexRange(3)) {
+      if (!std::isfinite(value.point.position[axis])) {
+        return std::nullopt;
+      }
+    }
+    Sum tangent_u, tangent_v;
+    for (const int i : coefficients_.index_range()) {
+      const double4 delta(coefficients_[i].position - value.relative_position, 0.0);
+      tangent_u.add(du[i] * delta);
+      tangent_v.add(dv[i] * delta);
+    }
+    return finish_surface_derivatives(value, tangent_u.value.xyz(), tangent_v.value.xyz(), nullptr);
+  }
+};
 
 std::optional<Vector<SurfaceDifferential>> evaluate_surface_differentials(
     const NurbsSurfaceGeometry &surface,
@@ -609,6 +842,10 @@ std::optional<Vector<SurfaceDifferential>> evaluate_surface_differentials(
   };
   Vector<SurfaceDifferential> result;
   result.reserve(samples.size());
+  PreparedSurfaceSpan prepared;
+  if (samples.size() >= 8) {
+    prepared.prepare(surface);
+  }
   SurfacePointFrame point_frame;
   for (const auto &sample : samples) {
     if ((sample.limits.u != KnotSide::Right && sample.limits.u != KnotSide::Left) ||
@@ -620,6 +857,14 @@ std::optional<Vector<SurfaceDifferential>> evaluate_surface_differentials(
     const auto *v = basis_at(1, sample.parameter.y, sample.limits.v);
     if (!u || !v) {
       return std::nullopt;
+    }
+    if (prepared.ready()) {
+      if (const auto differential = prepared.sample(
+              u->basis, v->basis, u->derivative, v->derivative))
+      {
+        result.append(*differential);
+        continue;
+      }
     }
     const auto point = evaluate_surface_point_with_basis(
         surface, u->basis, v->basis, r_error, &point_frame);

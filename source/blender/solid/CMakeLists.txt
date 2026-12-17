@@ -111,6 +111,7 @@ add_library(bf_solid_analytic STATIC
   spline_chart_boundary.hh
   spline_identity.hh
   spline_plane_internal.hh
+  spline_sampling.hh
   generator_identity.hh
   line_plane_root.hh
   boundary_interface.hh

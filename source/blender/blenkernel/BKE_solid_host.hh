@@ -25,6 +25,10 @@ std::shared_ptr<const solid::DisplayMesh> budget_samples(
     const Mesh &mesh, const solid::ValidatedModel &model, int percent, int target,
     bool adaptive, bool analytic, int reference);
 
+/** Copy immutable samples for a rigid move, recycling retired vector capacity. */
+std::shared_ptr<solid::DisplayMesh> copy_display_for_transform(
+    const Mesh &mesh, const solid::DisplayMesh &source, bool budget);
+
 /** Transfer the last viewport sampling layout only after a validated rigid component edit. */
 void transport_budget_samples(
     const Mesh &mesh,
@@ -87,6 +91,8 @@ OwnedMesh display_mesh(const Snapshot &source,
                        int circle_segments = 64,
                        std::string *error = nullptr,
                        bool analytic_normals = true);
+/** Build a material-free viewport mesh from the selected budget samples. */
+OwnedMesh budget_display_mesh(const Mesh &mesh, const Snapshot &source);
 /** Rebuild the saved display and retain its spline samples for the next edit. */
 OwnedMesh display_mesh_after_read(Mesh &mesh, Snapshot source, std::string *error);
 

@@ -14,6 +14,7 @@
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
+#include "BLI_array.hh"
 #include "BLI_array_utils.h"
 #include "BLI_ghash.h"
 #include "BLI_listbase.h"
@@ -49,11 +50,114 @@ static CLG_LogRef LOG = {"undo.curve"};
 
 namespace {
 
+/* A fully indexed spline has one original control per edit point. Keep these in
+ * spline order in the undo step instead of cloning a pointer map and allocating
+ * two blocks per point. Deleted, converted and mixed controls can need the
+ * general sparse mapping, so check every association before using this path. */
+template<typename T> struct UndoControl {
+  CVKeyIndex index;
+  T original;
+};
+
+template<typename T> static T *controls(Nurb &nu)
+{
+  if constexpr (std::is_same_v<T, BezTriple>) {
+    return nu.bezt;
+  }
+  else {
+    return nu.bp;
+  }
+}
+
+template<typename T>
+static Array<UndoControl<T>> *pack_controls(EditNurb &edit)
+{
+  const CVKeyIndexMap &indices = *edit.keyindex;
+  int64_t count = 0;
+  for (Nurb &nu : edit.nurbs) {
+    if (!controls<T>(nu)) {
+      return nullptr;
+    }
+    count += int64_t(nu.pntsu) * (nu.bezt ? 1 : nu.pntsv);
+  }
+  if (count != indices.size() || count == 0) {
+    return nullptr;
+  }
+  Array<UndoControl<T>> packed(count);
+  int64_t offset = 0;
+  for (Nurb &nu : edit.nurbs) {
+    T *points = controls<T>(nu);
+    for (const int i : IndexRange(nu.pntsu * (nu.bezt ? 1 : nu.pntsv))) {
+      const CVKeyIndex *index = indices.lookup_default(points + i, nullptr);
+      if (!index || !index->orig_cv || MEM_allocN_len(index->orig_cv) != sizeof(T)) {
+        return nullptr;
+      }
+      UndoControl<T> &item = packed[offset++];
+      item.index = *index;
+      item.index.orig_cv = nullptr;
+      memcpy(&item.original, index->orig_cv, sizeof(T));
+    }
+  }
+  return MEM_new<Array<UndoControl<T>>>(__func__, std::move(packed));
+}
+
+template<typename T>
+static void restore_controls(EditNurb &edit, const Array<UndoControl<T>> &packed)
+{
+  /* Live records are individually owned, since subsequent editing can remove
+   * arbitrary points. Reuse their allocations if the type and count agree.
+   * No old pointer keys are carried across the restore. */
+  Vector<CVKeyIndex *> reusable;
+  if (edit.keyindex && edit.keyindex->size() == packed.size()) {
+    reusable.reserve(packed.size());
+    for (CVKeyIndex *index : edit.keyindex->values()) {
+      if (!index || !index->orig_cv || MEM_allocN_len(index->orig_cv) != sizeof(T)) {
+        reusable.clear();
+        break;
+      }
+      reusable.append(index);
+    }
+  }
+  if (reusable.is_empty()) {
+    BKE_curve_editNurb_keyIndex_free(&edit.keyindex);
+    edit.keyindex = MEM_new<CVKeyIndexMap>(__func__);
+    edit.keyindex->reserve(packed.size());
+  }
+  else {
+    edit.keyindex->clear_and_keep_capacity();
+  }
+  int64_t offset = 0;
+  for (Nurb &nu : edit.nurbs) {
+    T *points = controls<T>(nu);
+    for (const int i : IndexRange(nu.pntsu * (nu.bezt ? 1 : nu.pntsv))) {
+      const UndoControl<T> &item = packed[offset];
+      CVKeyIndex *index;
+      void *original;
+      if (reusable.is_empty()) {
+        index = MEM_new_uninitialized<CVKeyIndex>(__func__);
+        original = MEM_new_uninitialized<T>(__func__);
+      }
+      else {
+        index = reusable[offset];
+        original = index->orig_cv;
+      }
+      *index = item.index;
+      index->orig_cv = original;
+      memcpy(original, &item.original, sizeof(T));
+      edit.keyindex->add_new(points + i, index);
+      ++offset;
+    }
+  }
+  BLI_assert(offset == packed.size());
+}
+
 struct UndoCurve {
   ListBaseT<Nurb> nubase;
   bke::nurbs::EditSnapshot *nurbs_snapshot;
   int actvert;
   CVKeyIndexMap *undoIndex;
+  Array<UndoControl<BezTriple>> *bezier_indices;
+  Array<UndoControl<BPoint>> *point_indices;
 
   /* Historical note: Once upon a time, this code also made a backup of F-Curves, in an attempt to
    * enable undo of animation changes. This was very limited, as it only backed up the animation
@@ -139,11 +243,18 @@ static void undocurve_to_editcurve(Main *bmain, UndoCurve *ucu, Curve *cu, short
   for (Nurb &nu : *undobase) {
     Nurb *newnu = BKE_nurb_duplicate(&nu);
 
-    if (editnurb->keyindex) {
+    if (editnurb->keyindex && !ucu->bezier_indices && !ucu->point_indices) {
       ED_curve_keyindex_update_nurb(editnurb, &nu, newnu);
     }
 
     BLI_addtail(editbase, newnu);
+  }
+
+  if (ucu->bezier_indices) {
+    restore_controls(*editnurb, *ucu->bezier_indices);
+  }
+  else if (ucu->point_indices) {
+    restore_controls(*editnurb, *ucu->point_indices);
   }
 
   cu->actvert = ucu->actvert;
@@ -170,8 +281,18 @@ static void undocurve_from_editcurve(UndoCurve *ucu, Curve *cu, const short shap
   // ucu->undo_size = 0;
 
   if (editnurb->keyindex) {
-    ucu->undoIndex = ED_curve_keyindex_hash_duplicate(editnurb->keyindex);
-    tmpEditnurb.keyindex = ucu->undoIndex;
+    if (!editnurb->nurbs.is_empty() && !ucu->nurbs_snapshot) {
+      if (static_cast<Nurb *>(editnurb->nurbs.first)->bezt) {
+        ucu->bezier_indices = pack_controls<BezTriple>(*editnurb);
+      }
+      else {
+        ucu->point_indices = pack_controls<BPoint>(*editnurb);
+      }
+    }
+    if (!ucu->bezier_indices && !ucu->point_indices) {
+      ucu->undoIndex = ED_curve_keyindex_hash_duplicate(editnurb->keyindex);
+      tmpEditnurb.keyindex = ucu->undoIndex;
+    }
   }
 
   if (ad) {
@@ -204,6 +325,8 @@ static void undocurve_from_editcurve(UndoCurve *ucu, Curve *cu, const short shap
 static void undocurve_free_data(UndoCurve *uc)
 {
   MEM_SAFE_DELETE(uc->nurbs_snapshot);
+  MEM_SAFE_DELETE(uc->bezier_indices);
+  MEM_SAFE_DELETE(uc->point_indices);
   BKE_nurbList_free(&uc->nubase);
 
   BKE_curve_editNurb_keyIndex_free(&uc->undoIndex);

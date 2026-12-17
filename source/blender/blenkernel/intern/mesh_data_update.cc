@@ -297,7 +297,7 @@ static Mesh *budget_solid_mesh(const Mesh &input,
   if (!source->display_samples) {
     return nullptr;
   }
-  auto result = solid_host::display_mesh(*source, 64, nullptr, analytic);
+  auto result = solid_host::budget_display_mesh(input, *source);
   if (!result) {
     return nullptr;
   }
@@ -307,6 +307,25 @@ static Mesh *budget_solid_mesh(const Mesh &input,
     solid_host::set_display_shading(*result, false, nullptr, analytic);
   }
   if (edit_cage) {
+    /* Keep the edit cage lazy when no appearance data needs transferring.
+     * BMesh conversion only creates material_index for nonzero slots. Check the
+     * live faces, since the edit cage can differ from the original mesh. */
+    if (edit_cage->runtime->wrapper_type == ME_WRAPPER_TYPE_BMESH &&
+        edit_cage->runtime->edit_mesh->bm == bm && !CustomData_has_layer(&bm->ldata, CD_PROP_FLOAT2))
+    {
+      BMIter iter;
+      BMFace *face;
+      bool material_indices = false;
+      BM_ITER_MESH (face, &iter, edit_cage->runtime->edit_mesh->bm, BM_FACES_OF_MESH) {
+        if (face->mat_nr != 0) {
+          material_indices = true;
+          break;
+        }
+      }
+      if (!material_indices) {
+        return result.release();
+      }
+    }
     BKE_mesh_wrapper_ensure_mdata(edit_cage);
   }
   const Mesh &appearance = edit_cage ? *edit_cage : input;

@@ -1165,6 +1165,16 @@ detail::ScopedSourceValidation::ScopedSourceValidation(const Model &source, std:
   }
 }
 
+detail::ScopedSourceValidation::ScopedSourceValidation(
+    const Model &source, std::vector<double> &bounds, std::string *error)
+    : previous_(validated_query_source),
+      source_(validate_source_spline_bounds(source, bounds, error) ? &source : nullptr)
+{
+  if (source_) {
+    validated_query_source = source_;
+  }
+}
+
 detail::ScopedSourceValidation::ScopedSourceValidation(const ValidatedModel &source)
     : previous_(validated_query_source), source_(&source.model())
 {
@@ -1945,11 +1955,24 @@ std::optional<PreparedExtrusion::Preview> PreparedExtrusion::preview(
   {
     auto updated = std::make_shared<DisplayMesh>(*display_cache_);
     const IdIndex<Vertex> vertices(model->vertices);
-    const Vec3 delta = profile_.normal * (distance - sampled_distance_);
     for (const int point : cap_points_) {
-      const Id id = updated->vertex_source[point];
-      updated->positions[point] = id ? vertices.at(id)->position :
-                                       updated->positions[point] + delta;
+      updated->positions[point] = vertices.at(updated->vertex_source[point])->position;
+    }
+    /* The direction of the sweep is unchanged, but the rounded cross product
+     * depends on its length. Match a fresh evaluation of every new wall. */
+    if (analytic) {
+      const IdIndex<Face> faces(model->faces);
+      const IdIndex<Surface> surfaces(model->surfaces);
+      for (size_t i = 0; i < updated->face_patch.size(); ++i) {
+        const Id id = updated->face_patch[i];
+        if (id >= profile_.model.next_id && id != result->selection.active) {
+          const Face &wall = *faces.at(id);
+          const Surface &plane = *surfaces.at(wall.surface);
+          const Vec3 n = cross(plane.u, plane.v);
+          const Vec3 normal = (n / length(n)) * wall.orientation;
+          std::ranges::fill(updated->corner_normals[i], normal);
+        }
+      }
     }
     samples = std::move(updated);
   }
@@ -1970,9 +1993,19 @@ std::optional<PreparedExtrusion::Preview> PreparedExtrusion::preview(
         if (std::ranges::find(found + 1, samples->face_patch.end(), *found) ==
             samples->face_patch.end())
         {
-          cap_points_ = samples->polygons[index];
-          sampled_distance_ = distance;
-          display_cache_ = samples;
+          /* Curved rims have samples between native vertices. Their mapped
+           * positions and wall normals must be evaluated at the new sweep. */
+          const auto &points = samples->polygons[index];
+          const Index input(profile_.model);
+          if (std::ranges::all_of(cap.outer, [&](const Coedge &use) {
+                return input.curves.at(input.edges.at(use.edge)->curve)->kind == CurveKind::Line;
+              }) &&
+              std::ranges::all_of(points, [&](int i) { return samples->vertex_source[i] != 0; }))
+          {
+            cap_points_ = points;
+            sampled_distance_ = distance;
+            display_cache_ = samples;
+          }
         }
       }
     }
@@ -2231,9 +2264,23 @@ std::optional<EditResult> transform_selected(const Model &model,
 
 Selection normalize_selection(const Model &model, Selection selection)
 {
-  /* Selection only references topology, never curve or surface support IDs. */
-  const Index index(model, false);
+  /* Only one domain is authoritative. The remaining IDs will be rebuilt below. */
   selection.mode = selection.mode & 4 ? 4 : selection.mode & 2 ? 2 : 1;
+  if (selection.mode != 1) {
+    selection.vertices.clear();
+  }
+  if (selection.mode != 2) {
+    selection.edges.clear();
+  }
+  if (selection.mode != 4) {
+    selection.faces.clear();
+  }
+  if (!selection.active && selection.vertices.empty() && selection.edges.empty() &&
+      selection.faces.empty())
+  {
+    return selection;
+  }
+  const Index index(model, false);
   auto clean = [](auto &ids, const auto &valid) {
     std::erase_if(ids, [&](Id id) { return !valid.contains(id); });
     std::sort(ids.begin(), ids.end());
@@ -2242,58 +2289,81 @@ Selection normalize_selection(const Model &model, Selection selection)
   clean(selection.vertices, index.vertices);
   clean(selection.edges, index.edges);
   clean(selection.faces, index.faces);
-  if (selection.mode == 4) {
-    std::unordered_set<Id> groups;
-    std::unordered_set<Id> faces(selection.faces.begin(), selection.faces.end());
-    for (Id id : selection.faces) {
-      const Face &f = *index.faces.at(id);
-      groups.insert(f.group ? f.group : f.id);
-    }
-    for (const Face &f : model.faces)
-      if (groups.contains(f.group ? f.group : f.id) &&
-          faces.insert(f.id).second)
-        selection.faces.push_back(f.id);
+  /* Normalization expands IDs in loop traversal order. Use one byte per ID
+   * for compact sources, retaining independent domain bits even when a group
+   * aliases a face. A deleted or imported sparse ID must not size the array. */
+  enum Domain : uint8_t { VertexBit = 1, EdgeBit = 2, FaceBit = 4, GroupBit = 8 };
+  const size_t count = model.vertices.size() + model.edges.size() + model.faces.size();
+  std::vector<uint8_t> flags(model.next_id / 8 < count ? size_t(model.next_id) : 0, 0);
+  std::unordered_map<Id, uint8_t> sparse;
+  if (flags.size() < count &&
+      selection.faces.size() + selection.edges.size() + selection.vertices.size() > count / 16)
+  {
+    sparse.reserve(count);
   }
-  std::unordered_set<Id> vertices(selection.vertices.begin(), selection.vertices.end());
-  std::unordered_set<Id> edges(selection.edges.begin(), selection.edges.end());
-  auto add = [](auto &ids, auto &set, Id id) {
-    if (id && set.insert(id).second)
-      ids.push_back(id);
+  const auto mark = [&](const Id id, const Domain bit) {
+    uint8_t &value = id < flags.size() ? flags[id] : sparse[id];
+    const bool fresh = !(value & bit);
+    value |= bit;
+    return fresh;
+  };
+  const auto has = [&](const Id id, const Domain bit) -> bool {
+    if (id < flags.size()) {
+      return flags[id] & bit;
+    }
+    const auto found = sparse.find(id);
+    return found != sparse.end() && (found->second & bit);
   };
   if (selection.mode == 4) {
-    selection.edges.clear();
-    edges.clear();
+    for (const Id id : selection.faces) {
+      const Face &face = *index.faces.at(id);
+      mark(id, FaceBit);
+      mark(face.group ? face.group : face.id, GroupBit);
+    }
+    for (const Face &face : model.faces) {
+      if (has(face.group ? face.group : face.id, GroupBit) && mark(face.id, FaceBit)) {
+        selection.faces.push_back(face.id);
+      }
+    }
+  }
+  for (const Id id : selection.vertices) {
+    mark(id, VertexBit);
+  }
+  for (const Id id : selection.edges) {
+    mark(id, EdgeBit);
+  }
+  const auto add = [&](auto &ids, const Domain bit, const Id id) {
+    if (id && mark(id, bit)) {
+      ids.push_back(id);
+    }
+  };
+  if (selection.mode == 4) {
     for (Id id : selection.faces) {
       for (const auto *loop : loops(*index.faces.at(id))) {
         for (const Coedge &use : *loop) {
           if (index.edges.contains(use.edge))
-            add(selection.edges, edges, use.edge);
+            add(selection.edges, EdgeBit, use.edge);
         }
       }
     }
   }
   if (selection.mode == 2 || selection.mode == 4) {
-    selection.vertices.clear();
-    vertices.clear();
     for (Id id : selection.edges)
       for (Id v : index.edges.at(id)->vertices)
-        add(selection.vertices, vertices, v);
+        add(selection.vertices, VertexBit, v);
   }
   else {
-    selection.edges.clear();
-    edges.clear();
     for (const Edge &e : model.edges) {
-      if (vertices.contains(e.vertices[0]) && vertices.contains(e.vertices[1]))
-        add(selection.edges, edges, e.id);
+      if (has(e.vertices[0], VertexBit) && has(e.vertices[1], VertexBit))
+        add(selection.edges, EdgeBit, e.id);
     }
   }
   if (selection.mode != 4) {
-    selection.faces.clear();
     for (const Face &f : model.faces) {
       bool all = !f.outer.empty();
       for (const auto *loop : loops(f))
         for (const auto &use : *loop)
-          all &= edges.contains(use.edge);
+          all &= has(use.edge, EdgeBit);
       if (all)
         selection.faces.push_back(f.id);
     }

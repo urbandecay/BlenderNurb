@@ -776,8 +776,9 @@ void postTrans(bContext *C, TransInfo *t)
   /* #postTrans can be called when nothing is selected, so data is nullptr already. */
   if (t->data_len_all != 0) {
     FOREACH_TRANS_DATA_CONTAINER (t, tc) {
-      /* Free data malloced per trans-data. */
-      if (ELEM(t->obedit_type, OB_CURVES_LEGACY, OB_SURF) || (t->spacetype == SPACE_GRAPH)) {
+      /* Graph Editor handle flags are allocated per trans-data. Legacy curve data owns these in
+       * the container instead. */
+      if (t->data_type == &TransConvertType_Graph) {
         TransData *td = tc->data;
         for (int a = 0; a < tc->data_len; a++, td++) {
           if (td->flag & TD_BEZTRIPLE) {

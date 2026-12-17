@@ -1905,9 +1905,9 @@ static void ed_curve_delete_selected(Object *obedit, View3D *v3d)
   Curve *cu = id_cast<Curve *>(obedit->data);
   EditNurb *editnurb = cu->editnurb;
   ListBaseT<Nurb> *nubase = &editnurb->nurbs;
-  BezTriple *bezt, *bezt1;
-  BPoint *bp, *bp1;
-  int a, type, nuindex = 0;
+  BezTriple *bezt;
+  BPoint *bp;
+  int a, nuindex = 0;
 
   /* first loop, can we remove entire pieces? */
   for (Nurb &nu : nubase->items_mutable()) {
@@ -1979,53 +1979,63 @@ static void ed_curve_delete_selected(Object *obedit, View3D *v3d)
   }
   /* 2nd loop, delete small pieces: just for curves */
   for (Nurb &nu : nubase->items_mutable()) {
-    type = 0;
     if (nu.type == CU_BEZIER) {
-      bezt = nu.bezt;
+      int selected_count = 0;
       for (a = 0; a < nu.pntsu; a++) {
-        if (BEZT_ISSEL_ANY_HIDDENHANDLES(v3d, bezt)) {
-          memmove(bezt, bezt + 1, (nu.pntsu - a - 1) * sizeof(BezTriple));
-          keyIndex_delBezt(editnurb, bezt);
-          keyIndex_updateBezt(editnurb, bezt + 1, bezt, nu.pntsu - a - 1);
-          nu.pntsu--;
-          a--;
-          type = 1;
-        }
-        else {
-          bezt++;
-        }
+        selected_count += BEZT_ISSEL_ANY_HIDDENHANDLES(v3d, &nu.bezt[a]);
       }
-      if (type) {
-        bezt1 = MEM_new_array_uninitialized<BezTriple>((nu.pntsu), "delNurb");
-        memcpy(bezt1, nu.bezt, (nu.pntsu) * sizeof(BezTriple));
-        keyIndex_updateBezt(editnurb, nu.bezt, bezt1, nu.pntsu);
-        MEM_delete(nu.bezt);
-        nu.bezt = bezt1;
+      if (selected_count != 0) {
+        const int points_len_src = nu.pntsu;
+        const int points_len_dst = points_len_src - selected_count;
+        BezTriple *bezt_src = nu.bezt;
+        BezTriple *bezt_dst = MEM_new_array_uninitialized<BezTriple>(points_len_dst, "delNurb");
+        int i_dst = 0;
+
+        for (int i_src = 0; i_src < points_len_src; i_src++) {
+          BezTriple *bezt = &bezt_src[i_src];
+          if (BEZT_ISSEL_ANY_HIDDENHANDLES(v3d, bezt)) {
+            keyIndex_delBezt(editnurb, bezt);
+          }
+          else {
+            bezt_dst[i_dst] = *bezt;
+            keyIndex_updateBezt(editnurb, bezt, &bezt_dst[i_dst], 1);
+            i_dst++;
+          }
+        }
+        BLI_assert(i_dst == points_len_dst);
+        nu.pntsu = points_len_dst;
+        nu.bezt = bezt_dst;
+        MEM_delete(bezt_src);
         BKE_nurb_handles_calc(&nu);
       }
     }
     else if (nu.pntsv == 1) {
-      bp = nu.bp;
-
+      int selected_count = 0;
       for (a = 0; a < nu.pntsu; a++) {
-        if (bp->f1 & SELECT) {
-          memmove(bp, bp + 1, (nu.pntsu - a - 1) * sizeof(BPoint));
-          keyIndex_delBP(editnurb, bp);
-          keyIndex_updateBP(editnurb, bp + 1, bp, nu.pntsu - a - 1);
-          nu.pntsu--;
-          a--;
-          type = 1;
-        }
-        else {
-          bp++;
-        }
+        selected_count += (nu.bp[a].f1 & SELECT) != 0;
       }
-      if (type) {
-        bp1 = MEM_new_array_uninitialized<BPoint>(nu.pntsu, "delNurb2");
-        memcpy(bp1, nu.bp, (nu.pntsu) * sizeof(BPoint));
-        keyIndex_updateBP(editnurb, nu.bp, bp1, nu.pntsu);
-        MEM_delete(nu.bp);
-        nu.bp = bp1;
+      if (selected_count != 0) {
+        const int points_len_src = nu.pntsu;
+        const int points_len_dst = points_len_src - selected_count;
+        BPoint *bp_src = nu.bp;
+        BPoint *bp_dst = MEM_new_array_uninitialized<BPoint>(points_len_dst, "delNurb2");
+        int i_dst = 0;
+
+        for (int i_src = 0; i_src < points_len_src; i_src++) {
+          BPoint *bp = &bp_src[i_src];
+          if (bp->f1 & SELECT) {
+            keyIndex_delBP(editnurb, bp);
+          }
+          else {
+            bp_dst[i_dst] = *bp;
+            keyIndex_updateBP(editnurb, bp, &bp_dst[i_dst], 1);
+            i_dst++;
+          }
+        }
+        BLI_assert(i_dst == points_len_dst);
+        nu.pntsu = points_len_dst;
+        nu.bp = bp_dst;
+        MEM_delete(bp_src);
 
 /* Never allow the order to exceed the number of points
  * NOTE: this is ok but changes unselected nurbs, disable for now. */
@@ -7590,10 +7600,12 @@ static wmOperatorStatus match_texture_space_exec(bContext *C, wmOperator * /*op*
   copy_v3_v3(curve->texspace_location, texspace_location);
   copy_v3_v3(curve->texspace_size, texspace_size);
 
-  curve->texspace_flag &= ~CU_TEXSPACE_FLAG_AUTO;
+  /* These are now explicit bounds. An evaluated copy retaining the previous automatic
+   * bounds would otherwise write them back during the geometry update. */
+  curve->texspace_flag &= ~(CU_TEXSPACE_FLAG_AUTO | CU_TEXSPACE_FLAG_AUTO_EVALUATED);
 
   WM_event_add_notifier(C, NC_GEOM | ND_DATA, curve);
-  DEG_id_tag_update(&curve->id, ID_RECALC_GEOMETRY);
+  DEG_id_tag_update(&curve->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
 
   return OPERATOR_FINISHED;
 }

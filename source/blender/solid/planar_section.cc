@@ -523,6 +523,79 @@ void recover_saved_conic_rim_corners(const Model &source,
   for (const auto &hole : flat.holes) recover(hole);
 }
 }
+/** An uncertain interval can border a rounded saved trim. If its two native
+ * endpoints are exactly on both planes, and the opposite outline stays on the
+ * far side of one endpoint, its open interval cannot yield a finite cut. */
+static bool interval_outside_opposite(const Model &source,
+                                      const Surface &support,
+                                      const Surface &plane,
+                                      const Face &opposite,
+                                      const IntersectionEvent &a,
+                                      const IntersectionEvent &b,
+                                      const BoundaryPlaneOptions &options,
+                                      size_t &visits)
+{
+  if (!a.vertex || !b.vertex || a.vertex == b.vertex || opposite.outer.empty() ||
+      surface(source, opposite.surface) != &plane)
+  {
+    return false;
+  }
+  for (const auto *event : {&a, &b}) {
+    const Curve point{0, CurveKind::Line, event->position};
+    if (event->position != vertex(source, event->vertex)->position ||
+        detail::exact::line_plane_sign(support, point, 0) != 0 ||
+        detail::exact::line_plane_sign(plane, point, 0) != 0)
+    {
+      return false;
+    }
+  }
+  const IdIndex<Edge> edges(source.edges);
+  const IdIndex<Curve> curves(source.curves);
+  for (const auto *end : {&a, &b}) {
+    const auto &other = end == &a ? b : a;
+    for (int axis = 0; axis < 3; ++axis) {
+      const double anchor = end->position[axis];
+      if (other.position[axis] == anchor) {
+        continue;
+      }
+      const int direction = other.position[axis] > anchor ? 1 : -1;
+      bool attached = false;
+      const bool clear = std::ranges::all_of(opposite.outer, [&](const Coedge &use) {
+        if (visits >= options.max_junction_visits) {
+          return false;
+        }
+        ++visits;
+        const Edge &e = *edges.at(use.edge);
+        attached |= e.vertices[0] == end->vertex || e.vertices[1] == end->vertex;
+        const auto outside = [&](const Curve &c, const bool uv) {
+          const auto test = [&](Vec3 origin, Vec3 delta, double t) {
+            const auto sign = uv ?
+                detail::exact::product_sum_sign({{plane.origin[axis]}, {-anchor},
+                    {plane.u[axis], origin.x}, {plane.v[axis], origin.y},
+                    {plane.u[axis], delta.x, t}, {plane.v[axis], delta.y, t}}) :
+                detail::exact::product_sum_sign({{origin[axis]}, {delta[axis], t}, {-anchor}});
+            return sign && *sign != direction;
+          };
+          if (c.kind == CurveKind::Line) {
+            return test(c.origin, c.u, e.start) && test(c.origin, c.u, e.end);
+          }
+          if (!c.spline || c.spline->poles.size() > options.max_junction_visits - visits) {
+            return false;
+          }
+          visits += c.spline->poles.size();
+          return std::ranges::all_of(c.spline->poles, [&](Vec3 p) { return test(p, {}, 0); });
+        };
+        return outside(*curves.at(e.curve), false) &&
+               (!use.parameter_curve || outside(*use.parameter_curve, true));
+      });
+      if (clear && attached) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 PlanarFaceSection section_planar_face(const Model &source, Id face_id, const Surface &plane,
                                       BoundaryPlaneOptions options, size_t max_segments, Id opposing_face)
 {
@@ -883,8 +956,17 @@ PlanarFaceSection section_planar_face(const Model &source, Id face_id, const Sur
     }
     for (size_t i = 1, query = 0; i < ordered.size(); ++i) {
       const auto state = source_edges[i] ? PointClassification::Inside : (*states)[query++];
-      if (state == PointClassification::Boundary || state == PointClassification::Uncertain)
-        throw Failure{BoundaryPlaneStatus::Unresolved,"Planar section interval could not be located in source material"};
+      if (state == PointClassification::Boundary || state == PointClassification::Uncertain) {
+        if (opposite && interval_outside_opposite(source, support, plane, *opposite,
+                                                  result.events[ordered[i - 1].event - 1],
+                                                  result.events[ordered[i].event - 1],
+                                                  options, result.junction_visits))
+        {
+          continue;
+        }
+        throw Failure{BoundaryPlaneStatus::Unresolved,
+                      "Planar section interval could not be located in source material"};
+      }
       if (state == PointClassification::Inside)
         result.segments.push_back({ordered[i-1].parameter,ordered[i].parameter,
                                    ordered[i-1].event,ordered[i].event,source_edges[i]});

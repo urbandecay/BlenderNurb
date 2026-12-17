@@ -4927,6 +4927,135 @@ bool shared_rims_cover_section(const std::array<FaceTrim, 2> &trims,
   return trim_has_only_isoline_borders(trims[0], rims, isoline, work);
 }
 
+/** The carrier of an isoline can overlap a border of the chart while the
+ * finite, previously split portions lie entirely outside the planar face.
+ * Check both the lifted UV interval and the stored spatial rim. A supporting
+ * plane may touch a rim only at a common native vertex. */
+bool split_isoline_rims_clear(const Model &source,
+                              const std::array<FaceTrim, 2> &trims,
+                              const Surface &support,
+                              const SplinePlaneIsoline &isoline,
+                              double tolerance,
+                              ClipWork &work)
+{
+  const auto &s = *support.spline;
+  if (s.u_degree != 1 || s.v_degree != 1 || s.u_count != 2 || s.v_count != 2) {
+    return false;
+  }
+  const int fixed = isoline.fixed_axis;
+  std::vector<const TrimBorder *> rims;
+  for (const TrimBorder &rim : trims[0].borders) {
+    work.visit();
+    if (!straight_spline(rim.map) || !straight_spline(rim.spatial) ||
+        rim.map.spline->poles[0][fixed] != isoline.root.parameter ||
+        rim.map.spline->poles[1][fixed] != isoline.root.parameter)
+    {
+      continue;
+    }
+    rims.push_back(&rim);
+  }
+  if (!trim_has_only_isoline_borders(trims[0], rims, isoline, work)) {
+    return false;
+  }
+  for (const TrimBorder *rim : rims) {
+    const Edge &edge = rim->edge;
+    const auto &p = rim->spatial.spline->poles;
+    const auto &uv = rim->map.spline->poles;
+    const auto visit = [&]() { work.visit(); };
+    const auto a = detail::exact_spline_chart_point(s, uv[0], visit);
+    const auto b = detail::exact_spline_chart_point(s, uv[1], visit);
+    if (!a || !b || edge.start != rim->map.spline->knots[1] ||
+        edge.end != rim->map.spline->knots[2] ||
+        edge.start != rim->spatial.spline->knots[1] ||
+        edge.end != rim->spatial.spline->knots[2])
+    {
+      return false;
+    }
+    const auto separates = [&](int axis) {
+      using namespace detail::exact;
+      if (p[0][axis] == p[1][axis]) {
+        return false;
+      }
+      const int dir = p[1][axis] > p[0][axis] ? 1 : -1;
+      for (const int end : {0, 1}) {
+        const int side = end ? dir : -dir;
+        double limit = p[end][axis];
+        // Bound the exact bilinear lift independently of the stored
+        // reparameterization. Positive weights keep it between its endpoints.
+        for (const auto *point : {&*a, &*b}) {
+          work.visit();
+          if ((*point)[3].back() <= 0) {
+            return false;
+          }
+          const auto value = rounded_ratio((*point)[axis], (*point)[3]);
+          if (!value || !std::isfinite(*value)) {
+            return false;
+          }
+          const double bound = std::nextafter(*value, side > 0 ? INFINITY : -INFINITY);
+          limit = side > 0 ? std::max(limit, bound) : std::min(limit, bound);
+        }
+        const Id id = edge.vertices[end];
+        const auto clear = [&](const TrimBorder &opposite) {
+          const Curve &curve = opposite.spatial;
+          const Edge &trim = opposite.edge;
+          const auto endpoint = [&](int i) {
+            return limit == p[end][axis] && trim.vertices[i] == id &&
+                   curve_interval_near_vertex(curve, end_parameter(trim, i), end_parameter(trim, i),
+                                              vertex(source, id)->position, tolerance / 16, work) &&
+                   curve_interval_near_vertex(rim->spatial, end_parameter(edge, end),
+                                              end_parameter(edge, end), vertex(source, id)->position,
+                                              tolerance / 16, work);
+          };
+          work.visit();
+          bool strict = false;
+          if (curve.kind == CurveKind::Line) {
+            for (int i : {0, 1}) {
+              const auto sign = product_sum_sign({{curve.origin[axis]},
+                                                  {curve.u[axis], end_parameter(trim, i)},
+                                                  {-limit}});
+              if (!sign || (*sign != side && (*sign || !endpoint(i)))) {
+                return false;
+              }
+              strict |= *sign != 0;
+            }
+            return strict;
+          }
+          if (!curve.spline) {
+            return false;
+          }
+          const auto &data = *curve.spline;
+          for (size_t i = 0; i < data.poles.size(); ++i) {
+            work.visit();
+            if (!(data.weights[i] > 0)) {
+              return false;
+            }
+            const double v = data.poles[i][axis];
+            if ((v - limit) * side > 0) {
+              strict = true;
+              continue;
+            }
+            if (v != limit || (i != 0 && i + 1 != data.poles.size()) ||
+                data.knots.front() != trim.start || data.knots.back() != trim.end ||
+                !endpoint(i ? 1 : 0))
+            {
+              return false;
+            }
+          }
+          return strict;
+        };
+        if (std::ranges::all_of(trims[1].borders, clear)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!separates(trims[1].projection->axis(0)) && !separates(trims[1].projection->axis(1))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** A ray from the finite spline rim can leave the planar face without crossing
  * its outline. Equality on the ray's start is allowed only at an existing
  * shared endpoint. Native endpoint positions can represent rounded parameters. */
@@ -7697,8 +7826,9 @@ detail::SplinePlaneFaceCuts clip_spline_sections(
       ClipWork proof{0, 0, allowance};
       bool clear = false;
       try {
-        clear = finite_isoline_rims_clear_planar_trim(
-            source, trims, *supports[0], *isoline, tolerance, proof);
+        clear = split_isoline_rims_clear(source, trims, *supports[0], *isoline, tolerance, proof) ||
+                finite_isoline_rims_clear_planar_trim(
+                    source, trims, *supports[0], *isoline, tolerance, proof);
       }
       catch (const std::runtime_error &) {
         // Keep ordinary clipping available when the optional proof runs out of work.
@@ -17337,6 +17467,41 @@ bool collect_spline_chart_interfaces(const Model &source,
     }
   }
   const auto &left = trims[0], &right = trims[1];
+  /* Closing adjacent fits can round the two UV endpoints differently. For
+   * larger discrepancies require an enclosure of the entire connecting box
+   * on the original support at the very same native vertex. This proof is
+   * unavailable across a pole, a shifted chart or a non-injective surface. */
+  const auto same_corner = [&](const Vec3 p, const Vec3 q, const Id id) {
+    bool equal_to_precision = true;
+    SurfaceDomain box;
+    for (int axis = 0; axis < 2; ++axis) {
+      const double scale = std::max(std::abs(whole.min[axis]), std::abs(whole.max[axis]));
+      const double unit = std::numeric_limits<double>::epsilon() * scale;
+      if (!(std::abs(p[axis] - q[axis]) <= std::max(unit, uv_tolerance / 16))) {
+        return false;
+      }
+      equal_to_precision &= std::abs(p[axis] - q[axis]) <= unit;
+      box.min[axis] = std::min(p[axis], q[axis]);
+      box.max[axis] = std::max(p[axis], q[axis]);
+    }
+    if (equal_to_precision) {
+      return true;
+    }
+    if (!regular || relation || !pole_rows.empty()) {
+      return false;
+    }
+    /* The interval evaluator requires positive width even on a domain edge. */
+    for (int axis = 0; axis < 2; ++axis) {
+      if (box.min[axis] == box.max[axis]) {
+        box.min[axis] = std::nextafter(box.min[axis], whole.min[axis]);
+        box.max[axis] = std::nextafter(box.max[axis], whole.max[axis]);
+      }
+    }
+    work.visit(spline.poles.size());
+    const Vertex *corner = vertex(source, id);
+    const auto bounds = bound_surface(spline, box);
+    return corner && bounds && bounds_near_vertex(*bounds, corner->position, tolerance / 16);
+  };
   std::set<Id> shared;
   for (const TrimBorder &x : left.borders) {
     for (const TrimBorder &y : right.borders) {
@@ -17373,12 +17538,9 @@ bool collect_spline_chart_interfaces(const Model &source,
             if (a.poles[i].z != b.poles[i].z) {
               return false;
             }
-            for (int axis = 0; axis < 2; ++axis) {
-              const double p = a.poles[i][axis], q = b.poles[i][axis];
-              const double scale = std::max(std::abs(whole.min[axis]), std::abs(whole.max[axis]));
-              if (std::abs(p - q) > std::numeric_limits<double>::epsilon() * scale) {
-                return false;
-              }
+            const Id id = vertex_at_trim_end(x.edge, i == 0 ? start : end);
+            if (!same_corner(a.poles[i], b.poles[i], id)) {
+              return false;
             }
           }
           return true;
@@ -17387,10 +17549,107 @@ bool collect_spline_chart_interfaces(const Model &source,
           return false;
         }
         shared.insert(x.edge.id);
+      }
+    }
+  }
+  /* A split may close the UV loops at different roundings of one seam vertex.
+   * In an injective chart, prove separation of the original spatial borders
+   * using strictly opposite half-spaces through that exact common endpoint. */
+  const auto consecutive = [&](const TrimBorder &x, const TrimBorder &y) {
+    if (!regular || shared.empty()) {
+      return false;
+    }
+    Id v = 0;
+    for (const Id id : x.edge.vertices) {
+      if (id == y.edge.vertices[0] || id == y.edge.vertices[1]) {
+        if (v) {
+          return false;
+        }
+        v = id;
+      }
+    }
+    if (!v) {
+      return false;
+    }
+    const auto at = [v](const TrimBorder &r) {
+      return r.edge.vertices[0] == v ? r.edge.start : r.edge.end;
+    };
+    const Vec3 p = evaluate(x.map, at(x)), q = evaluate(y.map, at(y));
+    if (!same_corner(p, q, v)) {
+      return false;
+    }
+    bool seam_vertex = false;
+    for (const TrimBorder &rim : left.borders) {
+      work.visit();
+      if (shared.contains(rim.edge.id) &&
+          (rim.edge.vertices[0] == v || rim.edge.vertices[1] == v))
+      {
+        seam_vertex = true;
+        break;
+      }
+    }
+    if (!seam_vertex) {
+      return false;
+    }
+    const bool common_line = x.spatial.kind == CurveKind::Line &&
+                             y.spatial.kind == CurveKind::Line && at(x) == at(y) &&
+                             x.spatial.origin == y.spatial.origin && x.spatial.u == y.spatial.u;
+    const Vec3 point = evaluate(x.spatial, at(x));
+    if (!common_line && (!exact_point(x.spatial, at(x), point, work) ||
+                         !exact_point(y.spatial, at(y), point, work)))
+    {
+      return false;
+    }
+    const auto side = [&](const TrimBorder &rim, int axis) {
+      const double t = at(rim);
+      const double other = t == rim.edge.start ? rim.edge.end : rim.edge.start;
+      if (rim.spatial.kind == CurveKind::Line) {
+        const double d = rim.spatial.u[axis];
+        return d == 0 || other == t ? 0 : ((d > 0) == (other > t) ? 1 : -1);
+      }
+      if (!rim.spatial.spline) {
+        return 0;
+      }
+      const auto &curve = *rim.spatial.spline;
+      const bool first = t == curve.knots.front() && t == curve.knots[curve.degree];
+      if (!first && !(t == curve.knots.back() && t == curve.knots[curve.poles.size()])) {
+        return 0;
+      }
+      int sign = 0;
+      for (size_t i = 1; i < curve.poles.size(); ++i) {
+        work.visit();
+        const double value = curve.poles[first ? i : curve.poles.size() - 1 - i][axis];
+        const int current = (value > point[axis]) - (value < point[axis]);
+        if (!current || (sign && sign != current)) {
+          return 0;
+        }
+        sign = current;
+      }
+      return sign;
+    };
+    for (const int axis : {0, 1, 2}) {
+      const int sign = side(x, axis);
+      if (sign && sign == -side(y, axis)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  /* Both outlines were independently checked for self-intersection. A common edge
+   * has already been tested against every other edge on each side, using its own
+   * closed UV endpoints. Comparing the clamped copy from the other side would mix
+   * two different roundings of the same endpoint. */
+  for (const TrimBorder &x : left.borders) {
+    if (shared.contains(x.edge.id)) {
+      continue;
+    }
+    for (const TrimBorder &y : right.borders) {
+      work.visit();
+      if (shared.contains(y.edge.id)) {
         continue;
       }
       if (!detail::affine_uv_border_separates(x.map, x.edge, y.map, y.edge, work.predicates) &&
-          !clear_borders(x, y))
+          !consecutive(x, y) && !clear_borders(x, y))
       {
         return false;
       }

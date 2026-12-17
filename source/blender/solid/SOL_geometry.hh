@@ -302,6 +302,8 @@ class ScopedSourceValidation {
  public:
   explicit ScopedSourceValidation(const Model &source, std::string *error = nullptr);
   explicit ScopedSourceValidation(const ValidatedModel &source);
+  /** Validate this exact model and capture spline trim bounds for its immutable snapshot. */
+  ScopedSourceValidation(const Model &source, std::vector<double> &bounds, std::string *error);
   /** Share the proof with a worker that only reads the same source during its lifetime. */
   ScopedSourceValidation(const Model &source, const ScopedSourceValidation &verified);
   ~ScopedSourceValidation();
@@ -355,6 +357,11 @@ class ValidatedModel {
   {
     return spline_bounds_ ? std::span<const double>(*spline_bounds_) : std::span<const double>{};
   }
+  /** Commit a checked spline edit directly into immutable storage. Retain the trim
+   * bounds produced while validating the result for the next edit. */
+  std::optional<ValidatedModel> transform_spline_components(Selection &selection,
+                                                             const Affine &matrix,
+                                                             std::string *error) const;
   bool matches(const std::shared_ptr<const Model> &model) const { return model == model_; }
 };
 
@@ -457,7 +464,8 @@ std::optional<DisplayMesh> append_budget_preview(const Model &source,
                                                  const DisplayMesh &samples,
                                                  int target,
                                                  int &reference,
-                                                 BudgetDisplayCache &cache);
+                                                 BudgetDisplayCache &cache,
+                                                 const DisplayMesh *full_display = nullptr);
 
 /** Single-pass sampling relative to the default display density. */
 std::optional<DisplayMesh> tessellate_detail(const ValidatedModel &model,

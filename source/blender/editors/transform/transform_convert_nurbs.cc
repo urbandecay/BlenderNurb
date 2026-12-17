@@ -19,6 +19,7 @@
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.h"
 #include "BLI_math_vector.hh"
+#include "BLI_set.hh"
 #include "BLI_string.h"
 #include "BLI_time.h"
 
@@ -82,6 +83,7 @@ struct NurbsTransformData {
   nurbs::OwnedMesh original_display_mesh;
   bool transform_preview_active = false;
   bool opened_manifold_exit = false;
+  bool axis_key_pressed = false;
 
   explicit NurbsTransformData(nurbs::ReadSnapshot source)
       : original(source), current(std::move(source))
@@ -89,7 +91,7 @@ struct NurbsTransformData {
   }
 };
 
-static void create_trans_nurbs(bContext *C, TransInfo *t)
+static bool create_nurbs_container(bContext *C, TransInfo *t, TransDataContainer &tc)
 {
   auto fail = [&](const char *message) {
     if (t->mode != TFM_DUMMY) {
@@ -98,28 +100,35 @@ static void create_trans_nurbs(bContext *C, TransInfo *t)
   };
   if (!ELEM(t->mode, TFM_TRANSLATION, TFM_ROTATION, TFM_RESIZE, TFM_VERT_SLIDE, TFM_DUMMY)) {
     fail("This native NURBS transform needs a geometry adapter");
-    return;
+    return false;
   }
-  if (t->data_container_len != 1) {
-    fail("Native NURBS transforms currently require a single edit object");
-    return;
+  if (t->data_container_len > 1 && t->mode == TFM_VERT_SLIDE) {
+    fail("Vertex slide requires one native NURBS edit object");
+    return false;
   }
   if (t->flag & T_PROP_EDIT_ALL) {
     fail("Native NURBS proportional editing requires a fit-point deformation rule");
-    return;
+    return false;
   }
-  TransDataContainer &tc = t->data_container[0];
+  if (!ELEM(tc.obedit->type, OB_CURVES_LEGACY, OB_SURF)) {
+    fail("The transform requires native NURBS edit objects");
+    return false;
+  }
   Curve &curve = *id_cast<Curve *>(tc.obedit->data);
   if (curve.editnurb == nullptr || curve.editnurb->nurbs_edit == nullptr) {
     fail("Native NURBS editable source is unavailable");
-    return;
+    return false;
   }
   auto source = curve.editnurb->nurbs_edit->read_snapshot();
   const auto index = nurbs::TopologyIndex::build(source.geometry());
   const bool control_edit = (curve.flag & CU_SHOW_NURBS_CONTROL_POINTS) &&
                             !source.selection().control_points.is_empty();
-  if (!index || (source.selection().vertices.is_empty() && !control_edit)) {
-    return;
+  if (!index) {
+    fail("Cannot index the native NURBS transform source");
+    return false;
+  }
+  if (source.selection().vertices.is_empty() && !control_edit) {
+    return true;
   }
   if (control_edit) {
     const auto cages = nurbs::curve_control_cages(source.geometry(), 1e-9);
@@ -132,13 +141,13 @@ static void create_trans_nurbs(bContext *C, TransInfo *t)
       }
       if (!visible) {
         fail("Select the arc's displayed control points before transforming");
-        return;
+        return false;
       }
     }
   }
   if (control_edit && t->mode == TFM_VERT_SLIDE) {
     fail("Control-point sliding requires a control-polygon constraint");
-    return;
+    return false;
   }
   bool invertible = true;
   const double3x3 inverse = t->mode == TFM_DUMMY ?
@@ -147,18 +156,18 @@ static void create_trans_nurbs(bContext *C, TransInfo *t)
                                              invertible);
   if (!invertible) {
     fail("Native NURBS transforms cannot invert this object's scale");
-    return;
+    return false;
   }
   for (const int64_t id : source.selection().vertices) {
     const auto *vertex = index->vertex(id);
     if (vertex == nullptr) {
       fail("Native NURBS selection references an unavailable vertex");
-      return;
+      return false;
     }
     for (const double value : vertex->position) {
       if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {
         fail("Native NURBS selection exceeds the viewport transform coordinate range");
-        return;
+        return false;
       }
     }
   }
@@ -179,7 +188,7 @@ static void create_trans_nurbs(bContext *C, TransInfo *t)
           for (const double value : Span<double>(&position.x, 3)) {
             if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {
               fail("NURBS control point exceeds the viewport transform coordinate range");
-              return;
+              return false;
             }
           }
           data->original_positions.add_new(i + 1, position);
@@ -232,7 +241,7 @@ static void create_trans_nurbs(bContext *C, TransInfo *t)
                                                 &error);
     if (!islands) {
       fail(error.c_str());
-      return;
+      return false;
     }
   }
   tc.data_len = data->vertices.size();
@@ -264,6 +273,30 @@ static void create_trans_nurbs(bContext *C, TransInfo *t)
     copy_m3_m3(td.mtx, tc.mat3);
     copy_m3_m3(td.smtx, tc.imat3);
     unit_m3(td.axismtx);
+  }
+  return true;
+}
+
+static void create_trans_nurbs(bContext *C, TransInfo *t)
+{
+  Set<const ID *> owners;
+  FOREACH_TRANS_DATA_CONTAINER (t, tc) {
+    const bool unique = owners.add(tc->obedit->data);
+    if (!unique || !create_nurbs_container(C, t, *tc)) {
+      if (!unique && t->mode != TFM_DUMMY) {
+        BKE_report(t->reports, RPT_ERROR, "Multiple transforms cannot write the same NURBS data");
+      }
+      /* Blender discards zero-length containers below the converter, so free
+       * any captured snapshots before returning an empty transform. */
+      for (TransDataContainer *item = t->data_container; item <= tc; item++) {
+        MEM_SAFE_DELETE(item->data);
+        item->data_len = 0;
+        if (item->custom.type.data) {
+          item->custom.type.free_cb(t, item, &item->custom.type);
+        }
+      }
+      return;
+    }
   }
 }
 
@@ -330,6 +363,15 @@ static bool restore_nurbs(TransInfo *t, TransDataContainer &tc, NurbsTransformDa
   return true;
 }
 
+static void restore_nurbs_group(TransInfo *t)
+{
+  FOREACH_TRANS_DATA_CONTAINER (t, tc) {
+    if (auto *data = static_cast<NurbsTransformData *>(tc->custom.type.data)) {
+      restore_nurbs(t, *tc, *data);
+    }
+  }
+}
+
 static void recalc_trans_nurbs(TransInfo *t)
 {
   FOREACH_TRANS_DATA_CONTAINER (t, tc) {
@@ -349,7 +391,7 @@ static void recalc_trans_nurbs(TransInfo *t)
                 message.c_str());
       BKE_report(t->reports, RPT_ERROR, message.c_str());
       t->state = TRANS_CANCEL;
-      restore_nurbs(t, *tc, data);
+      restore_nurbs_group(t);
     };
     if (!ELEM(t->mode, TFM_TRANSLATION, TFM_ROTATION, TFM_RESIZE, TFM_VERT_SLIDE)) {
       fail("This native NURBS transform needs a geometry adapter");
@@ -434,12 +476,16 @@ static void recalc_trans_nurbs(TransInfo *t)
     }
     else {
       auto pivot = nurbs::SelectionPivot::Median;
+      const bool shared_center = t->data_container_len > 1 &&
+                                 t->around != V3D_AROUND_LOCAL_ORIGINS;
       switch (t->around) {
         case V3D_AROUND_CENTER_BOUNDS:
           pivot = nurbs::SelectionPivot::Bounds;
           break;
         case V3D_AROUND_ACTIVE:
-          pivot = nurbs::SelectionPivot::Active;
+          if (!shared_center) {
+            pivot = nurbs::SelectionPivot::Active;
+          }
           break;
         case V3D_AROUND_LOCAL_ORIGINS:
           pivot = nurbs::SelectionPivot::Individual;
@@ -453,7 +499,7 @@ static void recalc_trans_nurbs(TransInfo *t)
       }
       /* Blender's bounding box is measured in world axes, including for rotated owners.
        * Its center, cursor and explicit override are existing float UI inputs. */
-      if ((t->flag & T_OVERRIDE_CENTER) ||
+      if (shared_center || (t->flag & T_OVERRIDE_CENTER) ||
           ELEM(t->around, V3D_AROUND_CURSOR, V3D_AROUND_CENTER_BOUNDS))
       {
         const double3 center = data.world_to_local *
@@ -665,6 +711,19 @@ void nurbs_transform_reset(TransInfo *t)
   }
 }
 
+bool nurbs_take_initial_extrude_constraint(TransInfo *t)
+{
+  auto &data = *static_cast<NurbsTransformData *>(t->data_container[0].custom.type.data);
+  if (data.axis_key_pressed) {
+    return false;
+  }
+  data.axis_key_pressed = true;
+  return data.op && data.op->opm &&
+         (STREQ(data.op->opm->type->idname, "CURVE_OT_extrude_move") ||
+          STREQ(data.op->opm->type->idname, "CURVE_OT_extrude_manifold")) &&
+         t->orient_curr == O_SET && t->orient[O_SET].type == V3D_ORIENT_NORMAL;
+}
+
 void nurbs_translation_init(TransInfo *t, wmOperator *op)
 {
   auto &data = *static_cast<NurbsTransformData *>(t->data_container[0].custom.type.data);
@@ -764,7 +823,17 @@ bool nurbs_translation_snap(TransInfo *t, double3 &r_world, std::string &r_error
     r_error = "Native NURBS move requires point snapping or a custom snap base without snap rotation";
     return false;
   }
-  const TransDataContainer &tc = t->data_container[0];
+  const TransDataContainer *active = &t->data_container[0];
+  if (t->data_container_len > 1) {
+    const Object *owner = CTX_data_edit_object(t->context);
+    FOREACH_TRANS_DATA_CONTAINER (t, tc) {
+      if (tc->obedit == owner) {
+        active = tc;
+        break;
+      }
+    }
+  }
+  const TransDataContainer &tc = *active;
   const auto &data = *static_cast<const NurbsTransformData *>(tc.custom.type.data);
   const double4x4 matrix(tc.obedit->object_to_world());
   double3 target(t->tsnap.snap_target);
@@ -774,33 +843,50 @@ bool nurbs_translation_snap(TransInfo *t, double3 &r_world, std::string &r_error
     target = *t->tsnap.object_context->ret.point_location;
   }
   double3 source(0);
+  const Span<TransDataContainer> containers(t->data_container, t->data_container_len);
+  const auto visit_centers = [&](const auto &fn) {
+    for (const TransDataContainer &owner : containers) {
+      const auto &item = *static_cast<const NurbsTransformData *>(owner.custom.type.data);
+      const double4x4 world(owner.obedit->object_to_world());
+      for (const int i : item.centers.index_range()) {
+        fn(owner, i, math::transform_point(world, item.centers[i]));
+      }
+    }
+  };
   auto median = [&]() {
     double3 center(0);
+    if (containers.size() > 1) {
+      visit_centers([&](const TransDataContainer &, int, const double3 &position) {
+        center += position / double(t->data_len_all);
+      });
+      return center;
+    }
     for (const double3 &position : data.centers) {
       center += position / double(data.centers.size());
     }
     return math::transform_point(matrix, center);
   };
   if (custom_source) {
-    source = data.custom_snap_source.value_or(double3(t->tsnap.snap_source));
+    const auto &input = *static_cast<const NurbsTransformData *>(
+        t->data_container[0].custom.type.data);
+    source = input.custom_snap_source.value_or(double3(t->tsnap.snap_source));
   }
   else if (t->tsnap.source_operation == SCE_SNAP_SOURCE_CLOSEST) {
     /* Follow Blender's chosen float picking proxy back to its double source representative.
      * If several sources share one proxy, prefer the closest authoritative point. */
     std::optional<double> distance;
-    for (const int i : data.centers.index_range()) {
-      float3 proxy(tc.data[i].center);
-      mul_m4_v3(tc.mat, proxy);
+    visit_centers([&](const TransDataContainer &owner, const int i, const double3 &position) {
+      float3 proxy(owner.data[i].center);
+      mul_m4_v3(owner.mat, proxy);
       if (proxy != float3(t->tsnap.snap_source)) {
-        continue;
+        return;
       }
-      const double3 position = math::transform_point(matrix, data.centers[i]);
       const double value = math::distance_squared(position, target);
       if (!distance || value < *distance) {
         source = position;
         distance = value;
       }
-    }
+    });
     if (!distance) {
       r_error = "NURBS snap base no longer identifies a selected source endpoint";
       return false;
@@ -835,11 +921,10 @@ bool nurbs_translation_snap(TransInfo *t, double3 &r_world, std::string &r_error
            t->around == V3D_AROUND_CENTER_BOUNDS)
   {
     double3 low = math::transform_point(matrix, data.centers[0]), high = low;
-    for (const double3 &position : data.centers) {
-      const double3 world = math::transform_point(matrix, position);
+    visit_centers([&](const TransDataContainer &, int, const double3 &world) {
       low = math::min(low, world);
       high = math::max(high, world);
-    }
+    });
     source = low * 0.5 + high * 0.5;
   }
   else {
@@ -855,14 +940,20 @@ bool nurbs_translation_snap(TransInfo *t, double3 &r_world, std::string &r_error
 
 void nurbs_translation_update(TransInfo *t, const double3 &space, const double3 &world)
 {
-  auto &data = *static_cast<NurbsTransformData *>(t->data_container[0].custom.type.data);
-  data.offset = world;
-  data.final_value = TranslationPrecision{space, world, float3x3(t->spacemtx)};
+  FOREACH_TRANS_DATA_CONTAINER (t, tc) {
+    auto &data = *static_cast<NurbsTransformData *>(tc->custom.type.data);
+    data.offset = world;
+    data.final_value = TranslationPrecision{space, world, float3x3(t->spacemtx)};
+  }
 }
 
 static void after_trans_nurbs(bContext * /*C*/, TransInfo *t)
 {
-  if (t->state == TRANS_CANCEL || t->mode == TFM_DUMMY) {
+  if (t->state == TRANS_CANCEL) {
+    restore_nurbs_group(t);
+    return;
+  }
+  if (t->mode == TFM_DUMMY) {
     return;
   }
   FOREACH_TRANS_DATA_CONTAINER (t, tc) {
@@ -878,7 +969,7 @@ static void after_trans_nurbs(bContext * /*C*/, TransInfo *t)
         BKE_reportf(
             t->reports, RPT_ERROR, "NURBS transform could not finalize: %s", error.c_str());
         t->state = TRANS_CANCEL;
-        restore_nurbs(t, *tc, data);
+        restore_nurbs_group(t);
         return;
       }
       data.current = curve.editnurb->nurbs_edit->read_snapshot();
@@ -903,7 +994,7 @@ static void after_trans_nurbs(bContext * /*C*/, TransInfo *t)
         NURBS_DEBUG_LOG("manifold confirm rejected: %s", error.c_str());
         BKE_reportf(t->reports, RPT_ERROR, "NURBS manifold extrusion: %s", error.c_str());
         t->state = TRANS_CANCEL;
-        restore_nurbs(t, *tc, data);
+        restore_nurbs_group(t);
         return;
       }
       data.current = curve.editnurb->nurbs_edit->read_snapshot();

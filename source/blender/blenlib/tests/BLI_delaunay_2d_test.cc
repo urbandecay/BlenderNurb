@@ -3667,6 +3667,43 @@ TEST(delaunay_d, LineHoleInSquare)
   lineholeinsquare_test<double>();
 }
 
+TEST(delaunay_d, BoundaryIdsMatchFullEvenOddOutput)
+{
+  /* Outer square, an inner hole and a segment crossing both boundaries. */
+  auto input = fill_input_from_string<double>(
+      "10 1 2\n0 0\n4 0\n4 4\n0 4\n1 1\n1 3\n3 3\n3 1\n-1 2\n5 2\n8 9\n0 1 2 3\n4 5 6 7\n");
+  input.need_ids = true;
+  const auto full = delaunay_2d_calc(input, CDT_INSIDE_WITH_HOLES);
+  const auto boundary = delaunay_2d_calc_with_boundary_ids(input);
+  EXPECT_FALSE(full.face_orig.is_empty());
+  EXPECT_TRUE(boundary.face_orig.is_empty());
+  EXPECT_EQ(full.face_edge_offset, boundary.face_edge_offset);
+  EXPECT_EQ(full.vert.as_span(), boundary.vert.as_span());
+  EXPECT_EQ(full.edge.as_span(), boundary.edge.as_span());
+  EXPECT_EQ(full.face.as_span(), boundary.face.as_span());
+  EXPECT_EQ(full.vert_orig.as_span(), boundary.vert_orig.as_span());
+  EXPECT_EQ(full.edge_orig.as_span(), boundary.edge_orig.as_span());
+
+  const auto surface = delaunay_2d_calc_for_surface(input);
+  EXPECT_EQ(surface.face_edge_offset, full.face_edge_offset);
+  EXPECT_EQ(surface.vert.as_span(), full.vert.as_span());
+  EXPECT_EQ(surface.vert_orig.as_span(), full.vert_orig.as_span());
+  EXPECT_EQ(surface.face.as_span(), full.face.as_span());
+  EXPECT_TRUE(surface.face_orig.is_empty());
+  ASSERT_EQ(surface.edge.size(), surface.edge_orig.size());
+  int index = 0;
+  for (const int i : full.edge.index_range()) {
+    if (!full.edge_orig[i].is_empty()) {
+      ASSERT_LT(index, surface.edge.size());
+      EXPECT_EQ(surface.edge[index], full.edge[i]);
+      EXPECT_EQ(surface.edge_orig[index], full.edge_orig[i]);
+      index++;
+    }
+  }
+  EXPECT_EQ(index, surface.edge.size());
+  EXPECT_LT(index, full.edge.size());
+}
+
 TEST(delaunay_d, NestedHoles)
 {
   nestedholes_test<double>();

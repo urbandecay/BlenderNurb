@@ -269,7 +269,8 @@ void depsgraph_tag_component(Depsgraph *graph,
                              IDNode *id_node,
                              NodeType component_type,
                              OperationCode operation_code,
-                             eUpdateSource update_source)
+                             eUpdateSource update_source,
+                             const bool point_selection_only = false)
 {
   ComponentNode *component_node = id_node->find_component(component_type);
   /* NOTE: Animation component might not be existing yet (which happens when adding new driver or
@@ -286,7 +287,13 @@ void depsgraph_tag_component(Depsgraph *graph,
     component_node->tag_update(graph, update_source);
   }
   else {
-    OperationNode *operation_node = component_node->find_operation(operation_code);
+    OperationNode *operation_node = point_selection_only ?
+                                        component_node->find_operation(operation_code,
+                                                                       "Curve Point Selection") :
+                                        nullptr;
+    if (!operation_node) {
+      operation_node = component_node->find_operation(operation_code);
+    }
     if (operation_node != nullptr) {
       operation_node->tag_update(graph, update_source);
     }
@@ -362,7 +369,8 @@ void graph_id_tag_update_single_flag(Main *bmain,
                                      ID *id,
                                      IDNode *id_node,
                                      IDRecalcFlag tag,
-                                     eUpdateSource update_source)
+                                     eUpdateSource update_source,
+                                     const bool point_selection_only = false)
 {
   if (tag == ID_RECALC_EDITORS) {
     if (graph != nullptr && graph->is_active) {
@@ -395,7 +403,8 @@ void graph_id_tag_update_single_flag(Main *bmain,
     id_node->tag_update(graph, update_source);
   }
   else {
-    depsgraph_tag_component(graph, id_node, component_type, operation_code, update_source);
+    depsgraph_tag_component(
+        graph, id_node, component_type, operation_code, update_source, point_selection_only);
   }
   /* TODO(sergey): Get rid of this once all areas are using proper data ID
    * for tagging. */
@@ -651,11 +660,18 @@ NodeType geometry_tag_to_component(const ID *id)
   return NodeType::UNDEFINED;
 }
 
-void id_tag_update(Main *bmain, ID *id, uint flags, eUpdateSource update_source)
+static void graph_id_tag_update_impl(
+    Main *, Depsgraph *, ID *, uint, eUpdateSource, bool);
+
+static void id_tag_update_impl(Main *bmain,
+                               ID *id,
+                               uint flags,
+                               eUpdateSource update_source,
+                               const bool point_selection_only)
 {
-  graph_id_tag_update(bmain, nullptr, id, flags, update_source);
+  graph_id_tag_update_impl(bmain, nullptr, id, flags, update_source, point_selection_only);
   for (deg::Depsgraph *depsgraph : deg::get_all_registered_graphs(bmain)) {
-    graph_id_tag_update(bmain, depsgraph, id, flags, update_source);
+    graph_id_tag_update_impl(bmain, depsgraph, id, flags, update_source, point_selection_only);
   }
 
   if (update_source & DEG_UPDATE_SOURCE_USER_EDIT) {
@@ -689,8 +705,23 @@ static void set_id_update_count(ID *id)
   }
 }
 
+void id_tag_update(Main *bmain, ID *id, uint flags, eUpdateSource update_source)
+{
+  id_tag_update_impl(bmain, id, flags, update_source, false);
+}
+
 void graph_id_tag_update(
     Main *bmain, Depsgraph *graph, ID *id, uint flags, eUpdateSource update_source)
+{
+  graph_id_tag_update_impl(bmain, graph, id, flags, update_source, false);
+}
+
+static void graph_id_tag_update_impl(Main *bmain,
+                                     Depsgraph *graph,
+                                     ID *id,
+                                     uint flags,
+                                     eUpdateSource update_source,
+                                     const bool point_selection_only)
 {
   const int debug_flags = (graph != nullptr) ?
                               DEG_debug_flags_get(
@@ -737,7 +768,8 @@ void graph_id_tag_update(
   uint current_flag = flags;
   while (current_flag != 0) {
     IDRecalcFlag tag = IDRecalcFlag(1 << bitscan_forward_clear_uint(&current_flag));
-    graph_id_tag_update_single_flag(bmain, graph, id, id_node, tag, update_source);
+    graph_id_tag_update_single_flag(
+        bmain, graph, id, id_node, tag, update_source, point_selection_only);
   }
   /* Special case for nested node tree data-blocks. */
   id_tag_update_ntree_special(bmain, graph, id, flags, update_source);
@@ -830,6 +862,12 @@ const char *DEG_update_tag_as_string(IDRecalcFlag flag)
 }
 
 /* Data-Based Tagging. */
+
+void DEG_curve_tag_point_selection(Main *bmain, ID *id)
+{
+  BLI_assert(GS(id->name) == ID_CU_LEGACY);
+  deg::id_tag_update_impl(bmain, id, ID_RECALC_SELECT, deg::DEG_UPDATE_SOURCE_USER_EDIT, true);
+}
 
 void DEG_id_tag_update(ID *id, uint flags)
 {

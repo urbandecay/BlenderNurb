@@ -10,7 +10,7 @@ namespace blender::solid {
 struct AffineSource {
   std::vector<uint8_t> original;
   std::vector<Affine> transforms;
-  // Runtime-only flat output of a complete edit. Only used to extend a matching
+  // Runtime-only full flat payload (excluding storage checksum). Only used to extend a matching
   // history. Consumers still independently replay and verify the reference.
   std::vector<uint8_t> last_output;
 };
@@ -20,6 +20,7 @@ constexpr size_t max_affine_source_bytes = 16 << 20;
 constexpr size_t max_affine_steps = 64;
 constexpr size_t max_affine_work = 1048576;
 std::vector<uint8_t> encode_flat_source(const Model &model);
+std::vector<uint8_t> affine_history_key(const Model &model, size_t expected_bytes = 0);
 std::optional<Model> transform_complete_geometry(const Model &model,const Affine &matrix,
                                                  std::string *error = nullptr);
 /** Derive an exactly reversible local frame for two spline bodies.

@@ -307,12 +307,23 @@ bool control_point_selection_validate(const NurbsGeometry &geometry,
                                       const SelectionState &selection,
                                       std::string *r_error)
 {
+  Map<int64_t, const NurbsCurveGeometry *> supports;
+  if (selection.control_points.size() > 1) {
+    for (const auto &curve : geometry.curves) {
+      supports.lookup_or_add(curve.id, &curve);
+    }
+  }
   for (const auto &point : selection.control_points) {
     const NurbsCurveGeometry *support = nullptr;
-    for (const auto &curve : geometry.curves) {
-      if (curve.id == point.curve_id) {
-        support = &curve;
-        break;
+    if (selection.control_points.size() > 1) {
+      support = supports.lookup_default(point.curve_id, nullptr);
+    }
+    else {
+      for (const auto &curve : geometry.curves) {
+        if (curve.id == point.curve_id) {
+          support = &curve;
+          break;
+        }
       }
     }
     if (!support || support->dimension != 3 || point.point_index < 0 ||
@@ -553,35 +564,36 @@ bool selection_validate(const SelectionState &selection,
   return true;
 }
 
-std::optional<SelectionState> selection_flush(const NurbsGeometry &geometry,
-                                              const SelectionState &selection,
-                                              const SelectionMode mode,
-                                              std::string *r_error)
+static bool valid_flush_mode(const SelectionMode mode, std::string *r_error)
 {
-  if (r_error != nullptr) {
+  if (r_error) {
     r_error->clear();
   }
   if (int(mode) == 0 || (int(mode) & ~7) != 0) {
-    if (r_error != nullptr) {
+    if (r_error) {
       *r_error = "Invalid NURBS component selection mode";
     }
-    return std::nullopt;
+    return false;
   }
-  const auto index = TopologyIndex::build(geometry, r_error);
-  if (!index || !control_point_selection_validate(geometry, selection, r_error) || !selection_validate(
-                    selection,
-                    [&](const ElementRef element) {
-                      switch (element.domain) {
-                        case ElementDomain::Vertex:
-                          return index->vertex(element.id) != nullptr;
-                        case ElementDomain::Edge:
-                          return index->edge(element.id) != nullptr;
-                        case ElementDomain::Face:
-                          return index->face(element.id) != nullptr;
-                      }
-                      return false;
-                    },
-                    r_error))
+  return true;
+}
+
+/* The topology and patch groups are immutable for a selection operation. The
+ * selection itself must still be validated on every pass, including the second
+ * flush after changing domains. */
+static std::optional<SelectionState> selection_flush_indexed(const NurbsGeometry &geometry,
+                                                              const SelectionState &selection,
+                                                              const SelectionMode mode,
+                                                              const TopologyIndex &index,
+                                                              const FacePatchGroups &face_groups,
+                                                              const EdgePatchGroups &edge_groups,
+                                                              std::string *r_error)
+{
+  if (!control_point_selection_validate(geometry, selection, r_error) ||
+      !selection_validate(
+          selection,
+          [&](const ElementRef element) { return element_exists(index, element); },
+          r_error))
   {
     return std::nullopt;
   }
@@ -608,16 +620,12 @@ std::optional<SelectionState> selection_flush(const NurbsGeometry &geometry,
         else {
           result.edges.remove(use.edge_id);
         }
-        set_edge(*index->edge(use.edge_id), select);
+        set_edge(*index.edge(use.edge_id), select);
       }
     }
   };
   const bool vertex_mode = flag_is_set(mode, SelectionMode::Vertex);
   const bool edge_mode = flag_is_set(mode, SelectionMode::Edge);
-  const auto face_groups = face_patch_groups(geometry, *index);
-  const auto edge_groups = vertex_mode || edge_mode ?
-                               edge_patch_groups(geometry, *index, face_groups) :
-                               EdgePatchGroups{};
   if (!vertex_mode && !edge_mode && !result.faces.is_empty()) {
     Set<int64_t> selected_groups;
     for (const int64_t id : result.faces) {
@@ -689,7 +697,7 @@ std::optional<SelectionState> selection_flush(const NurbsGeometry &geometry,
     }
     for (const auto item : edge_groups.representative.items()) {
       if (result.edges.contains(item.key)) {
-        set_edge(*index->edge(item.key), true);
+        set_edge(*index.edge(item.key), true);
       }
     }
   }
@@ -715,6 +723,24 @@ std::optional<SelectionState> selection_flush(const NurbsGeometry &geometry,
   }
   selection_history_prune(result);
   return result;
+}
+
+std::optional<SelectionState> selection_flush(const NurbsGeometry &geometry,
+                                              const SelectionState &selection,
+                                              const SelectionMode mode,
+                                              std::string *r_error)
+{
+  if (!valid_flush_mode(mode, r_error)) {
+    return std::nullopt;
+  }
+  const auto index = TopologyIndex::build(geometry, r_error);
+  if (!index) {
+    return std::nullopt;
+  }
+  const auto faces = face_patch_groups(geometry, *index);
+  const auto edges = mode == SelectionMode::Face ? EdgePatchGroups{} :
+                                                      edge_patch_groups(geometry, *index, faces);
+  return selection_flush_indexed(geometry, selection, mode, *index, faces, edges, r_error);
 }
 
 std::optional<Vector<double3>> element_centers(const NurbsGeometry &geometry,
@@ -793,7 +819,19 @@ std::optional<SelectionState> selection_change_mode(const NurbsGeometry &geometr
                                                     const SelectionMode mode,
                                                     std::string *r_error)
 {
-  auto normalized = selection_flush(geometry, selection, selection.mode, r_error);
+  if (!valid_flush_mode(selection.mode, r_error)) {
+    return std::nullopt;
+  }
+  const auto index = TopologyIndex::build(geometry, r_error);
+  if (!index) {
+    return std::nullopt;
+  }
+  const auto faces = face_patch_groups(geometry, *index);
+  const auto edges = selection.mode == SelectionMode::Face && mode == SelectionMode::Face ?
+                         EdgePatchGroups{} :
+                         edge_patch_groups(geometry, *index, faces);
+  auto normalized = selection_flush_indexed(
+      geometry, selection, selection.mode, *index, faces, edges, r_error);
   if (!normalized) {
     return std::nullopt;
   }
@@ -812,7 +850,10 @@ std::optional<SelectionState> selection_change_mode(const NurbsGeometry &geometr
   // Flush validates references before rebuilding lower domains. Preserve selected primary
   // history until afterward, but remove references to deliberately cleared lower domains.
   selection_history_prune(result);
-  auto changed = selection_flush(geometry, result, mode, r_error);
+  if (!valid_flush_mode(mode, r_error)) {
+    return std::nullopt;
+  }
+  auto changed = selection_flush_indexed(geometry, result, mode, *index, faces, edges, r_error);
   if (changed && !changed->active && !changed->history.is_empty()) {
     changed->active = changed->history.last();
   }
@@ -984,7 +1025,11 @@ std::optional<SelectionState> selection_apply(const NurbsGeometry &geometry,
     result.history.append(*active);
     result.active = active;
   }
-  auto normalized = selection_flush(geometry, result, selection.mode, r_error);
+  if (!valid_flush_mode(selection.mode, r_error)) {
+    return std::nullopt;
+  }
+  auto normalized = selection_flush_indexed(
+      geometry, result, selection.mode, *index, faces, edges, r_error);
   if (normalized && !normalized->active && !normalized->history.is_empty()) {
     normalized->active = normalized->history.last();
   }

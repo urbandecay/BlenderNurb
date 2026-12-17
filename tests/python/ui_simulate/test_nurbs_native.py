@@ -313,7 +313,12 @@ def separate_selection_workflow(cases=('VERT', 'EDGE', 'FACE', 'BOX', 'REGION', 
         space.region_3d.view_location = (0, 2, 0)
         space.region_3d.view_distance = 9
         if label == 'TAGGED':
-            yield e.e().y().text('2').ret()
+            with bpy.context.temp_override(window=window, area=area, region=region):
+                t.assertEqual(
+                    bpy.ops.curve.extrude_move(
+                        CURVE_OT_extrude={'use_native_topology': False},
+                        TRANSFORM_OT_translate={'value': (0, 2, 0)}),
+                    {'FINISHED'})
             t.assertFalse(window.view_layer.objects.active.data.is_native_nurbs)
         else:
             yield e.two()
@@ -622,8 +627,16 @@ def split_selection_workflow(cases=('VERT', 'EDGE', 'FACE', 'BOX', 'REGION')):
         space.region_3d.view_distance = 9
         if label == 'TAGGED':
             # Exercise Y directly after ordinary Add/E, before explicit component-mode entry.
-            yield e.e().y().text('2').ret()
+            with bpy.context.temp_override(window=window, area=area, region=region):
+                t.assertEqual(
+                    bpy.ops.curve.extrude_move(
+                        CURVE_OT_extrude={'use_native_topology': False},
+                        TRANSFORM_OT_translate={'value': (0, 2, 0)}),
+                    {'FINISHED'})
             t.assertFalse(window.view_layer.objects.active.data.is_native_nurbs)
+            yield e.tab()
+            save(label, 'before')
+            yield e.tab()
             yield e.y()
             t.assertTrue(window.view_layer.objects.active.data.is_native_nurbs)
             t.assertEqual(counts(), (2, 6, 1, 5, 0, 1))
@@ -636,6 +649,9 @@ def split_selection_workflow(cases=('VERT', 'EDGE', 'FACE', 'BOX', 'REGION')):
             yield e.g().z().text('0.5').ret()
             yield e.e().y().text('1').ret()
             t.assertEqual(counts()[5], 2)
+            yield e.tab()
+            save(label, 'after')
+            yield e.tab()
             print('NATIVE_SPLIT_TAGGED_UNDO_AND_CONTINUE_PASS')
             continue
 
@@ -885,6 +901,21 @@ def vertex_selection_and_lifecycle():
             finally:
                 evaluated.to_mesh_clear()
 
+    def display_signature():
+        window.view_layer.update()
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            mesh = evaluated.to_mesh()
+            try:
+                t.assertIsNotNone(mesh)
+                positions = [tuple(float(value) for value in vertex.co) for vertex in mesh.vertices]
+                vertices = tuple(sorted(positions))
+                faces = tuple(sorted(tuple(sorted(positions[index] for index in polygon.vertices))
+                                     for polygon in mesh.polygons))
+                return vertices, faces
+            finally:
+                evaluated.to_mesh_clear()
+
     t.assertEqual(counts(), (0, 4, 0, 4, 0, 1))
     initial_display_faces = display_faces()
     yield e.a()
@@ -991,7 +1022,8 @@ def vertex_selection_and_lifecycle():
     with bpy.context.temp_override(window=window):
         bpy.ops.screen.screenshot(filepath=str(output / "native-edit.png"))
 
-    # Native E is available; legacy factories must reject creating another source.
+    # Legacy spline creation is rejected, while a supported surface primitive is imported into
+    # this native source and the complete native edit state remains undoable.
     with bpy.context.temp_override(window=window, area=area, region=region):
         t.assertTrue(bpy.ops.curve.extrude.poll())
         try:
@@ -1000,18 +1032,76 @@ def vertex_selection_and_lifecycle():
             t.assertIn("legacy splines", str(error))
         else:
             t.fail("Legacy spline creation accepted a native source")
+        source_counts = counts()
+        source_mode = tuple(curve.nurbs_selection_mode)
+        source_display = display_signature()
+        source_object_count = len(window.scene.objects)
+        t.assertEqual(bpy.ops.ed.undo_push(message='Before native surface primitive import'),
+                      {'FINISHED'})
+    yield from ui.call_operator(e, 'Nurbs Surface')
+    obj = window.view_layer.objects.active
+    curve = obj.data
+    t.assertEqual(len(window.scene.objects), source_object_count)
+    t.assertTrue(curve.is_native_nurbs)
+    t.assertEqual(len(curve.splines), 0)
+    t.assertEqual(tuple(curve.nurbs_selection_mode), source_mode)
+    t.assertEqual(counts()[1::2], (8, 8, 2))
+    imported_display = display_signature()
+    t.assertGreater(len(imported_display[1]), len(source_display[1]))
+    yield e.ctrl.z()
+    obj = window.view_layer.objects.active
+    curve = obj.data
+    t.assertTrue(curve.is_native_nurbs)
+    t.assertEqual(len(curve.splines), 0)
+    t.assertEqual(tuple(curve.nurbs_selection_mode), source_mode)
+    t.assertEqual(counts(), source_counts)
+    t.assertEqual(display_signature(), source_display)
+    yield e.ctrl.shift.z()
+    obj = window.view_layer.objects.active
+    curve = obj.data
+    t.assertTrue(curve.is_native_nurbs)
+    t.assertEqual(counts()[1::2], (8, 8, 2))
+    yield e.ctrl.z()
+    obj = window.view_layer.objects.active
+    curve = obj.data
+    t.assertEqual(counts(), source_counts)
+    t.assertEqual(display_signature(), source_display)
+    print("NATIVE_SURFACE_PRIMITIVE_IMPORT_UNDO_PASS", source_counts, (8, 8, 2))
+    with bpy.context.temp_override(window=window, area=area, region=region):
         try:
-            bpy.ops.surface.primitive_nurbs_surface_surface_add()
+            result = bpy.ops.transform.rotate(value=1.0, orient_axis='Z', orient_type='GIMBAL')
         except RuntimeError as error:
-            t.assertIn("native NURBS", str(error))
-        else:
-            t.fail("Legacy primitive addition accepted a native edit source")
-        try:
-            result = bpy.ops.transform.rotate(value=1.0, orient_axis='Z', orient_type='NORMAL')
-        except RuntimeError as error:
-            t.assertIn("Native NURBS", str(error))
+            t.assertIn("source orientation adapter", str(error))
         else:
             t.assertEqual(result, {'CANCELLED'})
+    t.assertEqual(display_signature(), source_display)
+    t.assertEqual(counts(), source_counts)
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        t.assertEqual(bpy.ops.ed.undo_push(message='Before native NURBS rotation'), {'FINISHED'})
+        result = bpy.ops.transform.rotate(value=1.0, orient_axis='Z', orient_type='NORMAL')
+    t.assertEqual(result, {'FINISHED'})
+    rotated_display = display_signature()
+    t.assertNotEqual(rotated_display, source_display)
+    t.assertEqual(counts()[1::2], (4, 4, 1))
+    yield e.ctrl.z()
+    obj = window.view_layer.objects.active
+    curve = obj.data
+    t.assertEqual(display_signature(), source_display)
+    t.assertEqual(counts(), source_counts)
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        t.assertEqual(bpy.ops.ed.undo_push(message='Before global NURBS rotation reference'),
+                      {'FINISHED'})
+        reference_result = bpy.ops.transform.rotate(
+            value=1.0, orient_axis='Z', orient_type='GLOBAL')
+    t.assertEqual(reference_result, {'FINISHED'})
+    reference_display = display_signature()
+    t.assertEqual(rotated_display, reference_display)
+    yield e.ctrl.z()
+    obj = window.view_layer.objects.active
+    curve = obj.data
+    t.assertEqual(display_signature(), source_display)
+    t.assertEqual(counts(), source_counts)
+    print("NATIVE_NURBS_NORMAL_ROTATION_MATCHES_GLOBAL_Z", len(rotated_display[0]))
     t.assertEqual(len(curve.splines), 0)
     t.assertEqual(counts(), (2, 4, 1, 4, 0, 1))
     yield e.tab()
@@ -1087,6 +1177,18 @@ def vertex_move_and_lifecycle():
                 return max(vertex.co.z for vertex in mesh.vertices)
             finally:
                 evaluated.to_mesh_clear()
+
+    def preview_signature():
+        window.view_layer.update()
+        evaluated = current_object().evaluated_get(bpy.context.evaluated_depsgraph_get())
+        mesh = evaluated.to_mesh()
+        try:
+            positions = [tuple(float(value) for value in vertex.co) for vertex in mesh.vertices]
+            return (tuple(sorted(positions)),
+                    tuple(sorted(tuple(sorted(positions[index] for index in polygon.vertices))
+                                 for polygon in mesh.polygons)))
+        finally:
+            evaluated.to_mesh_clear()
 
     def save(name):
         t.assertEqual(len(current_object().data.splines), 0)
@@ -1193,12 +1295,23 @@ def vertex_move_and_lifecycle():
     save("move-unrepresentable.blend")
     with bpy.context.temp_override(window=window, area=area, region=region):
         try:
-            result = bpy.ops.transform.translate(value=(0, 0, 1), orient_type='NORMAL')
+            result = bpy.ops.transform.translate(value=(0, 0, 1), orient_type='GIMBAL')
         except RuntimeError as error:
             t.assertIn("source orientation adapter", str(error))
         else:
             t.assertEqual(result, {'CANCELLED'})
     save("move-unsupported-orientation.blend")
+    normal_source = preview_signature()
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        normal_result = bpy.ops.transform.translate(value=(0, 0, 1), orient_type='NORMAL')
+    t.assertEqual(normal_result, {'FINISHED'})
+    normal_display = preview_signature()
+    t.assertNotEqual(normal_display, normal_source)
+    save("move-normal-orientation.blend")
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        inverse_result = bpy.ops.transform.translate(value=(0, 0, -1), orient_type='GLOBAL')
+    t.assertEqual(inverse_result, {'FINISHED'})
+    t.assertEqual(preview_signature(), normal_source)
     yield e.g().z().text(decimal).text('-').ret()
     save("move-negative.blend")
 
@@ -2588,6 +2701,7 @@ def component_modes_from_normal_add():
 
 def component_modes_on_existing_surface():
     """A model made with the ordinary legacy tools enters the same source mode pipeline."""
+    import os
     import re
     from pathlib import Path
     import bpy
@@ -2595,7 +2709,7 @@ def component_modes_on_existing_surface():
     e, t, window = ui.test_window()
     area = ui.get_window_area_by_type(window, 'VIEW_3D')
     region = next(r for r in area.regions if r.type == 'WINDOW')
-    output = Path('/tmp/blender-nurbs-normal-mode-ui')
+    output = Path(os.environ.get('BLENDER_NURBS_MODE_ENTRY_OUTPUT', '/tmp/blender-nurbs-normal-mode-ui'))
     output.mkdir(parents=True, exist_ok=True)
     for obj in tuple(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
@@ -2603,9 +2717,19 @@ def component_modes_on_existing_surface():
     yield
     yield from ui.call_menu(e, 'Add -> Curve -> Nurbs Line')
     yield e.tab()
-    yield e.e().y().text('2').ret()
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        t.assertEqual(
+            bpy.ops.curve.extrude_move(
+                CURVE_OT_extrude={'use_native_topology': False},
+                TRANSFORM_OT_translate={'value': (0, 2, 0)}),
+            {'FINISHED'})
     yield e.a()
-    yield e.e().z().text('1').ret()
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        t.assertEqual(
+            bpy.ops.curve.extrude_move(
+                CURVE_OT_extrude={'use_native_topology': False},
+                TRANSFORM_OT_translate={'value': (0, 0, 1)}),
+            {'FINISHED'})
     yield e.a()
     yield e.r().z().text('23').ret()
     yield e.s().text('1.25').ret()
@@ -2719,6 +2843,7 @@ def component_mode_entry_preflight():
 
 def rotate_scale_and_lifecycle():
     """Normal Add reaches shared R/S, numeric constraints, modes and source undo."""
+    import os
     import re
     from pathlib import Path
     import bpy
@@ -2729,7 +2854,7 @@ def rotate_scale_and_lifecycle():
     area = ui.get_window_area_by_type(window, 'VIEW_3D')
     region = next(r for r in area.regions if r.type == 'WINDOW')
     space = area.spaces.active
-    output = Path('/tmp/blender-nurbs-rotate-scale-ui')
+    output = Path(os.environ.get('BLENDER_NURBS_AFFINE_OUTPUT', '/tmp/blender-nurbs-rotate-scale-ui'))
     output.mkdir(parents=True, exist_ok=True)
     for obj in tuple(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
@@ -2764,7 +2889,10 @@ def rotate_scale_and_lifecycle():
             mesh = evaluated.to_mesh()
             try:
                 t.assertIsNotNone(mesh, 'NURBS transform preview failed')
-                t.assertGreater(len(mesh.polygons), 0)
+                if label == 'scale-zero':
+                    t.assertEqual(len(mesh.polygons), 0)
+                else:
+                    t.assertGreater(len(mesh.polygons), 0)
             finally:
                 evaluated.to_mesh_clear()
             bpy.ops.wm.save_as_mainfile(filepath=str(output / (label + '.blend')), check_existing=False)
@@ -2782,6 +2910,13 @@ def rotate_scale_and_lifecycle():
             finally:
                 evaluated.to_mesh_clear()
 
+    def f9_scale_field_position():
+        # The Scale X field sits to the right of the F9 invocation point. Position
+        # it relative to the active View3D so the click follows the work area size.
+        center = ui.get_area_center(area)
+        return (center[0] + round(area.width * 0.212),
+                center[1] - round(area.height * 0.0556))
+
     def screen(position):
         point = location_3d_to_region_2d(region, space.region_3d, Vector(position))
         t.assertIsNotNone(point)
@@ -2798,26 +2933,36 @@ def rotate_scale_and_lifecycle():
     yield e.r().z().text('90').ret()
     save('rotate-90')
     yield e.s().x().text('2').ret()
+    scale_two_bounds = preview_bounds()
     # Open the standard F9 Scale controls while Scale is still the active operation.
-    t.assertEqual(bpy.context.active_operator.bl_idname, 'TRANSFORM_OT_resize')
+    scale_operator = bpy.context.active_operator
+    t.assertEqual(scale_operator.bl_idname, 'TRANSFORM_OT_resize')
     yield e.f9()
     yield
     with bpy.context.temp_override(window=window):
         bpy.ops.screen.screenshot(filepath=str(output / 'scale-f9.png'))
-    yield e.cursor_position_set(540, 270, move=True)
+    yield e.cursor_position_set(*f9_scale_field_position(), move=True)
     yield e.leftmouse().ctrl.a().text('3').ret()
     yield e.esc()
     yield
-    t.assertEqual(tuple(bpy.context.active_operator.value), (3, 1, 1))
+    scale_three_bounds = preview_bounds()
+    scale_two_pivot_x = (scale_two_bounds[0][0] + scale_two_bounds[0][1]) / 2
+    expected_scale_three_x = (
+        scale_two_pivot_x + 1.5 * (scale_two_bounds[0][0] - scale_two_pivot_x),
+        scale_two_pivot_x + 1.5 * (scale_two_bounds[0][1] - scale_two_pivot_x))
+    t.assertEqual(scale_three_bounds,
+                  (expected_scale_three_x, scale_two_bounds[1], scale_two_bounds[2]),
+                  'F9 (3, 1, 1) did not apply an exact 1.5x X scale around the pivot')
     save('scale-f9-3')
     yield e.cursor_position_set(*ui.get_area_center(area), move=True)
     yield e.f9()
     yield
-    yield e.cursor_position_set(540, 270, move=True)
+    yield e.cursor_position_set(*f9_scale_field_position(), move=True)
     yield e.leftmouse().ctrl.a().text('2').ret()
     yield e.esc()
     yield
-    t.assertEqual(tuple(bpy.context.active_operator.value), (2, 1, 1))
+    t.assertEqual(preview_bounds(), scale_two_bounds,
+                   'F9 restore did not return to the prior source preview')
     yield e.cursor_position_set(*ui.get_area_center(area), move=True)
     save('scale-2')
     yield e.ctrl.z()
@@ -2891,6 +3036,7 @@ def rotate_scale_and_lifecycle():
 
 def rotate_scale_mesh_parity():
     """Run the same constrained transforms on native NURBS and actual Blender meshes."""
+    import os
     import json
     from pathlib import Path
     import bpy
@@ -2902,7 +3048,7 @@ def rotate_scale_mesh_parity():
     area = ui.get_window_area_by_type(window, 'VIEW_3D')
     region = next(r for r in area.regions if r.type == 'WINDOW')
     space = area.spaces.active
-    output = Path('/tmp/blender-nurbs-rotate-scale-parity-ui')
+    output = Path(os.environ.get('BLENDER_NURBS_AFFINE_PARITY_OUTPUT', '/tmp/blender-nurbs-rotate-scale-parity-ui'))
     output.mkdir(parents=True, exist_ok=True)
     for obj in tuple(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
@@ -3024,13 +3170,14 @@ def rotate_scale_mesh_parity():
 
 def rotate_scale_fresh_continuation():
     """Reopen the transformed authoritative source in a fresh process and continue extrusion."""
+    import os
     from pathlib import Path
     import bpy
 
     e, t, window = ui.test_window()
     area = ui.get_window_area_by_type(window, 'VIEW_3D')
     region = next(r for r in area.regions if r.type == 'WINDOW')
-    output = Path('/tmp/blender-nurbs-rotate-scale-ui')
+    output = Path(os.environ.get('BLENDER_NURBS_AFFINE_OUTPUT', '/tmp/blender-nurbs-rotate-scale-ui'))
     for obj in tuple(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
     with bpy.data.libraries.load(str(output / 'final.blend'), link=False) as (source, target):
@@ -4674,13 +4821,27 @@ def merge_cube_top_workflow(merge_type='CENTER', component_mode='VERT', tagged_e
     yield e.tab()
     if not tagged_entry:
         yield e.two()
-    yield e.e().y().text('2').ret()
+    if tagged_entry:
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(bpy.ops.curve.extrude_move(
+                CURVE_OT_extrude={'use_native_topology': False},
+                TRANSFORM_OT_translate={'value': (0, 2, 0)}), {'FINISHED'})
+        t.assertFalse(window.view_layer.objects.active.data.is_native_nurbs)
+    else:
+        yield e.e().y().text('2').ret()
     yield e.a()
     if not tagged_entry:
         yield e.three()
     if centered:
         yield e.g().y().text('-1').ret()
-    yield e.e().z().text('2').ret()
+    if tagged_entry:
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(bpy.ops.curve.extrude_move(
+                CURVE_OT_extrude={'use_native_topology': False},
+                TRANSFORM_OT_translate={'value': (0, 0, 2)}), {'FINISHED'})
+        t.assertFalse(window.view_layer.objects.active.data.is_native_nurbs)
+    else:
+        yield e.e().z().text('2').ret()
     if component_mode == 'VERT' and not tagged_entry:
         yield e.one()
     elif component_mode == 'EDGE':
@@ -4733,6 +4894,8 @@ def merge_cube_top_workflow(merge_type='CENTER', component_mode='VERT', tagged_e
 
     if tagged_entry:
         before = tagged_snapshot()
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            t.assertEqual(bpy.ops.ed.undo_push(message="Tagged cube before merge"), {"FINISHED"})
     else:
         t.assertEqual(counts()[1::2], (8, 12, 6))
         t.assertEqual(counts()[0], 4)
@@ -5648,7 +5811,8 @@ def bevel_corner_workflow(closed=False, rounded=False, mesh_reference=False, ver
     yield e.numpad_6()
     yield e.numpad_8()
     space.region_3d.view_location = (0, 1.2, 0.7)
-    space.region_3d.view_distance = 6
+    # Keep the large mouse excursions beyond the clamp at the fixture's 1280 x 1024 size.
+    space.region_3d.view_distance = 7.5 if (clamp_test or mouse_limits) else 6
     space.shading.show_xray = False
     yield e.cursor_position_set(*ui.get_area_center(area), move=True)
 

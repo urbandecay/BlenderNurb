@@ -7,7 +7,10 @@
  */
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <string_view>
 
 #include <fmt/format.h>
@@ -640,21 +643,150 @@ bool collapsed_surface_boundary_interval(const NurbsSurfaceGeometry &surface,
   return false;
 }
 
-static bool same_curve(const NurbsCurveGeometry &a, const NurbsCurveGeometry &b)
+static bool exact_double_equal(const double a, const double b)
+{
+  static_assert(sizeof(double) == sizeof(uint64_t));
+  return std::bit_cast<uint64_t>(a) == std::bit_cast<uint64_t>(b);
+}
+
+static bool exact_double_sequence_equal(const Span<double> a, const Span<double> b)
+{
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (const int64_t i : a.index_range()) {
+    if (!exact_double_equal(a[i], b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool exact_options_equal(const BoundaryEvaluationOptions &a,
+                                const BoundaryEvaluationOptions &b)
+{
+  return a.segments_per_span == b.segments_per_span &&
+         a.max_sample_entries == b.max_sample_entries &&
+         exact_double_equal(a.evaluation_allowance, b.evaluation_allowance) &&
+         a.allow_evaluation_roundoff == b.allow_evaluation_roundoff;
+}
+
+static bool same_curve_basis_structure(const NurbsCurveGeometry &a,
+                                      const NurbsCurveGeometry &b)
 {
   if (a.dimension != b.dimension || a.order != b.order || a.points_num != b.points_num ||
-      a.knots_num != b.knots_num || !std::equal(a.knots, a.knots + a.knots_num, b.knots))
+      a.knots_num != b.knots_num ||
+      !exact_double_sequence_equal({a.knots, a.knots_num}, {b.knots, b.knots_num}))
   {
     return false;
   }
+  return true;
+}
+
+static bool same_curve(const NurbsCurveGeometry &a, const NurbsCurveGeometry &b)
+{
+  if (!same_curve_basis_structure(a, b)) {
+    return false;
+  }
   for (int i = 0; i < a.points_num; i++) {
-    if (a.points[i].weight != b.points[i].weight ||
-        !std::equal(a.points[i].position, a.points[i].position + 3, b.points[i].position))
+    if (!exact_double_equal(a.points[i].weight, b.points[i].weight) ||
+        !exact_double_sequence_equal({a.points[i].position, 3}, {b.points[i].position, 3}))
     {
       return false;
     }
   }
   return true;
+}
+
+/* Basis cache payload is bounded per returned preview. The extra allowance covers the
+ * shared_ptr control block and allocator bookkeeping; array storage is included exactly. */
+static constexpr uint64_t curve_basis_cache_limit = 4 * 1024 * 1024;
+static constexpr uint64_t curve_basis_cache_fixed_overhead =
+    sizeof(Map<int64_t, std::shared_ptr<const CurveBasisSamples>>);
+static constexpr uint64_t curve_basis_cache_allocation_overhead = 512;
+
+static std::optional<uint64_t> curve_basis_cache_size(const int knots_num,
+                                                      const int order,
+                                                      const int64_t samples_num)
+{
+  /* For short edges, caching costs more than reconstructing the basis.
+   * Bound every factor before computing the byte count in 64-bit arithmetic. */
+  if (knots_num < 1 || order < 1 || samples_num < 16 ||
+      uint64_t(knots_num) > curve_basis_cache_limit || uint64_t(order) > curve_basis_cache_limit ||
+      uint64_t(samples_num) > curve_basis_cache_limit)
+  {
+    return std::nullopt;
+  }
+  const uint64_t per_sample = sizeof(int) + sizeof(double) * (1 + uint64_t(order));
+  return sizeof(CurveBasisSamples) + curve_basis_cache_allocation_overhead +
+         sizeof(double) * uint64_t(knots_num) + per_sample * uint64_t(samples_num);
+}
+
+static bool curve_basis_key_matches(const CurveBasisSamples &basis,
+                                    const NurbsCurveGeometry &curve,
+                                    const BoundaryEvaluationOptions &options,
+                                    const double edge_parameter_start,
+                                    const double edge_parameter_end)
+{
+  return basis.order == curve.order && basis.points_num == curve.points_num &&
+         basis.dimension == curve.dimension &&
+         basis.segments_per_span == options.segments_per_span &&
+         basis.max_sample_entries == options.max_sample_entries &&
+         exact_double_equal(basis.evaluation_allowance, options.evaluation_allowance) &&
+         basis.allow_evaluation_roundoff == options.allow_evaluation_roundoff &&
+         exact_double_equal(basis.domain_start, curve.knots[curve.order - 1]) &&
+         exact_double_equal(basis.domain_end, curve.knots[curve.points_num]) &&
+         exact_double_equal(basis.edge_parameter_start, edge_parameter_start) &&
+         exact_double_equal(basis.edge_parameter_end, edge_parameter_end) &&
+         basis.knots.size() == curve.knots_num &&
+         exact_double_sequence_equal(basis.knots.as_span(), {curve.knots, curve.knots_num});
+}
+
+static bool curve_basis_matches_samples(const CurveBasisSamples &basis,
+                                        const NurbsCurveGeometry &curve,
+                                        const BoundaryEvaluationOptions &options,
+                                        const double edge_parameter_start,
+                                        const double edge_parameter_end,
+                                        const Span<BoundarySample> samples)
+{
+  if (!curve_basis_key_matches(
+          basis, curve, options, edge_parameter_start, edge_parameter_end) ||
+      basis.parameters.size() != samples.size() ||
+      basis.first_coefficients.size() != samples.size() ||
+      basis.values.size() != samples.size() * curve.order)
+  {
+    return false;
+  }
+  for (const int64_t i : samples.index_range()) {
+    if (!exact_double_equal(basis.parameters[i], samples[i].parameter)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void initialize_curve_basis_cache(CurveBasisSamples &basis,
+                                         const NurbsCurveGeometry &curve,
+                                         const BoundaryEvaluationOptions &options,
+                                         const double edge_parameter_start,
+                                         const double edge_parameter_end,
+                                         const int64_t count)
+{
+  basis.order = curve.order;
+  basis.points_num = curve.points_num;
+  basis.dimension = curve.dimension;
+  basis.segments_per_span = options.segments_per_span;
+  basis.max_sample_entries = options.max_sample_entries;
+  basis.evaluation_allowance = options.evaluation_allowance;
+  basis.allow_evaluation_roundoff = options.allow_evaluation_roundoff;
+  basis.domain_start = curve.knots[curve.order - 1];
+  basis.domain_end = curve.knots[curve.points_num];
+  basis.edge_parameter_start = edge_parameter_start;
+  basis.edge_parameter_end = edge_parameter_end;
+  basis.knots = Array<double>(Span<double>(curve.knots, curve.knots_num));
+  basis.parameters = Array<double>(count);
+  basis.first_coefficients = Array<int>(count, -1);
+  basis.values = Array<double>(count * curve.order);
 }
 
 static bool same_surface(const NurbsSurfaceGeometry &a, const NurbsSurfaceGeometry &b)
@@ -715,7 +847,7 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
   Map<int64_t, const NurbsTopologyEdgeUse *> old_uses;
   Map<int64_t, const EvaluatedBoundaryEdge *> cached_edges;
   Map<int64_t, const EvaluatedBoundaryUse *> cached_uses;
-  if (cache && cache->options == options) {
+  if (cache && exact_options_equal(cache->options, options)) {
     old_index = TopologyIndex::build(cache->source);
     if (old_index) {
       for (const auto &curve : cache->source.curves) {
@@ -747,6 +879,8 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
   int reused_uses = 0;
 
   BoundaryEvaluation result;
+  uint64_t remaining_basis_cache_bytes =
+      curve_basis_cache_limit - curve_basis_cache_fixed_overhead;
   int64_t remaining = options.max_sample_entries;
   auto consume = [&](const int64_t count) {
     if (count > remaining) {
@@ -821,9 +955,11 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
     evaluated.edge_id = edge.id;
     const NurbsTopologyEdge *old_edge = old_index ? old_index->edge(edge.id) : nullptr;
     const auto *cached_edge = cached_edges.lookup_ptr(edge.id);
+    const auto *cached_basis_entry = old_index ? cache->evaluation.curve_basis.lookup_ptr(edge.id) :
+                                                 nullptr;
     bool reuse_edge =
         old_edge && cached_edge && edge.curve_id == old_edge->curve_id &&
-        std::ranges::equal(extra_parameters, old_parameters) &&
+        exact_double_sequence_equal(extra_parameters, old_parameters) &&
         edge.tolerance >= old_edge->tolerance &&
         std::equal(edge.vertex_ids, edge.vertex_ids + 2, old_edge->vertex_ids) &&
         std::equal(edge.parameter_range, edge.parameter_range + 2, old_edge->parameter_range) &&
@@ -844,6 +980,22 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
     }
     if (reuse_edge) {
       evaluated = **cached_edge;
+      if (cached_basis_entry && *cached_basis_entry) {
+        const CurveBasisSamples &basis = **cached_basis_entry;
+        const auto bytes = curve_basis_cache_size(
+            int(basis.knots.size()), basis.order, basis.parameters.size());
+        if (curve_basis_matches_samples(basis,
+                                        curve,
+                                        options,
+                                        edge.parameter_range[0],
+                                        edge.parameter_range[1],
+                                        evaluated.samples.as_span()) &&
+            bytes && *bytes <= remaining_basis_cache_bytes)
+        {
+          remaining_basis_cache_bytes -= *bytes;
+          result.curve_basis.add_new(edge.id, *cached_basis_entry);
+        }
+      }
       for (const int i : evaluated.samples.index_range()) {
         auto &sample = evaluated.samples[i];
         if (i == 0 || i == evaluated.samples.size() - 1) {
@@ -860,8 +1012,60 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
       reused_edges.add(edge.id);
       continue;
     }
+    const int64_t capacity = sample_count + extra_parameters.size();
+    const auto bytes = curve_basis_cache_size(curve.knots_num, curve.order, capacity);
+    const CurveBasisSamples *cached_basis = nullptr;
+    std::shared_ptr<CurveBasisSamples> new_basis;
+    if (bytes && *bytes <= remaining_basis_cache_bytes) {
+      if (cached_basis_entry && *cached_basis_entry &&
+          curve_basis_key_matches(
+              **cached_basis_entry, curve, options, edge.parameter_range[0], edge.parameter_range[1]) &&
+          (*cached_basis_entry)->parameters.size() == capacity &&
+          (*cached_basis_entry)->first_coefficients.size() == capacity &&
+          (*cached_basis_entry)->values.size() == capacity * curve.order)
+      {
+        cached_basis = cached_basis_entry->get();
+      }
+      else {
+        new_basis = std::make_shared<CurveBasisSamples>();
+        initialize_curve_basis_cache(
+            *new_basis, curve, options, edge.parameter_range[0], edge.parameter_range[1], capacity);
+      }
+    }
+    const double3 edge_roundoff = options.allow_evaluation_roundoff ?
+                                      coordinate_roundoff({curve.points, curve.points_num},
+                                                          curve.order) :
+                                      double3(0);
+    detail::CurvePointFrame frame;
     auto append_sample = [&](const double parameter, const int endpoint) {
-      const auto point = detail::evaluate_validated_curve(curve, parameter, r_error);
+      std::optional<PointEvaluation> point;
+      const int64_t sample_index = evaluated.samples.size();
+      /* Check each generated parameter in the original evaluation order. A
+       * changed extra trim sample invalidates the remaining cached sequence. */
+      if (cached_basis && !exact_double_equal(parameter, cached_basis->parameters[sample_index])) {
+        cached_basis = nullptr;
+      }
+      if (cached_basis != nullptr) {
+        const int64_t value_start = sample_index * curve.order;
+        const detail::CurveBasisCacheView basis_view{
+            cached_basis->first_coefficients[sample_index],
+            cached_basis->values.as_span().slice(value_start, curve.order)};
+        point = detail::evaluate_validated_curve(
+            curve, parameter, r_error, &basis_view, nullptr, &frame);
+      }
+      else if (new_basis) {
+        const int64_t value_start = sample_index * curve.order;
+        detail::CurveBasisCacheOutput basis_output{
+            0, new_basis->values.as_mutable_span().slice(value_start, curve.order)};
+        point = detail::evaluate_validated_curve(
+            curve, parameter, r_error, nullptr, &basis_output, &frame);
+        new_basis->parameters[sample_index] = parameter;
+        new_basis->first_coefficients[sample_index] = basis_output.first_coefficient;
+      }
+      else {
+        point = detail::evaluate_validated_curve(
+            curve, parameter, r_error, nullptr, nullptr, &frame);
+      }
       if (!point) {
         if (r_error != nullptr) {
           *r_error = fmt::format(
@@ -876,8 +1080,7 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
         const double deviation = measured_distance(point->position, double3(vertex.position));
         evaluated.max_endpoint_deviation = std::max(evaluated.max_endpoint_deviation, deviation);
         const double3 roundoff = options.allow_evaluation_roundoff ?
-                                     math::max(coordinate_roundoff(
-                                                   {curve.points, curve.points_num}, curve.order),
+                                     math::max(edge_roundoff,
                                                math::abs(double3(vertex.position)) *
                                                    (64 * std::numeric_limits<double>::epsilon())) :
                                      double3(0);
@@ -935,6 +1138,10 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
           return std::nullopt;
         }
       }
+    }
+    if ((cached_basis || new_basis) && evaluated.samples.size() == capacity) {
+      remaining_basis_cache_bytes -= *bytes;
+      result.curve_basis.add_new(edge.id, cached_basis ? *cached_basis_entry : std::move(new_basis));
     }
     edge_indices.add_new(edge.id, int(result.edges.size()));
     result.edges.append(std::move(evaluated));
@@ -1036,8 +1243,37 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
                                               surface.order_u + surface.order_v + pcurve.order)) :
                 double3(0);
         const double roundoff_length = math::length(roundoff);
-        for (const BoundarySample &sample : evaluated_edge.samples) {
-          const auto uv = detail::evaluate_validated_curve(pcurve, sample.parameter, r_error);
+        /* A moved support still needs its full agreement check. Its trim coordinates
+         * depend only on the p-curve and the canonical parameter sequence. The old
+         * combined conditioning maximum must be one to recover each UV condition. */
+        const auto *cached_edge = cached_edges.lookup_ptr(edge.id);
+        const auto &samples = evaluated_edge.samples;
+        const bool reuse_uv = old_use && cached_use && cached_edge &&
+                              (*old_use)->edge_id == edge.id &&
+                              (*old_use)->pcurve_id == use.pcurve_id &&
+                              (*cached_use)->max_weight_condition == 1.0 &&
+                              (*cached_use)->parameters.size() == samples.size() &&
+                              (*cached_edge)->samples.size() == samples.size() &&
+                              curve_unchanged(use.pcurve_id) &&
+                              std::equal(samples.begin(),
+                                         samples.end(),
+                                         (*cached_edge)->samples.begin(),
+                                         [](const BoundarySample &a, const BoundarySample &b) {
+                                           return a.parameter == b.parameter;
+                                         });
+        /* Batch basis evaluation on the new support. Failures take the scalar path
+         * below so the diagnostic still identifies the first invalid sample. */
+        std::optional<Vector<PointEvaluation>> batch;
+        if (reuse_uv && !reuse_natural_samples && samples.size() >= 8) {
+          batch = evaluate_surface_points(surface, (*cached_use)->parameters, nullptr);
+        }
+        evaluated.parameters.reserve(samples.size());
+        for (const int i : samples.index_range()) {
+          const BoundarySample &sample = samples[i];
+          const auto uv = reuse_uv ?
+                              std::optional(PointEvaluation{
+                                  double3((*cached_use)->parameters[i], 0.0), 1.0}) :
+                              detail::evaluate_validated_curve(pcurve, sample.parameter, r_error);
           if (!uv) {
             if (r_error != nullptr) {
               *r_error = fmt::format("NURBS face {} use {} p-curve at {:.17g}: {}",
@@ -1049,7 +1285,10 @@ std::optional<BoundaryEvaluation> evaluate_boundaries(const NurbsGeometry &sourc
             return std::nullopt;
           }
           std::optional<PointEvaluation> support;
-          if (reuse_natural_samples && checked_natural_support) {
+          if (batch) {
+            support = (*batch)[i];
+          }
+          else if (reuse_natural_samples && checked_natural_support) {
             /* The clamped fixed-axis basis is a unit vector; the varying basis,
              * active coefficients, recentering, summation order and normalized
              * weights are identical to the canonical curve evaluation. */

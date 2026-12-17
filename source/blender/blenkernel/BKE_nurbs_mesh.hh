@@ -10,6 +10,8 @@
 
 #include <memory>
 
+#include "BLI_implicit_sharing_ptr.hh"
+
 #include "BKE_nurbs_edit.hh"
 #include "BKE_nurbs_tessellate.hh"
 
@@ -24,6 +26,45 @@ struct MeshDeleter {
   void operator()(Mesh *mesh) const;
 };
 using OwnedMesh = std::unique_ptr<Mesh, MeshDeleter>;
+
+/** The mesh attribute and the retained preview hold independent references. Writes to the
+ * attribute detach through Blender's normal copy-on-write mechanism. A new preview always
+ * allocates its own storage before filling or rotating normals. */
+class PreviewNormals {
+  ImplicitSharingPtr<> owner_;
+  Span<float3> values_;
+
+ public:
+  MutableSpan<float3> reinitialize(int64_t size);
+  const ImplicitSharingInfo &sharing_info() const
+  {
+    return *owner_;
+  }
+  bool operator==(const PreviewNormals &other) const
+  {
+    return owner_ == other.owner_ || values_ == other.values_;
+  }
+  int64_t size() const
+  {
+    return values_.size();
+  }
+  IndexRange index_range() const
+  {
+    return values_.index_range();
+  }
+  const float3 *begin() const
+  {
+    return values_.begin();
+  }
+  const float3 *end() const
+  {
+    return values_.end();
+  }
+  const float3 &operator[](const int64_t index) const
+  {
+    return values_[index];
+  }
+};
 
 /**
  * Derived display data with its retained source state and explicit source provenance. Transferring
@@ -40,9 +81,9 @@ struct MeshEvaluation {
   OwnedMesh mesh;
   /** Display face index -> original double preview triangle. The preview itself is retained,
    * including collapsed editing intermediates and triangles lost to float quantization. */
-  Vector<int> mesh_to_preview_triangle;
+  SharedPreviewArray<int> mesh_to_preview_triangle;
   /** Source-derived display normals for each mesh corner, retained for rigid translations. */
-  Vector<float3> corner_normals;
+  PreviewNormals corner_normals;
   /** Exactly collinear float triangles omitted before building Mesh corner-normal spaces. */
   int skipped_degenerate_float_triangles = 0;
   /** Measured double-to-float conversion deviation; not a surface approximation error bound. */
@@ -75,6 +116,9 @@ struct ObjectEvaluation {
   /** A modal bevel may use a coarser display while dragging. Confirming the edit
    * replaces it with a full-resolution evaluation of the same exact source. */
   bool interactive_preview = false;
+  /** One different completed display for immediate undo or redo. This entry
+   * never links to another frame, and never stores a temporary drag preview. */
+  std::shared_ptr<const ObjectEvaluation> alternate;
 };
 
 /** Shared native/compatibility preview density. A legacy two-by-two patch has 2 * resolution

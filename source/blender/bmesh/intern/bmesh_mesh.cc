@@ -12,6 +12,7 @@
 
 #include "DNA_listBase.h"
 
+#include "BLI_array.hh"
 #include "BLI_listbase.h"
 #include "BLI_math_matrix.h"
 #include "BLI_math_vector.h"
@@ -733,294 +734,119 @@ int BM_mesh_elem_count(BMesh *bm, const char htype)
   }
 }
 
+/* Element tables already contain every address in iteration order. During pointer
+ * repair, use the index at each old address as its destination table slot. Preserve
+ * caller-owned indices and Python wrappers just as in the pointer-map version. */
+template<typename T>
+static Array<int> remap_elements(T **pool, const int count, const uint *dest, const CustomData &data)
+{
+  if (!dest || !count) {
+    return {};
+  }
+  const int py_layer = CustomData_get_offset(&data, CD_BM_ELEM_PYPTR);
+  Array<void *> wrappers(py_layer == -1 ? 0 : count);
+  Array<int> indices(count);
+  Array<T> copy(count);
+  for (const int i : IndexRange(count)) {
+    copy[i] = *pool[i];
+    if (py_layer != -1) {
+      wrappers[i] = *static_cast<void **>(BM_ELEM_CD_GET_VOID_P(pool[i], py_layer));
+    }
+  }
+  for (const int i : IndexRange(count)) {
+    const int j = dest[i];
+    BLI_assert(j >= 0 && j < count);
+    T *item = pool[j];
+    *item = copy[i];
+    indices[j] = BM_elem_index_get(item);
+    BM_elem_index_set(item, dest[j]);
+    if (py_layer != -1) {
+      *static_cast<void **>(BM_ELEM_CD_GET_VOID_P(item, py_layer)) = wrappers[j];
+    }
+  }
+  return indices;
+}
+
 void BM_mesh_remap(BMesh *bm, const uint *vert_idx, const uint *edge_idx, const uint *face_idx)
 {
-  /* Mapping old to new pointers. */
-  Map<BMVert *, BMVert *> *vptr_map = nullptr;
-  Map<BMEdge *, BMEdge *> *eptr_map = nullptr;
-  Map<BMFace *, BMFace *> *fptr_map = nullptr;
-  BMIter iter, iterl;
-  BMVert *ve;
-  BMEdge *ed;
-  BMFace *fa;
-  BMLoop *lo;
-
-  if (!(vert_idx || edge_idx || face_idx)) {
+  const int types = (vert_idx ? BM_VERT : 0) | (edge_idx ? BM_EDGE : 0) |
+                    (face_idx ? BM_FACE : 0);
+  if (!types) {
     return;
   }
+  BM_mesh_elem_table_ensure(bm, types);
+  const Array<int> vertices = remap_elements(bm->vtable, bm->totvert, vert_idx, bm->vdata);
+  const Array<int> edges = remap_elements(bm->etable, bm->totedge, edge_idx, bm->edata);
+  const Array<int> faces = remap_elements(bm->ftable, bm->totface, face_idx, bm->pdata);
+  bm->elem_index_dirty |= types | (face_idx ? BM_LOOP : 0);
+  bm->elem_table_dirty |= types;
 
-  BM_mesh_elem_table_ensure(
-      bm, (vert_idx ? BM_VERT : 0) | (edge_idx ? BM_EDGE : 0) | (face_idx ? BM_FACE : 0));
+  const auto vertex = [&](BMVert *v) { return bm->vtable[BM_elem_index_get(v)]; };
+  const auto edge = [&](BMEdge *e) { return bm->etable[BM_elem_index_get(e)]; };
+  const auto face = [&](BMFace *f) { return bm->ftable[BM_elem_index_get(f)]; };
 
-  /* Remap Verts */
-  if (vert_idx) {
-    BMVert **verts_pool, *verts_copy, **vep;
-    const int totvert = bm->totvert;
-    int i;
-    const uint *new_idx;
-    /* Special case: Python uses custom data layers to hold PyObject references.
-     * These have to be kept in place, else the PyObjects we point to, won't point back to us. */
-    const int cd_vert_pyptr = CustomData_get_offset(&bm->vdata, CD_BM_ELEM_PYPTR);
-
-    /* Make a copy of all vertices. */
-    verts_pool = bm->vtable;
-    verts_copy = MEM_new_array_uninitialized<BMVert>(totvert, __func__);
-    void **pyptrs = (cd_vert_pyptr != -1) ?
-                        MEM_new_array_uninitialized<void *>(totvert, __func__) :
-                        nullptr;
-    for (i = totvert, ve = verts_copy + totvert - 1, vep = verts_pool + totvert - 1; i--;
-         ve--, vep--)
-    {
-      *ve = **vep;
-      // printf("*vep: %p, verts_pool[%d]: %p\n", *vep, i, verts_pool[i]);
-      if (cd_vert_pyptr != -1) {
-        void **pyptr = static_cast<void **>(BM_ELEM_CD_GET_VOID_P(((BMElem *)ve), cd_vert_pyptr));
-        pyptrs[i] = *pyptr;
-      }
-    }
-
-    /* Init the old-to-new vert pointers mapping. */
-    vptr_map = MEM_new<Map<BMVert *, BMVert *>>(__func__);
-    vptr_map->reserve(bm->totvert);
-
-    /* Copy back verts to their new place, and update old2new pointers mapping. */
-    new_idx = vert_idx + totvert - 1;
-    ve = verts_copy + totvert - 1;
-    vep = verts_pool + totvert - 1; /* old, org pointer */
-    for (i = totvert; i--; new_idx--, ve--, vep--) {
-      BMVert *new_vep = verts_pool[*new_idx];
-      *new_vep = *ve;
-#if 0
-      printf(
-          "mapping vert from %d to %d (%p/%p to %p)\n", i, *new_idx, *vep, verts_pool[i], new_vep);
-#endif
-      vptr_map->add(*vep, new_vep);
-      if (cd_vert_pyptr != -1) {
-        void **pyptr = static_cast<void **>(
-            BM_ELEM_CD_GET_VOID_P(((BMElem *)new_vep), cd_vert_pyptr));
-        *pyptr = pyptrs[*new_idx];
-      }
-    }
-    bm->elem_index_dirty |= BM_VERT;
-    bm->elem_table_dirty |= BM_VERT;
-
-    MEM_delete(verts_copy);
-    if (pyptrs) {
-      MEM_delete(pyptrs);
-    }
-  }
-
-  /* Remap Edges */
+  BMIter iter;
   if (edge_idx) {
-    BMEdge **edges_pool, *edges_copy, **edp;
-    const int totedge = bm->totedge;
-    int i;
-    const uint *new_idx;
-    /* Special case: Python uses custom data layers to hold PyObject references.
-     * These have to be kept in place, else the PyObjects we point to, won't point back to us. */
-    const int cd_edge_pyptr = CustomData_get_offset(&bm->edata, CD_BM_ELEM_PYPTR);
-
-    /* Make a copy of all vertices. */
-    edges_pool = bm->etable;
-    edges_copy = MEM_new_array_uninitialized<BMEdge>(totedge, __func__);
-    void **pyptrs = (cd_edge_pyptr != -1) ?
-                        MEM_new_array_uninitialized<void *>(totedge, __func__) :
-                        nullptr;
-    for (i = totedge, ed = edges_copy + totedge - 1, edp = edges_pool + totedge - 1; i--;
-         ed--, edp--)
-    {
-      *ed = **edp;
-      if (cd_edge_pyptr != -1) {
-        void **pyptr = static_cast<void **>(BM_ELEM_CD_GET_VOID_P(((BMElem *)ed), cd_edge_pyptr));
-        pyptrs[i] = *pyptr;
-      }
-    }
-
-    /* Init the old-to-new vert pointers mapping. */
-    eptr_map = MEM_new<Map<BMEdge *, BMEdge *>>(__func__);
-    eptr_map->reserve(totedge);
-
-    /* Copy back verts to their new place, and update old2new pointers mapping. */
-    new_idx = edge_idx + totedge - 1;
-    ed = edges_copy + totedge - 1;
-    edp = edges_pool + totedge - 1; /* old, org pointer */
-    for (i = totedge; i--; new_idx--, ed--, edp--) {
-      BMEdge *new_edp = edges_pool[*new_idx];
-      *new_edp = *ed;
-      eptr_map->add(*edp, new_edp);
-#if 0
-      printf(
-          "mapping edge from %d to %d (%p/%p to %p)\n", i, *new_idx, *edp, edges_pool[i], new_edp);
-#endif
-      if (cd_edge_pyptr != -1) {
-        void **pyptr = static_cast<void **>(
-            BM_ELEM_CD_GET_VOID_P(((BMElem *)new_edp), cd_edge_pyptr));
-        *pyptr = pyptrs[*new_idx];
-      }
-    }
-    bm->elem_index_dirty |= BM_EDGE;
-    bm->elem_table_dirty |= BM_EDGE;
-
-    MEM_delete(edges_copy);
-    if (pyptrs) {
-      MEM_delete(pyptrs);
-    }
-  }
-
-  /* Remap Faces */
-  if (face_idx) {
-    BMFace **faces_pool, *faces_copy, **fap;
-    const int totface = bm->totface;
-    int i;
-    const uint *new_idx;
-    /* Special case: Python uses custom data layers to hold PyObject references.
-     * These have to be kept in place, else the PyObjects we point to, won't point back to us. */
-    const int cd_poly_pyptr = CustomData_get_offset(&bm->pdata, CD_BM_ELEM_PYPTR);
-
-    /* Make a copy of all vertices. */
-    faces_pool = bm->ftable;
-    faces_copy = MEM_new_array_uninitialized<BMFace>(totface, __func__);
-    void **pyptrs = (cd_poly_pyptr != -1) ?
-                        MEM_new_array_uninitialized<void *>(totface, __func__) :
-                        nullptr;
-    for (i = totface, fa = faces_copy + totface - 1, fap = faces_pool + totface - 1; i--;
-         fa--, fap--)
-    {
-      *fa = **fap;
-      if (cd_poly_pyptr != -1) {
-        void **pyptr = static_cast<void **>(BM_ELEM_CD_GET_VOID_P(((BMElem *)fa), cd_poly_pyptr));
-        pyptrs[i] = *pyptr;
-      }
-    }
-
-    /* Init the old-to-new vert pointers mapping. */
-    fptr_map = MEM_new<Map<BMFace *, BMFace *>>(__func__);
-    fptr_map->reserve(totface);
-
-    /* Copy back verts to their new place, and update old2new pointers mapping. */
-    new_idx = face_idx + totface - 1;
-    fa = faces_copy + totface - 1;
-    fap = faces_pool + totface - 1; /* old, org pointer */
-    for (i = totface; i--; new_idx--, fa--, fap--) {
-      BMFace *new_fap = faces_pool[*new_idx];
-      *new_fap = *fa;
-      fptr_map->add(*fap, new_fap);
-      if (cd_poly_pyptr != -1) {
-        void **pyptr = static_cast<void **>(
-            BM_ELEM_CD_GET_VOID_P(((BMElem *)new_fap), cd_poly_pyptr));
-        *pyptr = pyptrs[*new_idx];
-      }
-    }
-
-    bm->elem_index_dirty |= BM_FACE | BM_LOOP;
-    bm->elem_table_dirty |= BM_FACE;
-
-    MEM_delete(faces_copy);
-    if (pyptrs) {
-      MEM_delete(pyptrs);
-    }
-  }
-
-  /* And now, fix all vertices/edges/faces/loops pointers! */
-  /* Verts' pointers, only edge pointers... */
-  if (eptr_map) {
-    BM_ITER_MESH (ve, &iter, bm, BM_VERTS_OF_MESH) {
-      // printf("Vert e: %p -> %p\n", ve->e, BLI_ghash_lookup(eptr_map, ve->e));
-      if (ve->e) {
-        ve->e = eptr_map->lookup(ve->e);
+    BMVert *v;
+    BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
+      if (v->e) {
+        v->e = edge(v->e);
       }
     }
   }
-
-  /* Edges' pointers, only vert pointers (as we don't mess with loops!),
-   * and - ack! - edge pointers,
-   * as we have to handle disk-links. */
-  if (vptr_map || eptr_map) {
-    BM_ITER_MESH (ed, &iter, bm, BM_EDGES_OF_MESH) {
-      if (vptr_map) {
-#if 0
-        printf("Edge v1: %p -> %p\n", ed->v1, BLI_ghash_lookup(vptr_map, ed->v1));
-        printf("Edge v2: %p -> %p\n", ed->v2, BLI_ghash_lookup(vptr_map, ed->v2));
-#endif
-        ed->v1 = vptr_map->lookup(ed->v1);
-        ed->v2 = vptr_map->lookup(ed->v2);
+  if (vert_idx || edge_idx) {
+    BMEdge *e;
+    BM_ITER_MESH (e, &iter, bm, BM_EDGES_OF_MESH) {
+      if (vert_idx) {
+        e->v1 = vertex(e->v1);
+        e->v2 = vertex(e->v2);
       }
-      if (eptr_map) {
-#if 0
-        printf("Edge v1_disk_link prev: %p -> %p\n",
-               ed->v1_disk_link.prev,
-               BLI_ghash_lookup(eptr_map, ed->v1_disk_link.prev));
-        printf("Edge v1_disk_link next: %p -> %p\n",
-               ed->v1_disk_link.next,
-               BLI_ghash_lookup(eptr_map, ed->v1_disk_link.next));
-        printf("Edge v2_disk_link prev: %p -> %p\n",
-               ed->v2_disk_link.prev,
-               BLI_ghash_lookup(eptr_map, ed->v2_disk_link.prev));
-        printf("Edge v2_disk_link next: %p -> %p\n",
-               ed->v2_disk_link.next,
-               BLI_ghash_lookup(eptr_map, ed->v2_disk_link.next));
-#endif
-        ed->v1_disk_link.prev = eptr_map->lookup(ed->v1_disk_link.prev);
-        ed->v1_disk_link.next = eptr_map->lookup(ed->v1_disk_link.next);
-        ed->v2_disk_link.prev = eptr_map->lookup(ed->v2_disk_link.prev);
-        ed->v2_disk_link.next = eptr_map->lookup(ed->v2_disk_link.next);
+      if (edge_idx) {
+        e->v1_disk_link.prev = edge(e->v1_disk_link.prev);
+        e->v1_disk_link.next = edge(e->v1_disk_link.next);
+        e->v2_disk_link.prev = edge(e->v2_disk_link.prev);
+        e->v2_disk_link.next = edge(e->v2_disk_link.next);
       }
     }
   }
-
-  /* Faces' pointers (loops, in fact), always needed... */
-  BM_ITER_MESH (fa, &iter, bm, BM_FACES_OF_MESH) {
-    BM_ITER_ELEM (lo, &iterl, fa, BM_LOOPS_OF_FACE) {
-      if (vptr_map) {
-        // printf("Loop v: %p -> %p\n", lo->v, BLI_ghash_lookup(vptr_map, lo->v));
-        lo->v = vptr_map->lookup(lo->v);
+  BMFace *f;
+  BM_ITER_MESH (f, &iter, bm, BM_FACES_OF_MESH) {
+    BMLoop *loop = BM_FACE_FIRST_LOOP(f);
+    do {
+      if (vert_idx) {
+        loop->v = vertex(loop->v);
       }
-      if (eptr_map) {
-        // printf("Loop e: %p -> %p\n", lo->e, BLI_ghash_lookup(eptr_map, lo->e));
-        lo->e = eptr_map->lookup(lo->e);
+      if (edge_idx) {
+        loop->e = edge(loop->e);
       }
-      if (fptr_map) {
-        // printf("Loop f: %p -> %p\n", lo->f, BLI_ghash_lookup(fptr_map, lo->f));
-        lo->f = fptr_map->lookup(lo->f);
+      if (face_idx) {
+        loop->f = face(loop->f);
       }
+    } while ((loop = loop->next) != BM_FACE_FIRST_LOOP(f));
+  }
+  for (BMEditSelection &item : bm->selected) {
+    if (vert_idx && item.htype == BM_VERT) {
+      item.ele = reinterpret_cast<BMElem *>(vertex(reinterpret_cast<BMVert *>(item.ele)));
+    }
+    else if (edge_idx && item.htype == BM_EDGE) {
+      item.ele = reinterpret_cast<BMElem *>(edge(reinterpret_cast<BMEdge *>(item.ele)));
+    }
+    else if (face_idx && item.htype == BM_FACE) {
+      item.ele = reinterpret_cast<BMElem *>(face(reinterpret_cast<BMFace *>(item.ele)));
     }
   }
-
-  /* Selection history */
-  {
-    for (BMEditSelection &ese : bm->selected) {
-      switch (ese.htype) {
-        case BM_VERT:
-          if (vptr_map) {
-            ese.ele = reinterpret_cast<BMElem *>(
-                vptr_map->lookup(reinterpret_cast<BMVert *>(ese.ele)));
-          }
-          break;
-        case BM_EDGE:
-          if (eptr_map) {
-            ese.ele = reinterpret_cast<BMElem *>(
-                eptr_map->lookup(reinterpret_cast<BMEdge *>(ese.ele)));
-          }
-          break;
-        case BM_FACE:
-          if (fptr_map) {
-            ese.ele = reinterpret_cast<BMElem *>(
-                fptr_map->lookup(reinterpret_cast<BMFace *>(ese.ele)));
-          }
-          break;
-      }
-    }
+  if (face_idx && bm->act_face) {
+    bm->act_face = face(bm->act_face);
   }
-
-  if (fptr_map) {
-    if (bm->act_face) {
-      bm->act_face = fptr_map->lookup(bm->act_face);
-    }
+  for (const int i : vertices.index_range()) {
+    BM_elem_index_set(bm->vtable[i], vertices[i]);
   }
-
-  MEM_delete(vptr_map);
-  MEM_delete(eptr_map);
-  MEM_delete(fptr_map);
+  for (const int i : edges.index_range()) {
+    BM_elem_index_set(bm->etable[i], edges[i]);
+  }
+  for (const int i : faces.index_range()) {
+    BM_elem_index_set(bm->ftable[i], faces[i]);
+  }
 }
 
 void BM_mesh_rebuild(BMesh *bm,

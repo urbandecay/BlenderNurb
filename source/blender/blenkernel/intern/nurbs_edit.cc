@@ -43,40 +43,53 @@ struct EditStateStorage {
 };
 }  // namespace detail
 
+/* Validated geometry has unique IDs. Checking a selection only needs membership,
+ * never the vertex-to-edge and edge-to-face adjacency tables. */
+static bool selection_on_valid_geometry(const NurbsGeometry &geometry,
+                                        const SelectionState &selection,
+                                        std::string *r_error)
+{
+  const auto present = [](const auto &elements, const auto &selected) {
+    int64_t remaining = selected.size();
+    if (remaining == 0) {
+      return true;
+    }
+    for (const auto &element : elements) {
+      if (selected.contains(element.id) && --remaining == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool vertices = present(geometry.vertices, selection.vertices);
+  const bool edges = present(geometry.edges, selection.edges);
+  const bool faces = present(geometry.faces, selection.faces);
+  return control_point_selection_validate(geometry, selection, r_error) &&
+         selection_validate(selection, [&](const ElementRef element) {
+           switch (element.domain) {
+             case ElementDomain::Vertex:
+               return vertices;
+             case ElementDomain::Edge:
+               return edges;
+             case ElementDomain::Face:
+               return faces;
+           }
+           return false;
+         }, r_error);
+}
+
 static bool source_validate(const NurbsGeometry &geometry,
                             const SelectionState &selection,
                             std::string *r_error)
 {
-  if (r_error != nullptr) {
-    r_error->clear();
-  }
-  auto fail = [&](const char *message) {
-    if (r_error != nullptr) {
-      *r_error = message;
+  if (geometry.stored_selection != nullptr) {
+    if (r_error) {
+      *r_error = "NURBS edit snapshots must keep selection in the live selection state";
     }
     return false;
-  };
-  if (geometry.stored_selection != nullptr) {
-    return fail("NURBS edit snapshots must keep selection in the live selection state");
   }
-  const auto index = TopologyIndex::build(geometry, r_error);
-  if (!index) {
-    return false;
-  }
-  return control_point_selection_validate(geometry, selection, r_error) && selection_validate(
-      selection,
-      [&](const ElementRef element) {
-        switch (element.domain) {
-          case ElementDomain::Vertex:
-            return index->vertex(element.id) != nullptr;
-          case ElementDomain::Edge:
-            return index->edge(element.id) != nullptr;
-          case ElementDomain::Face:
-            return index->face(element.id) != nullptr;
-        }
-        return false;
-      },
-      r_error);
+  return geometry_validate_structure(geometry, r_error) &&
+         selection_on_valid_geometry(geometry, selection, r_error);
 }
 
 static bool snapshot_validate(const EditSnapshot &snapshot, std::string *r_error)
@@ -265,14 +278,21 @@ std::unique_ptr<EditData> EditData::create(const NurbsGeometry &geometry,
   if (!geometry_validate_structure(geometry, r_error)) {
     return nullptr;
   }
+  return copy_validated_geometry(geometry, selection, r_error);
+}
+
+std::unique_ptr<EditData> EditData::copy_validated_geometry(const NurbsGeometry &geometry,
+                                                            const SelectionState &selection,
+                                                            std::string *r_error)
+{
+  if (!selection_on_valid_geometry(geometry, selection, r_error)) {
+    return nullptr;
+  }
   EditSnapshot snapshot;
   snapshot.geometry.reset(geometry_copy(&geometry));
   selection_storage_free(snapshot.geometry->stored_selection);
   snapshot.geometry->stored_selection = nullptr;
   snapshot.selection = selection;
-  if (!snapshot_validate(snapshot, r_error)) {
-    return nullptr;
-  }
   return std::unique_ptr<EditData>(new EditData(std::move(snapshot)));
 }
 
@@ -373,7 +393,7 @@ bool EditData::commit_selection(SelectionState selection,
                                 const ReadSnapshot &expected_state,
                                 std::string *r_error)
 {
-  if (!source_validate(expected_state.geometry(), selection, r_error)) {
+  if (!selection_on_valid_geometry(expected_state.geometry(), selection, r_error)) {
     return false;
   }
   std::shared_ptr<const ObjectEvaluation> previous_evaluation;
@@ -510,7 +530,71 @@ bool curve_validate_source(const Curve &curve, std::string *r_error)
   return geometry_validate_structure(*curve.nurbs_geometry, r_error);
 }
 
+bool geometry_display_inputs_equal(const NurbsGeometry &a, const NurbsGeometry &b)
+{
+  const auto equal_list = []<typename T>(
+                              const ListBaseT<T> &left, const ListBaseT<T> &right, const auto &equal) {
+    const T *x = static_cast<const T *>(left.first);
+    const T *y = static_cast<const T *>(right.first);
+    for (; x && y; x = x->next, y = y->next) {
+      if (x->id != y->id || !equal(*x, *y)) {
+        return false;
+      }
+    }
+    return !x && !y;
+  };
+  const auto equal_buffer = [](const auto *x, const auto *y, const int count) {
+    return count == 0 || std::memcmp(x, y, sizeof(*x) * count) == 0;
+  };
+  if (a.next_id != b.next_id ||
+      !equal_list(a.vertices, b.vertices, [&](const auto &x, const auto &y) {
+        return equal_buffer(&x.tolerance, &y.tolerance, 1) && equal_buffer(x.position, y.position, 3);
+      }) ||
+      !equal_list(a.edges, b.edges, [&](const auto &x, const auto &y) {
+        return x.curve_id == y.curve_id && equal_buffer(&x.tolerance, &y.tolerance, 1) &&
+               equal_buffer(x.vertex_ids, y.vertex_ids, 2) &&
+               equal_buffer(x.parameter_range, y.parameter_range, 2);
+      }) ||
+      !equal_list(a.curves, b.curves, [&](const auto &x, const auto &y) {
+        return x.dimension == y.dimension && x.order == y.order &&
+               x.knots_num == y.knots_num && x.points_num == y.points_num &&
+               equal_buffer(x.knots, y.knots, x.knots_num) &&
+               equal_buffer(x.points, y.points, x.points_num);
+      }) ||
+      !equal_list(a.surfaces, b.surfaces, [&](const auto &x, const auto &y) {
+        return x.points_u == y.points_u && x.points_v == y.points_v &&
+               x.order_u == y.order_u && x.order_v == y.order_v &&
+               x.knots_u_num == y.knots_u_num && x.knots_v_num == y.knots_v_num &&
+               x.points_num == y.points_num && x.texture_projection == y.texture_projection &&
+               equal_buffer(x.texture_domain, y.texture_domain, 2) &&
+               equal_buffer(x.knots_u, y.knots_u, x.knots_u_num) &&
+               equal_buffer(x.knots_v, y.knots_v, x.knots_v_num) &&
+               equal_buffer(x.points, y.points, x.points_num);
+      }))
+  {
+    return false;
+  }
+  const auto equal_use = [&](const NurbsTopologyEdgeUse &x, const NurbsTopologyEdgeUse &y) {
+    return x.edge_id == y.edge_id && x.pcurve_id == y.pcurve_id && equal_buffer(&x.tolerance, &y.tolerance, 1) &&
+           x.reversed == y.reversed && x.flag == y.flag;
+  };
+  const auto equal_loop = [&](const NurbsTopologyLoop &x, const NurbsTopologyLoop &y) {
+    return x.is_inner == y.is_inner && equal_list(x.edge_uses, y.edge_uses, equal_use);
+  };
+  return equal_list(a.faces, b.faces, [&](const auto &x, const auto &y) {
+    return x.surface_id == y.surface_id && x.orientation == y.orientation &&
+           equal_buffer(&x.tolerance, &y.tolerance, 1) && x.material_index == y.material_index &&
+           equal_list(x.loops, y.loops, equal_loop);
+  });
+}
+
 std::unique_ptr<EvaluationSource> curve_eval_source_capture(const Curve &curve)
+{
+  return curve_eval_source_capture(curve, nullptr);
+}
+
+std::unique_ptr<EvaluationSource> curve_eval_source_capture(const Curve &curve,
+                                                           const ReadSnapshot *previous)
 {
   if (curve.nurbs_eval_source != nullptr) {
     return std::make_unique<EvaluationSource>(*curve.nurbs_eval_source);
@@ -533,7 +617,19 @@ std::unique_ptr<EvaluationSource> curve_eval_source_capture(const Curve &curve)
     if (!selection) {
       return result;
     }
-    const auto state = EditData::create(*curve.nurbs_geometry, *selection, &result->error);
+    /* The owner has passed the full structure and stored selection checks above.
+     * Retain immutable storage only after comparing the entire source, including IDs,
+     * material slots, UV domains and the ordering of every edge use. A new state
+     * is required even on a hit so stale snapshot identities can never match it. */
+    if (previous && geometry_display_inputs_equal(*curve.nurbs_geometry, previous->geometry())) {
+      if (!selection_on_valid_geometry(*curve.nurbs_geometry, *selection, &result->error)) {
+        return result;
+      }
+      result->snapshot = ReadSnapshot(std::shared_ptr<const detail::EditStateStorage>(
+          new detail::EditStateStorage(previous->state_->geometry, *selection, 1)));
+      return result;
+    }
+    const auto state = EditData::copy_validated_geometry(*curve.nurbs_geometry, *selection, &result->error);
     if (!state) {
       return result;
     }
@@ -566,7 +662,7 @@ bool curve_edit_begin(Curve &curve, std::string *r_error)
   if (!selection) {
     return false;
   }
-  std::unique_ptr<EditData> edit = EditData::create(*curve.nurbs_geometry, *selection, r_error);
+  std::unique_ptr<EditData> edit = EditData::copy_validated_geometry(*curve.nurbs_geometry, *selection, r_error);
   if (!edit) {
     return false;
   }

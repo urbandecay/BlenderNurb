@@ -35,6 +35,10 @@ struct EditStateStorage;
 
 class EditData;
 struct ObjectEvaluation;
+struct EvaluationSource;
+
+/** Compare every display input of two structurally validated sources, excluding selection. */
+bool geometry_display_inputs_equal(const NurbsGeometry &a, const NurbsGeometry &b);
 
 /**
  * Immutable geometry/selection/revision read lease. Retains its data across commits and edit-owner
@@ -51,6 +55,8 @@ class ReadSnapshot {
 
  private:
   friend class EditData;
+  friend std::unique_ptr<EvaluationSource> curve_eval_source_capture(
+      const Curve &, const ReadSnapshot *);
   explicit ReadSnapshot(std::shared_ptr<const detail::EditStateStorage> state);
   std::shared_ptr<const detail::EditStateStorage> state_;
 };
@@ -102,6 +108,10 @@ struct EvaluationSource {
  * native source, or a retained source lease. No mutation, flushing or editor notification.
  */
 std::unique_ptr<EvaluationSource> curve_eval_source_capture(const Curve &curve);
+/** Keep a fresh lease and restored selection, sharing only identical immutable coefficients
+ * and topology with the prior validated source of this dependency graph. */
+std::unique_ptr<EvaluationSource> curve_eval_source_capture(const Curve &curve,
+                                                           const ReadSnapshot *previous);
 
 /** Approximate owned storage for native undo budgeting; excludes allocator overhead and caches. */
 size_t snapshot_memory_size(const EditSnapshot &snapshot);
@@ -160,6 +170,13 @@ class EditData {
   std::shared_ptr<const ObjectEvaluation> prepared_evaluation(const ReadSnapshot &source) const;
 
  private:
+  friend std::unique_ptr<EvaluationSource> curve_eval_source_capture(
+      const Curve &, const ReadSnapshot *);
+  friend bool curve_edit_begin(Curve &curve, std::string *r_error);
+  /** Only after validating the exact persistent geometry in this call. */
+  static std::unique_ptr<EditData> copy_validated_geometry(const NurbsGeometry &geometry,
+                                                           const SelectionState &selection,
+                                                           std::string *r_error);
   explicit EditData(EditSnapshot snapshot);
   bool commit_impl(EditSnapshot candidate,
                    uint64_t expected_revision,

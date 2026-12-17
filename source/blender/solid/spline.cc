@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "SOL_spline.hh"
+#include "spline_sampling.hh"
 
 #include "BLI_array.hh"
 
@@ -79,7 +80,52 @@ bool validate_poles(const std::vector<Vec3> &poles,
 struct Basis {
   size_t first;
   Array<long double, 8> values, derivatives;
+
+  Basis(const size_t start, const size_t size) : first(start), values(size), derivatives(size) {}
 };
+
+/* Keep the short recurrence bounds constant on linear, quadratic and cubic spans. */
+template<size_t Degree = 0>
+std::optional<Basis> span_basis(const std::vector<double> &knots,
+                                const size_t span,
+                                const size_t degree,
+                                const double parameter)
+{
+  const size_t p = Degree ? Degree : degree;
+  std::optional<Basis> result(std::in_place, span - p, p + 1);
+  auto &values = result->values;
+  auto &derivatives = result->derivatives;
+  Array<long double, 8> left(p + 1), right(p + 1);
+  values[0] = 1;
+  const auto advance = [&](size_t j) {
+    left[j] = static_cast<long double>(parameter) - knots[span + 1 - j];
+    right[j] = static_cast<long double>(knots[span + j]) - parameter;
+    long double saved = 0;
+    for (size_t r = 0; r < j; ++r) {
+      const long double denominator = right[r + 1] + left[j - r];
+      const long double term = denominator == 0 ? 0 : values[r] / denominator;
+      values[r] = saved + right[r + 1] * term;
+      saved = left[j - r] * term;
+    }
+    values[j] = saved;
+  };
+  for (size_t j = 1; j < p; ++j) {
+    advance(j);
+  }
+  // The derivative uses the degree-(p-1) values already computed by the recurrence.
+  // Adjacent derivatives use the same quotient with opposite signs.
+  long double previous = 0;
+  for (size_t j = 0; j < p; ++j) {
+    const size_t i = result->first + j + 1;
+    const long double denominator = static_cast<long double>(knots[i + p]) - knots[i];
+    const long double term = denominator != 0 ? p * values[j] / denominator : 0;
+    derivatives[j] = previous - term;
+    previous = term;
+  }
+  derivatives[p] = previous;
+  advance(p);
+  return result;
+}
 
 /* Independently implemented Cox-de Boor recurrence and the derivative identity
  * N'_(i,p) = p*N_(i,p-1)/(U_(i+p)-U_i)
@@ -107,41 +153,20 @@ std::optional<Basis> basis(const std::vector<double> &knots,
     span = size_t(std::upper_bound(knots.begin() + p, knots.begin() + count + 1, parameter) -
                   knots.begin()) - 1;
   }
-  Basis result{span - p, Array<long double, 8>(p + 1, 0.L), Array<long double, 8>(p + 1, 0.L)};
-  Array<long double, 8> left(p + 1), right(p + 1);
-  result.values[0] = 1;
-  const auto advance = [&](size_t j) {
-    left[j] = static_cast<long double>(parameter) - knots[span + 1 - j];
-    right[j] = static_cast<long double>(knots[span + j]) - parameter;
-    long double saved = 0;
-    for (size_t r = 0; r < j; ++r) {
-      const long double denominator = right[r + 1] + left[j - r];
-      const long double term = denominator == 0 ? 0 : result.values[r] / denominator;
-      result.values[r] = saved + right[r + 1] * term;
-      saved = left[j - r] * term;
-    }
-    result.values[j] = saved;
-  };
-  for (size_t j = 1; j < p; ++j) {
-    advance(j);
+  switch (p) {
+    case 1:
+      return span_basis<1>(knots, span, p, parameter);
+    case 2:
+      return span_basis<2>(knots, span, p, parameter);
+    case 3:
+      return span_basis<3>(knots, span, p, parameter);
+    default:
+      return span_basis(knots, span, p, parameter);
   }
-  // The derivative uses the degree-(p-1) values already computed by the recurrence.
-  for (size_t j = 0; j <= p; ++j) {
-    const size_t i = result.first + j;
-    const long double first_den = static_cast<long double>(knots[i + p]) - knots[i];
-    const long double last_den = static_cast<long double>(knots[i + p + 1]) - knots[i + 1];
-    if (j && first_den != 0) {
-      result.derivatives[j] += p * result.values[j - 1] / first_den;
-    }
-    if (j < p && last_den != 0) {
-      result.derivatives[j] -= p * result.values[j] / last_den;
-    }
-  }
-  advance(p);
-  return result;
 }
 
-struct Homogeneous {
+/* A curve has only one parameter. Keep the unused second derivative direction zero. */
+template<bool IsSurface> struct Homogeneous {
   std::array<long double, 3> point{}, du{}, dv{};
   long double weight = 0, u_weight = 0, v_weight = 0;
 
@@ -153,11 +178,15 @@ struct Homogeneous {
   {
     weight += w * value;
     u_weight += w * u_value;
-    v_weight += w * v_value;
+    if constexpr (IsSurface) {
+      v_weight += w * v_value;
+    }
     for (int i = 0; i < 3; ++i) {
       point[i] += w * value * pole[i];
       du[i] += w * u_value * pole[i];
-      dv[i] += w * v_value * pole[i];
+      if constexpr (IsSurface) {
+        dv[i] += w * v_value * pole[i];
+      }
     }
   }
 
@@ -167,12 +196,14 @@ struct Homogeneous {
       fail(error, "Spline homogeneous denominator is not finite and positive");
       return {};
     }
-    SplineSurfaceSample result;
+    SplineSurfaceSample result{};
     for (int i = 0; i < 3; ++i) {
       const long double position = point[i] / weight;
       result.position[i] = double(position);
       result.u_derivative[i] = double((du[i] - position * u_weight) / weight);
-      result.v_derivative[i] = double((dv[i] - position * v_weight) / weight);
+      if constexpr (IsSurface) {
+        result.v_derivative[i] = double((dv[i] - position * v_weight) / weight);
+      }
     }
     if (!finite(result.position) || !finite(result.u_derivative) || !finite(result.v_derivative)) {
       fail(error, "Spline evaluation exceeds the finite result range");
@@ -276,9 +307,16 @@ std::optional<SplineCurveSample> evaluate_spline(const RationalBSplineCurve &spl
                                                 const double parameter,
                                                 std::string *error)
 {
-  if (!validate_spline(spline, error)) {
+  return detail::CurveSampler(spline, error).sample(parameter, error);
+}
+
+std::optional<SplineCurveSample> detail::CurveSampler::sample(
+    double parameter, std::string *error) const
+{
+  if (!data_) {
     return {};
   }
+  const auto &spline = *data_;
   const auto b = basis(spline.knots, spline.poles.size(), spline.degree, parameter, error);
   if (!b) {
     return {};
@@ -287,7 +325,7 @@ std::optional<SplineCurveSample> evaluate_spline(const RationalBSplineCurve &spl
   for (size_t j = 0; j < b->values.size(); ++j) {
     scale = std::max(scale, spline.weights[b->first + j]);
   }
-  Homogeneous sum;
+  Homogeneous<false> sum;
   for (size_t j = 0; j < b->values.size(); ++j) {
     const size_t i = b->first + j;
     sum.add(spline.poles[i],
@@ -307,9 +345,16 @@ std::optional<SplineSurfaceSample> evaluate_spline(const RationalBSplineSurface 
                                                   const double v,
                                                   std::string *error)
 {
-  if (!validate_spline(spline, error)) {
+  return detail::SurfaceSampler(spline, error).sample(u, v, error);
+}
+
+std::optional<SplineSurfaceSample> detail::SurfaceSampler::sample(
+    double u, double v, std::string *error) const
+{
+  if (!data_) {
     return {};
   }
+  const auto &spline = *data_;
   const auto bu = basis(spline.u_knots, spline.u_count, spline.u_degree, u, error);
   if (!bu) {
     return {};
@@ -325,7 +370,7 @@ std::optional<SplineSurfaceSample> evaluate_spline(const RationalBSplineSurface 
       scale = std::max(scale, spline.weights[k]);
     }
   }
-  Homogeneous sum;
+  Homogeneous<true> sum;
   for (size_t j = 0; j < bv->values.size(); ++j) {
     for (size_t i = 0; i < bu->values.size(); ++i) {
       const size_t k = (bv->first + j) * spline.u_count + bu->first + i;

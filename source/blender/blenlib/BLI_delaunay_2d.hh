@@ -208,6 +208,14 @@ template<typename T> class CDT_result {
   uint32_t face_edge_offset;
 };
 
+/** Even-odd fill with vertex and constraint provenance. Unlike the full output,
+ * this leaves face_orig empty for callers that assign the source face themselves. */
+CDT_result<double> delaunay_2d_calc_with_boundary_ids(const CDT_input<double> &input);
+
+/** Even-odd surface tessellation. Keep every vertex, face and constraint ID,
+ * omitting unconstrained edges and the per-triangle input face lists. */
+CDT_result<double> delaunay_2d_calc_for_surface(const CDT_input<double> &input);
+
 CDT_result<double> delaunay_2d_calc(const CDT_input<double> &input, CDT_output_type output_type);
 
 #ifdef WITH_GMP

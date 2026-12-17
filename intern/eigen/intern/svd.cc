@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <memory>
 
 #include <Eigen/Core>
 #include <Eigen/Dense>
@@ -116,10 +118,37 @@ bool EIG_svd_solve_least_squares_double(const int rows,
    * Keep the existing conditioning checks and retry borderline systems with Jacobi. */
   if (std::min(rows, columns) >= 48) {
 #if EIGEN_VERSION_AT_LEAST(5, 0, 0)
-    Eigen::BDCSVD<Eigen::MatrixXd, Eigen::ComputeThinU | Eigen::ComputeThinV> svd(a);
+    using Decomposition = Eigen::BDCSVD<Eigen::MatrixXd, Eigen::ComputeThinU | Eigen::ComputeThinV>;
+    const auto decompose = [&]() { return std::make_unique<Decomposition>(a); };
 #else
-    Eigen::BDCSVD<Eigen::MatrixXd> svd(a, Eigen::ComputeThinU | Eigen::ComputeThinV);
+    using Decomposition = Eigen::BDCSVD<Eigen::MatrixXd>;
+    const auto decompose = [&]() {
+      return std::make_unique<Decomposition>(a, Eigen::ComputeThinU | Eigen::ComputeThinV);
+    };
 #endif
+    /* Moving fit targets can leave every basis coefficient unchanged. Retain
+     * only the most recent fitting system on this thread. Never cache the
+     * right hand side, rank decision, tolerance check or solution. */
+    struct LastSystem {
+      Matrix coefficients;
+      std::unique_ptr<Decomposition> decomposition;
+    };
+    static thread_local LastSystem last;
+    std::unique_ptr<Decomposition> temporary;
+    if (rows <= 512 && columns <= 256) {
+      if (!last.decomposition || last.coefficients.rows() != rows ||
+          last.coefficients.cols() != columns ||
+          std::memcmp(last.coefficients.data(), matrix, sizeof(double) * rows * columns) != 0)
+      {
+        last.decomposition.reset();
+        last.coefficients = a;
+        last.decomposition = decompose();
+      }
+    }
+    else {
+      temporary = decompose();
+    }
+    auto &svd = temporary ? *temporary : *last.decomposition;
     if (solve(svd)) {
       return true;
     }

@@ -91,7 +91,9 @@ std::optional<GeometryTransformResult> transform_curve_control_points(
  * Other coefficients, topology and selection are retained. Explicit quad reparameterization
  * allocates private supports/p-curves and changes their basis, weights and parameter domains.
  *
- * The input is never modified. Unsupported interior-trim deformation, inconsistent
+ * A verified rational octant supports a common affine edit of its three junctions,
+ * surface and incident curves. The input is never modified.
+ * Unsupported interior-trim deformation, inconsistent
  * ownership, non-affine/non-finite matrices and exceeded arithmetic budgets reject atomically.
  * Tolerances of affected components scale conservatively by the largest supplied linear norm
  * (at least one, including the unchanged part) plus twice the reported coefficient roundoff.

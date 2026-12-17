@@ -2578,4 +2578,199 @@ TEST(NurbsCircularArc, RejectDegenerateAndNonfiniteInput)
   EXPECT_FALSE(circular_arc_through_points({0, 0, 0}, {0, 0, 0}, {1, 0, 0}));
 }
 
+TEST(nurbs_geometry, BoundaryBasisCacheExactHitInvalidationAndFailure)
+{
+  GeometryPtr source = make_fixture(false);
+  const NurbsTopologyEdge &source_edge = *first(source->edges);
+  NurbsCurveGeometry *source_curve = nullptr;
+  for (NurbsCurveGeometry &curve : source->curves) {
+    if (curve.id == source_edge.curve_id) {
+      source_curve = &curve;
+      break;
+    }
+  }
+  ASSERT_NE(source_curve, nullptr);
+  reset_curve(*source_curve, 3, 2, 0.0, 1.0);
+  const double initial_knots[5] = {0.0, 0.0, 0.5, 1.0, 1.0};
+  std::copy_n(initial_knots, 5, source_curve->knots);
+  const NurbsTopologyVertex *source_start = nullptr;
+  const NurbsTopologyVertex *source_end = nullptr;
+  for (const NurbsTopologyVertex &vertex : source->vertices) {
+    if (vertex.id == source_edge.vertex_ids[0]) {
+      source_start = &vertex;
+    }
+    if (vertex.id == source_edge.vertex_ids[1]) {
+      source_end = &vertex;
+    }
+  }
+  ASSERT_NE(source_start, nullptr);
+  ASSERT_NE(source_end, nullptr);
+  for (const int axis : IndexRange(3)) {
+    source_curve->points[0].position[axis] = source_start->position[axis];
+    source_curve->points[1].position[axis] =
+        (source_start->position[axis] + source_end->position[axis]) * 0.5;
+    source_curve->points[2].position[axis] = source_end->position[axis];
+  }
+  for (int i = 0; i < source_curve->points_num; i++) {
+    source_curve->points[i].weight = 1.0;
+  }
+  const BoundaryEvaluationOptions options{16, 1000, 1.0e-12};
+  std::string error;
+  const auto initial = evaluate_boundaries(*source, options, &error);
+  ASSERT_TRUE(initial) << error;
+  ASSERT_GT(initial->curve_basis.size(), 0);
+
+  auto expect_same_output = [](const BoundaryEvaluation &a, const BoundaryEvaluation &b) {
+    EXPECT_EQ(a.positions, b.positions);
+    EXPECT_EQ(a.vertex_ids, b.vertex_ids);
+    ASSERT_EQ(a.edges.size(), b.edges.size());
+    for (const int64_t i : a.edges.index_range()) {
+      EXPECT_EQ(a.edges[i].edge_id, b.edges[i].edge_id);
+      EXPECT_EQ(a.edges[i].max_endpoint_deviation, b.edges[i].max_endpoint_deviation);
+      EXPECT_EQ(a.edges[i].max_weight_condition, b.edges[i].max_weight_condition);
+      ASSERT_EQ(a.edges[i].samples.size(), b.edges[i].samples.size());
+      for (const int64_t j : a.edges[i].samples.index_range()) {
+        EXPECT_EQ(a.edges[i].samples[j].parameter, b.edges[i].samples[j].parameter);
+        EXPECT_EQ(a.edges[i].samples[j].point_index, b.edges[i].samples[j].point_index);
+        EXPECT_EQ(a.edges[i].samples[j].curve_position, b.edges[i].samples[j].curve_position);
+        EXPECT_EQ(a.edges[i].samples[j].weight_condition,
+                  b.edges[i].samples[j].weight_condition);
+      }
+    }
+    ASSERT_EQ(a.uses.size(), b.uses.size());
+    for (const int64_t i : a.uses.index_range()) {
+      ASSERT_EQ(a.uses[i].parameters.size(), b.uses[i].parameters.size());
+      for (const int64_t j : a.uses[i].parameters.index_range()) {
+        EXPECT_EQ(a.uses[i].parameters[j], b.uses[i].parameters[j]);
+      }
+    }
+  };
+
+  const BoundaryEvaluationCache initial_cache{*source, options, *initial};
+  const auto hit = evaluate_boundaries(*source, options, &error, &initial_cache);
+  ASSERT_TRUE(hit) << error;
+  expect_same_output(*initial, *hit);
+  for (const auto &item : initial->curve_basis.items()) {
+    const auto *reused = hit->curve_basis.lookup_ptr(item.key);
+    ASSERT_NE(reused, nullptr);
+    EXPECT_EQ(reused->get(), item.value.get());
+  }
+
+  /* Weights affect rational points, but not the exact polynomial basis. Force the boundary
+   * samples to be recomputed while checking that their immutable basis remains reusable. */
+  GeometryPtr changed_weights(geometry_copy(source.get()), geometry_free);
+  const int64_t edge_id = first(source->edges)->id;
+  const int64_t curve_id = first(source->edges)->curve_id;
+  NurbsCurveGeometry *weighted_curve = nullptr;
+  for (NurbsCurveGeometry &curve : changed_weights->curves) {
+    if (curve.id == curve_id) {
+      weighted_curve = &curve;
+      break;
+    }
+  }
+  ASSERT_NE(weighted_curve, nullptr);
+  for (int i = 0; i < weighted_curve->points_num; i++) {
+    weighted_curve->points[i].weight = 2.0;
+  }
+  const auto weight_miss = evaluate_boundaries(*changed_weights, options, &error, &initial_cache);
+  ASSERT_TRUE(weight_miss) << error;
+  const auto *old_basis = initial->curve_basis.lookup_ptr(edge_id);
+  const auto *weight_basis = weight_miss->curve_basis.lookup_ptr(edge_id);
+  ASSERT_NE(old_basis, nullptr);
+  ASSERT_NE(weight_basis, nullptr);
+  EXPECT_EQ(weight_basis->get(), old_basis->get());
+  const auto uncached_weights = evaluate_boundaries(*changed_weights, options, &error);
+  ASSERT_TRUE(uncached_weights) << error;
+  expect_same_output(*uncached_weights, *weight_miss);
+
+  /* The count alone cannot distinguish trim samples at different parameters. */
+  BoundarySampleParameters extra;
+  extra.add_new(edge_id, Vector<double>{0.1});
+  const auto with_extra = evaluate_boundaries(*source, options, &error, nullptr, &extra);
+  ASSERT_TRUE(with_extra) << error;
+  const BoundaryEvaluationCache extra_cache{*source, options, *with_extra};
+  extra.lookup(edge_id)[0] = 0.11;
+  const auto moved_extra = evaluate_boundaries(*source, options, &error, &extra_cache, &extra);
+  const auto fresh_extra = evaluate_boundaries(*source, options, &error, nullptr, &extra);
+  ASSERT_TRUE(moved_extra) << error;
+  ASSERT_TRUE(fresh_extra) << error;
+  expect_same_output(*fresh_extra, *moved_extra);
+
+  /* A changed knot vector changes the basis key and sampling breakpoints. */
+  GeometryPtr changed_knots(geometry_copy(source.get()), geometry_free);
+  const NurbsTopologyEdge &edge = *first(changed_knots->edges);
+  NurbsCurveGeometry *knot_curve = nullptr;
+  for (NurbsCurveGeometry &curve : changed_knots->curves) {
+    if (curve.id == edge.curve_id) {
+      knot_curve = &curve;
+      break;
+    }
+  }
+  ASSERT_NE(knot_curve, nullptr);
+  ASSERT_EQ(knot_curve->points_num, 3);
+  ASSERT_EQ(knot_curve->order, 2);
+  const double changed_knot = 0.25;
+  knot_curve->knots[2] = changed_knot;
+  const NurbsTopologyVertex *start = nullptr;
+  const NurbsTopologyVertex *end = nullptr;
+  for (const NurbsTopologyVertex &vertex : changed_knots->vertices) {
+    if (vertex.id == edge.vertex_ids[0]) {
+      start = &vertex;
+    }
+    if (vertex.id == edge.vertex_ids[1]) {
+      end = &vertex;
+    }
+  }
+  ASSERT_NE(start, nullptr);
+  ASSERT_NE(end, nullptr);
+  for (const int axis : IndexRange(3)) {
+    knot_curve->points[0].position[axis] = start->position[axis];
+    knot_curve->points[1].position[axis] =
+        std::lerp(start->position[axis], end->position[axis], changed_knot);
+    knot_curve->points[2].position[axis] = end->position[axis];
+  }
+  for (int i = 0; i < knot_curve->points_num; i++) {
+    knot_curve->points[i].weight = 1.0;
+  }
+  const auto knot_miss = evaluate_boundaries(*changed_knots, options, &error, &initial_cache);
+  ASSERT_TRUE(knot_miss) << error;
+  const auto *knot_basis = knot_miss->curve_basis.lookup_ptr(edge.id);
+  ASSERT_NE(knot_basis, nullptr);
+  EXPECT_NE(knot_basis->get(), old_basis->get());
+  const auto uncached_knots = evaluate_boundaries(*changed_knots, options, &error);
+  ASSERT_TRUE(uncached_knots) << error;
+  expect_same_output(*uncached_knots, *knot_miss);
+
+  auto changed_options = options;
+  changed_options.segments_per_span = 17;
+  const auto options_miss = evaluate_boundaries(*source, changed_options, &error, &initial_cache);
+  ASSERT_TRUE(options_miss) << error;
+  const auto *options_basis = options_miss->curve_basis.lookup_ptr(source_edge.id);
+  ASSERT_NE(options_basis, nullptr);
+  const auto *initial_basis = initial->curve_basis.lookup_ptr(source_edge.id);
+  ASSERT_NE(initial_basis, nullptr);
+  EXPECT_NE(options_basis->get(), initial_basis->get());
+  const auto uncached_options = evaluate_boundaries(*source, changed_options, &error);
+  ASSERT_TRUE(uncached_options) << error;
+  expect_same_output(*uncached_options, *options_miss);
+
+  /* Invalid source weights still fail with a prior valid cache available. */
+  GeometryPtr invalid(geometry_copy(source.get()), geometry_free);
+  NurbsCurveGeometry *invalid_curve = nullptr;
+  for (NurbsCurveGeometry &curve : invalid->curves) {
+    if (curve.id == curve_id) {
+      invalid_curve = &curve;
+      break;
+    }
+  }
+  ASSERT_NE(invalid_curve, nullptr);
+  invalid_curve->points[0].weight = -1.0;
+  EXPECT_FALSE(evaluate_boundaries(*invalid, options, &error, &initial_cache));
+  EXPECT_NE(error.find("positive weights"), std::string::npos);
+  auto invalid_options = options;
+  invalid_options.segments_per_span = 0;
+  EXPECT_FALSE(evaluate_boundaries(*source, invalid_options, &error, &initial_cache));
+  EXPECT_FALSE(error.empty());
+}
+
 }  // namespace blender::bke::nurbs::tests

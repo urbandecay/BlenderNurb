@@ -56,6 +56,81 @@ else()
     message(WARNING "Unrecognized SMLib intersector. Using the original face pair loop.")
   endif()
 
+  # The intersection solver repeatedly samples quadratic-by-linear ruled surfaces.
+  # Give the compiler constant loop bounds for the two frequent jet orders, while
+  # retaining the kernel's original basis, knot-side, error and summation logic.
+  set(_srf_eval "${_smlib_source}/SMLib/src/NL_SrfNurb.cpp")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_srf_eval}")
+  file(SHA256 "${_srf_eval}" _srf_hash)
+  if(_srf_hash STREQUAL "c0ac312b91b29e0774dd691ac8bb2e2262505bfdef1163427acc4f45fa7acdcf")
+    file(READ "${_srf_eval}" _source)
+    string(FIND "${_source}" "NL_FLAG N_SrfBasisDerivs(" _start)
+    string(FIND "${_source}" "} /* end N_SrfBasisDerivs */" _end)
+    math(EXPR _length "${_end} - ${_start} + 1")
+    string(SUBSTRING "${_source}" ${_start} ${_length} _basis)
+    string(REPLACE "NL_FLAG N_SrfBasisDerivs("
+      "template<int Order> static NL_FLAG ruled_basis(" _special "${_basis}")
+    string(REPLACE "p = sur->p;" "p = 2; udr = vdr = Order; mfl = NL_TRUE;" _special "${_special}")
+    string(REPLACE "q = sur->q;" "q = 1;" _special "${_special}")
+    # Keep the vendor recurrence but specialize the derivative order and
+    # use a local 3-by-2 control block for the common ruled surface jet.
+    string(REPLACE "template<int Order>" "template<int Order, typename Matrix>" _special "${_special}")
+    string(REPLACE "NL_BASISDERIVATIVES&" "Matrix&" _special "${_special}")
+    string(REPLACE "N_ComputeDerivatives(p, mder, ndu, DU);"
+      "N_ComputeDerivativesImpl<Order>(2, Order, ndu, DU);" _special "${_special}")
+    string(REPLACE "N_ComputeDerivatives(q, mder, ndu, DV);"
+      "N_ComputeDerivativesImpl<1>(1, 1, ndu, DV);" _special "${_special}")
+    string(REPLACE "static NL_NOINLINE NL_VOID N_ComputeDerivativesImpl("
+      "static NL_INLINE NL_VOID N_ComputeDerivativesImpl(" _source "${_source}")
+    set(_dispatch [=[
+    if (sur->p == 2 && sur->q == 1 && mfl == NL_TRUE && udr == vdr) {
+        if (udr == 1) return ruled_basis<1>(sur,u,v,ufl,vfl,mfl,udr,vdr,BD,usp,vsp);
+        if (udr == 2) return ruled_basis<2>(sur,u,v,ufl,vfl,mfl,udr,vdr,BD,usp,vsp);
+    }
+]=])
+    string(REPLACE "NL_FLAG error = NL_NO;" "${_dispatch}NL_FLAG error = NL_NO;" _generic "${_basis}")
+    string(REPLACE "${_basis}" "${_special}\n\n${_generic}" _source "${_source}")
+    set(_matrix [=[
+  if (p == 2 && q == 1 && bUpper && udr == vdr) {
+    if (udr == 1) return N_ComputeDerivativeMatrixSpec(bNoW,bNoZ,TRUE,2,1,1,1,Pw,l2,l3,BD,SD);
+    if (udr == 2) return N_ComputeDerivativeMatrixSpec(bNoW,bNoZ,TRUE,2,1,2,2,Pw,l2,l3,BD,SD);
+  }
+]=])
+    set(_call "N_ComputeDerivativeMatrixSpec(bNoW, bNoZ, bUpper, p, q, udr, vdr, Pw, l2, l3, BD, SD);")
+    string(REPLACE "${_call}" "${_matrix}${_call}" _source "${_source}")
+    string(REPLACE "NL_INLINE NL_VOID N_ComputeDerivativeMatrixSpec"
+      "template<typename Matrix> NL_INLINE NL_VOID N_ComputeDerivativeMatrixSpec" _source "${_source}")
+    string(REPLACE "NL_BASISDERIVATIVES  & BD," "Matrix & BD," _source "${_source}")
+    set(_entry [=[
+template<int Order>
+static NL_FLAG ruled_jet(NL_SURFACE *sur, NL_PARAMETER u, NL_PARAMETER v,
+                          NL_FLAG ufl, NL_FLAG vfl, NL_POINT **SD)
+{
+    NL_REAL basis[Order+1][Order+1][3][2];
+    NL_INDEX usp, vsp;
+    const NL_FLAG error = ruled_basis<Order>(sur,u,v,ufl,vfl,NL_TRUE,Order,Order,basis,&usp,&vsp);
+    if (error == NL_YES) return error;
+    NL_CPOINT **Pw = sur->net->Pw;
+    N_ComputeDerivativeMatrixSpec(Pw[0][0].w == NL_NOW, Pw[0][0].z == NL_NOZ,
+                                  NL_TRUE, 2, 1, Order, Order, Pw, usp-2, vsp-1, basis, SD);
+    return error;
+}
+]=])
+    set(_entry_dispatch [=[
+    if (sur && sur->p == 2 && sur->q == 1 && mfl == NL_TRUE && udr == vdr) {
+        if (udr == 1) return ruled_jet<1>(sur,u,v,ufl,vfl,SD);
+        if (udr == 2) return ruled_jet<2>(sur,u,v,ufl,vfl,SD);
+    }
+]=])
+    string(REPLACE "NL_FLAG N_SrfDerivs\n  (" "${_entry}\nNL_FLAG N_SrfDerivs\n  (" _source "${_source}")
+    string(REPLACE "NL_PRIVATE NL_STRING rname = _T(\"N_SrfDerivs\");"
+      "${_entry_dispatch}NL_PRIVATE NL_STRING rname = _T(\"N_SrfDerivs\");" _source "${_source}")
+    set(_generated "${CMAKE_CURRENT_BINARY_DIR}/NL_SrfNurb.cpp")
+    file(CONFIGURE OUTPUT "${_generated}" CONTENT "@_source@" @ONLY)
+    list(REMOVE_ITEM _smlib_files "${_srf_eval}")
+    list(APPEND _smlib_files "${_generated}")
+  endif()
+
   add_library(bf_smlib_kernel STATIC ${_smlib_files})
   add_library(bf_smlib_api STATIC
     "${_smlib_source}/SM_API/src/SmApiBrep.cpp"

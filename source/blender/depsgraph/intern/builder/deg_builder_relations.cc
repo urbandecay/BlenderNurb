@@ -2294,6 +2294,11 @@ void DepsgraphRelationBuilder::build_object_data_geometry(Object *object)
   OperationKey object_select_key(
       &object->id, NodeType::BATCH_CACHE, OperationCode::GEOMETRY_SELECT_UPDATE);
   add_relation(object_data_select_key, object_select_key, "Data Selection -> Object Selection");
+  if (GS(obdata->name) == ID_CU_LEGACY) {
+    const OperationKey point_select_key(
+        obdata, NodeType::BATCH_CACHE, OperationCode::GEOMETRY_SELECT_UPDATE, "Curve Point Selection");
+    add_relation(point_select_key, object_select_key, "Curve Point Selection -> Object Selection");
+  }
   add_relation(
       geom_key, object_select_key, "Object Geometry -> Select Update", RELATION_FLAG_NO_FLUSH);
   /* Shading. */

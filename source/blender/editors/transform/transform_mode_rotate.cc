@@ -240,6 +240,12 @@ static void applyRotationValue(TransInfo *t,
     threading::parallel_for(IndexRange(tc->data_len), 1024, [&](const IndexRange range) {
       RotateMatrixCache rmc = {0};
       rmat_cache_init(&rmc, angle, axis, quadrant);
+      if (t->data_type == &TransConvertType_Curve && !(t->flag & T_PROP_EDIT) &&
+          !t->con.applyRot && !tc->data_ext && !range.is_empty())
+      {
+        rotate_curve_points(t, tc, MutableSpan(tc->data, tc->data_len).slice(range), rmc.mat);
+        return;
+      }
       for (const int i : range) {
         TransData *td = &tc->data[i];
         TransDataExtension *td_ext = tc->data_ext ? &tc->data_ext[i] : nullptr;

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 
 /** \file
  * \ingroup bke
@@ -14,6 +15,10 @@
 #include "BLI_math_matrix_types.hh"
 
 namespace blender::bke::nurbs {
+
+/** Exact support equality for reusing evaluated positions and derivatives. */
+bool surface_coefficients_identical(const NurbsSurfaceGeometry &a,
+                                    const NurbsSurfaceGeometry &b);
 
 struct SurfacePreviewPoint {
   double3 position;
@@ -31,16 +36,64 @@ struct SurfacePreviewTriangle {
   std::array<bool, 3> display_edges;
 };
 
+/** Share large display arrays across preview copies and renderer handoffs. Mutating the
+ * layout, repairing slivers or rotating normals must detach from the prior preview first. */
+template<typename T> class SharedPreviewArray {
+  std::shared_ptr<Vector<T>> data_ = std::make_shared<Vector<T>>();
+
+ public:
+  SharedPreviewArray() = default;
+  explicit SharedPreviewArray(Vector<T> &&values)
+      : data_(std::make_shared<Vector<T>>(std::move(values)))
+  {
+  }
+  bool operator==(const SharedPreviewArray &other) const
+  {
+    return data_ == other.data_ || *data_ == *other.data_;
+  }
+  const T *begin() const
+  {
+    return data_->begin();
+  }
+  const T *end() const
+  {
+    return data_->end();
+  }
+  int64_t size() const
+  {
+    return data_->size();
+  }
+  bool is_empty() const
+  {
+    return data_->is_empty();
+  }
+  IndexRange index_range() const
+  {
+    return data_->index_range();
+  }
+  const T &operator[](const int64_t index) const
+  {
+    return (*data_)[index];
+  }
+  Vector<T> &for_write()
+  {
+    if (data_.use_count() != 1) {
+      data_ = std::make_shared<Vector<T>>(*data_);
+    }
+    return *data_;
+  }
+};
+
 struct SurfacePreview {
   BoundaryEvaluation boundary;
   Vector<SurfacePreviewPoint> interior;
-  Vector<SurfacePreviewTriangle> triangles;
+  SharedPreviewArray<SurfacePreviewTriangle> triangles;
   /** Sampled exact constant-U/V curves. Indices address position(); face IDs retain provenance. */
   struct IsocurveSegment {
     int2 points;
     int64_t face_id;
   };
-  Vector<IsocurveSegment> isocurves;
+  SharedPreviewArray<IsocurveSegment> isocurves;
   int skipped_repeated_point_triangles = 0;
   Map<int64_t, int> skipped_triangles_by_face;
   /** Faces whose UV triangulation was retained. Identical source supports can also retain their
@@ -49,6 +102,13 @@ struct SurfacePreview {
   double max_interior_weight_condition = 1.0;
 
   int points_num() const;
+  /** Avoid copying a double vector through an out-of-line call per display corner. */
+  const double3 &position_ref(const int index) const
+  {
+    BLI_assert(index >= 0 && index < boundary.positions.size() + interior.size());
+    return index < boundary.positions.size() ? boundary.positions[index] :
+                                               interior[index - boundary.positions.size()].position;
+  }
   double3 position(int index) const;
 };
 
@@ -123,12 +183,22 @@ std::optional<SurfacePreview> tessellate_surfaces(const NurbsGeometry &source,
                                                   const SurfacePreviewOptions &options,
                                                   std::string *r_error = nullptr);
 
+/** As above, also prepare single-span interior normals for the mesh assembler.
+ * Missing samples retain the ordinary one-sided differential evaluation. */
+std::optional<SurfacePreview> tessellate_surfaces_for_display(
+    const NurbsGeometry &source,
+    const SurfacePreviewOptions &options,
+    std::string *r_error,
+    Vector<std::optional<double3>> *r_interior_normals);
+
 /** Refresh positions while retaining unchanged face UV triangulations. Stable boundary sample
  * identities, face orientations, support knots and preview options are required; changed trims
  * rebuild only their own faces. Boundary evaluations with identical inputs and interior positions
  * on identical supports are reused. Changed inputs and collapsed pole joins are checked for the
  * current source. r_reused means the entire layout was retained; reused_faces
- * also reports partial reuse. The prior preview must belong to the supplied source/options. */
+ * also reports partial reuse. The prior preview must belong to the supplied source/options.
+ * If requested, supply normals computed during position evaluation for single-span interior
+ * samples. Empty entries require ordinary differential evaluation at assembly time. */
 std::optional<SurfacePreview> refresh_surface_preview(
     const NurbsGeometry &source,
     const SurfacePreviewOptions &options,
@@ -136,6 +206,7 @@ std::optional<SurfacePreview> refresh_surface_preview(
     const SurfacePreviewOptions &previous_options,
     const SurfacePreview &previous,
     bool &r_reused,
-    std::string *r_error = nullptr);
+    std::string *r_error = nullptr,
+    Vector<std::optional<double3>> *r_interior_normals = nullptr);
 
 }  // namespace blender::bke::nurbs

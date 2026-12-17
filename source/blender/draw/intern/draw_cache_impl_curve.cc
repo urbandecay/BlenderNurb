@@ -325,6 +325,7 @@ struct CurveBatchCache {
     gpu::IndexBuf *edit_verts;
     gpu::IndexBuf *edit_lines;
     gpu::IndexBuf *edit_facedots;
+    gpu::IndexBuf *edit_faces;
   } ibo;
 
   struct {
@@ -460,6 +461,7 @@ void DRW_curve_batch_cache_dirty_tag(Curve *cu, int mode)
       GPU_BATCH_DISCARD_SAFE(cache->batch.edit_facedots);
       GPU_VERTBUF_DISCARD_SAFE(cache->edit.face_pos);
       GPU_VERTBUF_DISCARD_SAFE(cache->edit.face_data);
+      GPU_INDEXBUF_DISCARD_SAFE(cache->ibo.edit_faces);
       GPU_VERTBUF_DISCARD_SAFE(cache->edit.native_normals);
       break;
     default:
@@ -974,6 +976,15 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
       triangle_flags = cache.edit.face_data->data<uchar4>();
     }
   }
+  const bool build_faces = DRW_ibo_requested(cache.ibo.edit_faces);
+  GPUIndexBufBuilder face_indices;
+  MutableSpan<uint3> face_tris;
+  int64_t face_tri = 0;
+  if (build_faces) {
+    GPU_indexbuf_init(&face_indices, GPU_PRIM_TRIS, corners_num / 3, corners_num);
+    face_tris = GPU_indexbuf_get_data(&face_indices).cast<uint3>();
+  }
+  int face_vertices = 0;
   if (valid) {
     const auto &boundary = evaluation->preview->boundary;
     const auto &preview = *evaluation->preview;
@@ -1017,35 +1028,58 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
     }
     Vector<double3> boundary_normals(boundary.positions.size(), double3(0));
     Map<int64_t, double3> face_normals;
+    const bool face_mode = flag_is_set(selection.mode, bke::nurbs::SelectionMode::Face);
     int64_t last_face = 0;
     double3 *face_normal = nullptr;
     uchar face_flag = 0;
-    int64_t first_corner = 0;
+    /* The input index already distinguishes seams and duplicate points.
+     * A shared point needs a separate slot when incident faces have different
+     * selection flags. Preserve triangle order and all three corner flags. */
+    Array<int> last_slot(build_faces ? preview.points_num() : 0, -1);
     for (const auto &triangle : preview.triangles) {
-      if (!face_normal || last_face != triangle.face_id) {
+      if (last_face != triangle.face_id) {
         last_face = triangle.face_id;
-        face_normal = &face_normals.lookup_or_add(last_face, double3(0));
+        if (face_mode) {
+          face_normal = &face_normals.lookup_or_add(last_face, double3(0));
+        }
         face_flag = (selection.faces.contains(last_face) ? VFLAG_FACE_SELECTED : 0) |
                     (groups.face_id(last_face) == active_face ? VFLAG_FACE_ACTIVE : 0);
       }
-      const double3 points[3] = {preview.position(triangle.points.x),
-                                 preview.position(triangle.points.y),
-                                 preview.position(triangle.points.z)};
+      const bool on_boundary = triangle.points.x < boundary_normals.size() ||
+                               triangle.points.y < boundary_normals.size() ||
+                               triangle.points.z < boundary_normals.size();
+      if (build_faces) {
+        uint3 &indices = face_tris[face_tri++];
+        for (const int corner : IndexRange(3)) {
+          const int point = triangle.points[corner];
+          int &slot = last_slot[point];
+          if (slot < 0 || triangle_flags[slot].x != face_flag) {
+            slot = face_vertices++;
+            triangle_flags[slot] = uchar4(face_flag, 0, 0, 0);
+            triangles[slot] = float3(preview.position_ref(point));
+          }
+          indices[corner] = slot;
+        }
+        BLI_assert(indices.x != indices.y && indices.x != indices.z && indices.y != indices.z);
+      }
+      if (!face_mode && !on_boundary) {
+        continue;
+      }
+      const double3 points[3] = {preview.position_ref(triangle.points.x),
+                                 preview.position_ref(triangle.points.y),
+                                 preview.position_ref(triangle.points.z)};
       const double3 normal = math::cross(points[1] - points[0], points[2] - points[0]);
-      *face_normal += normal;
-      for (int corner = 0; corner < 3; corner++) {
-        const int index = triangle.points[corner];
-        if (index < boundary_normals.size()) {
-          boundary_normals[index] += normal;
-        }
-        if (!triangles.is_empty()) {
-          triangles[first_corner + corner] = float3(points[corner]);
-        }
-        if (!triangle_flags.is_empty()) {
-          triangle_flags[first_corner + corner] = uchar4(face_flag, 0, 0, 0);
+      if (face_normal) {
+        *face_normal += normal;
+      }
+      if (on_boundary) {
+        for (const int corner : IndexRange(3)) {
+          const int index = triangle.points[corner];
+          if (index < boundary_normals.size()) {
+            boundary_normals[index] += normal;
+          }
         }
       }
-      first_corner += 3;
     }
     for (double3 &normal : boundary_normals) {
       normal = math::normalize(normal);
@@ -1160,6 +1194,22 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
       }
     }
   }
+  if (build_faces) {
+    if (face_vertices < corners_num) {
+      GPU_vertbuf_data_len_set(*cache.edit.face_pos, face_vertices);
+      GPU_vertbuf_data_len_set(*cache.edit.face_data, face_vertices);
+    }
+    /* Slots are assigned consecutively on first use, so every emitted vertex
+     * is referenced. Supply the range once instead of reducing it per index. */
+    BLI_assert(face_tri == face_tris.size());
+    if (face_vertices == 0) {
+      GPU_indexbuf_build_in_place(&face_indices, cache.ibo.edit_faces);
+    }
+    else {
+      GPU_indexbuf_build_in_place_ex(
+          &face_indices, 0, face_vertices - 1, false, cache.ibo.edit_faces);
+    }
+  }
   if (DRW_vbo_requested(cache.edit.native_normals)) {
     GPUVertFormat format{};
     const uint attr = GPU_vertformat_attr_add(
@@ -1268,6 +1318,7 @@ void DRW_curve_batch_cache_create_requested(Object *ob, const Scene *scene)
 
   if (component_overlay) {
     if (DRW_batch_requested(cache->batch.edit_faces, GPU_PRIM_TRIS)) {
+      DRW_ibo_request(cache->batch.edit_faces, &cache->ibo.edit_faces);
       DRW_vbo_request(cache->batch.edit_faces, &cache->edit.face_pos);
       DRW_vbo_request(cache->batch.edit_faces, &cache->edit.face_data);
     }
@@ -1305,6 +1356,16 @@ void DRW_curve_batch_cache_create_requested(Object *ob, const Scene *scene)
   printf("  mr_flag %d\n\n", mr_flag);
 #endif
 
+  /* The first normal buffer request for a plain wire needs the same deformed
+   * splines and viewport resolution that produced the evaluated display.
+   * Batch extraction owns this cache until the requested buffers are built. */
+  CurveCache *curve_cache = ob->runtime->curve_cache;
+  if ((mr_flag & CU_DATATYPE_NORMAL) && ob->type == OB_CURVES_LEGACY && cu->editnurb &&
+      !component_overlay && curve_cache && curve_cache->bev.is_empty() &&
+      !curve_cache->deformed_nurbs.is_empty())
+  {
+    BKE_curve_bevelList_make(ob, &curve_cache->deformed_nurbs, false);
+  }
   CurveRenderData *rdata = curve_render_data_create(cu, ob->runtime->curve_cache, mr_flag);
 
   /* Generate VBOs */

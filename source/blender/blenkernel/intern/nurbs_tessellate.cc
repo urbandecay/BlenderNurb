@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <set>
@@ -38,9 +39,7 @@ int SurfacePreview::points_num() const
 
 double3 SurfacePreview::position(const int index) const
 {
-  BLI_assert(index >= 0 && index < this->points_num());
-  return index < boundary.positions.size() ? boundary.positions[index] :
-                                             interior[index - boundary.positions.size()].position;
+  return this->position_ref(index);
 }
 
 enum class PolygonLocation { Outside, Inside, Boundary };
@@ -242,26 +241,31 @@ static bool append_isocurves(const NurbsSurfaceGeometry &surface,
         parameters.append(low);
         parameters.extend(*samples);
         parameters.append(high);
-        int previous = -1;
-        for (const double parameter : parameters) {
-          if (result.points_num() >= options.max_points) {
-            if (r_error) {
-              *r_error = "NURBS isocurve display exceeds its point budget";
-            }
-            return false;
+        if (parameters.size() > options.max_points - result.points_num()) {
+          if (r_error) {
+            *r_error = "NURBS isocurve display exceeds its point budget";
           }
+          return false;
+        }
+        /* A clipped interval shares the same surface and one basis coordinate. */
+        Vector<double2, 20> locations;
+        for (const double parameter : parameters) {
           double2 location;
           location[axis] = station;
           location[1 - axis] = parameter;
-          const double2 one[] = {location};
-          const auto point = evaluate_surface_points(surface, Span(one, 1), r_error);
-          if (!point) { return false; }
+          locations.append(location);
+        }
+        const auto points = evaluate_surface_points(surface, locations, r_error);
+        if (!points) {
+          return false;
+        }
+        auto &segments = result.isocurves.for_write();
+        for (const int j : locations.index_range()) {
           const int current = result.points_num();
-          result.interior.append({(*point)[0].position, face_id, location});
-          if (previous >= 0) {
-            result.isocurves.append({{previous, current}, face_id});
+          result.interior.append({(*points)[j].position, face_id, locations[j]});
+          if (j > 0) {
+            segments.append({{current - 1, current}, face_id});
           }
-          previous = current;
         }
       }
     }
@@ -542,14 +546,85 @@ struct BoundaryRefinement {
   std::optional<BoundaryEvaluation> original;
 };
 
+bool surface_coefficients_identical(const NurbsSurfaceGeometry &a,
+                                    const NurbsSurfaceGeometry &b)
+{
+  if (a.points_num != b.points_num || a.points_u != b.points_u || a.points_v != b.points_v ||
+      a.order_u != b.order_u || a.order_v != b.order_v || a.knots_u_num != b.knots_u_num ||
+      a.knots_v_num != b.knots_v_num ||
+      !std::equal(a.knots_u, a.knots_u + a.knots_u_num, b.knots_u) ||
+      !std::equal(a.knots_v, a.knots_v + a.knots_v_num, b.knots_v))
+  {
+    return false;
+  }
+  for (const int i : IndexRange(a.points_num)) {
+    if (a.points[i].weight != b.points[i].weight ||
+        std::memcmp(a.points[i].position, b.points[i].position, sizeof(double) * 3) != 0)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** A topology edit can change global sample indices even on untouched faces.
+ * Reuse their evaluated positions only after validating the new trim, CDT and
+ * complete ordered parameter sequence. Isocurves are appended separately. */
+struct PreviousSamples {
+  Map<int64_t, const NurbsSurfaceGeometry *> surfaces;
+  Map<int64_t, Span<SurfacePreviewPoint>> runs;
+
+  PreviousSamples(const NurbsGeometry &source, const SurfacePreview &preview)
+  {
+    for (const auto &surface : source.surfaces) {
+      surfaces.add_new(surface.id, &surface);
+    }
+    const Span<SurfacePreviewPoint> all = preview.interior;
+    for (int64_t first = 0, end; first < all.size(); first = end) {
+      end = first + 1;
+      while (end < all.size() && all[end].face_id == all[first].face_id) {
+        end++;
+      }
+      runs.add(all[first].face_id, all.slice(first, end - first));
+    }
+  }
+
+  bool append_if_unchanged(const NurbsTopologyFace &face,
+                           const NurbsSurfaceGeometry &surface,
+                           const Span<double2> parameters,
+                           SurfacePreview &result) const
+  {
+    const auto *old = surfaces.lookup_default(surface.id, nullptr);
+    const auto *run = runs.lookup_ptr(face.id);
+    if (!old || !run || run->size() < parameters.size() ||
+        !surface_coefficients_identical(surface, *old) ||
+        !surface_validate_structure(surface, nullptr))
+    {
+      return false;
+    }
+    for (const int i : parameters.index_range()) {
+      if (std::memcmp(&(*run)[i].parameter, &parameters[i], sizeof(double2)) != 0) {
+        return false;
+      }
+    }
+    result.interior.extend(run->take_front(parameters.size()));
+    return true;
+  }
+};
+
 static std::optional<SurfacePreview> tessellate_surface_subset(
     const NurbsGeometry &source,
     const SurfacePreviewOptions &options,
     std::string *r_error,
     std::optional<BoundaryEvaluation> supplied_boundary,
     const Set<int64_t> *face_filter,
-    BoundaryRefinement *refinement = nullptr)
+    BoundaryRefinement *refinement = nullptr,
+    Vector<std::optional<double3>> *r_interior_normals = nullptr,
+    const PreviousSamples *prior = nullptr)
 {
+  if (r_interior_normals) {
+    r_interior_normals->clear();
+  }
   const double tessellation_start = BLI_time_now_seconds();
   if (r_error != nullptr) {
     r_error->clear();
@@ -588,7 +663,9 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
   SurfacePreview result;
   result.boundary = std::move(*boundary);
   const double face_tessellation_start = BLI_time_now_seconds();
-  int grid_faces = 0;
+  auto &display_triangles = result.triangles.for_write();
+  Vector<SurfaceDifferentialSample> normal_samples;
+  int grid_faces = 0, cached_faces = 0, reused_samples = 0;
   Map<int64_t, const EvaluatedBoundaryUse *> uses;
   Map<int64_t, const NurbsSurfaceGeometry *> surfaces;
   Map<int64_t, const NurbsCurveGeometry *> curves;
@@ -605,6 +682,16 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
   for (const NurbsSurfaceGeometry &surface : source.surfaces) {
     surfaces.add_new(surface.id, &surface);
   }
+  /* Repeated beveled patches often have the same constrained triangulation.
+   * Store only the validated local indices. The normalization tolerance and CDT
+   * options are constant within this call. Never reuse a failed or refined CDT. */
+  struct Triangulation {
+    Vector<double2> points;
+    Vector<Vector<int>> loops;
+    Vector<int3> triangles;
+  };
+  Triangulation recent[4];
+  int replace = 0;
   for (const NurbsTopologyFace &face : source.faces) {
     if (face_filter && !face_filter->contains(face.id)) {
       continue;
@@ -777,6 +864,7 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
     if (samples_u->size() * samples_v->size() > options.max_points) {
       return fail("NURBS surface preview grid exceeds its workspace limit");
     }
+    const int64_t rim_size = input_to_global.size();
     Vector<int3> input_triangles;
     auto grid_triangles = quad_grid ? rectangular_grid_triangles(loops[outer_loop],
                                                                  uv,
@@ -839,89 +927,113 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
           }
         }
       }
-      meshintersect::CDT_input<double> input;
-      input.vert = normalized.as_span();
-      input.face = loops.as_span();
-      input.epsilon = epsilon;
-      input.need_ids = true;
-      const auto cdt = meshintersect::delaunay_2d_calc(input, CDT_INSIDE_WITH_HOLES);
-      if (refinement && std::any_of(cdt.vert_orig.begin(), cdt.vert_orig.end(), [](const auto &ids) {
-            return ids.is_empty();
-          }))
-      {
-        const auto conflicts = crossing_boundary_uses(cdt, loops, reversed, outgoing_use);
-        if (!conflicts.empty()) {
-          bool aligned = true;
-          for (const auto &[a, b] : conflicts) {
-            aligned &= align_boundary_samples({uses.lookup(a), uses.lookup(b)},
-                                              trim_curves,
-                                              result.boundary,
-                                              refinement->additions,
-                                              sample_budget,
-                                              evaluation_budget);
+      const bool cacheable = normalized.size() <= 4096 && loops.size() <= 16 &&
+                             source.faces.first != source.faces.last;
+      if (cacheable) {
+        for (const Triangulation &prior : recent) {
+          if (prior.points.size() == normalized.size() &&
+              std::memcmp(prior.points.data(),
+                          normalized.data(),
+                          normalized.size() * sizeof(double2)) == 0 &&
+              prior.loops == loops)
+          {
+            input_triangles = prior.triangles;
+            cached_faces++;
+            break;
           }
-          if (aligned) {
+        }
+      }
+      if (input_triangles.is_empty()) {
+        meshintersect::CDT_input<double> input;
+        input.vert = normalized.as_span();
+        input.face = loops.as_span();
+        input.epsilon = epsilon;
+        input.need_ids = true;
+        const auto cdt = meshintersect::delaunay_2d_calc_for_surface(input);
+        if (refinement && std::any_of(cdt.vert_orig.begin(), cdt.vert_orig.end(), [](const auto &ids) {
+              return ids.is_empty();
+            }))
+        {
+          const auto conflicts = crossing_boundary_uses(cdt, loops, reversed, outgoing_use);
+          if (!conflicts.empty()) {
+            bool aligned = true;
+            for (const auto &[a, b] : conflicts) {
+              aligned &= align_boundary_samples({uses.lookup(a), uses.lookup(b)},
+                                                trim_curves,
+                                                result.boundary,
+                                                refinement->additions,
+                                                sample_budget,
+                                                evaluation_budget);
+            }
+            if (aligned) {
+              continue;
+            }
+          }
+        }
+        Vector<int> output_to_input;
+        output_to_input.reserve(cdt.vert.size());
+        for (const int i : cdt.vert.index_range()) {
+          if (cdt.vert_orig[i].size() != 1 || cdt.vert_orig[i][0] >= input.vert.size()) {
+            return fail(
+                fmt::format("NURBS face {} triangulation merged or created UV points", face.id));
+          }
+          const int original = int(cdt.vert_orig[i][0]);
+          if (cdt.vert[i] != input.vert[original]) {
+            return fail(fmt::format("NURBS face {} triangulation moved a UV point", face.id));
+          }
+          output_to_input.append(original);
+        }
+        Vector<Vector<int>> constraint_counts;
+        for (const Vector<int> &polygon : loops) {
+          constraint_counts.append(Vector<int>(polygon.size(), 0));
+        }
+        for (const int i : cdt.edge.index_range()) {
+          if (cdt.edge_orig[i].is_empty()) {
             continue;
           }
+          if (cdt.edge_orig[i].size() != 1 || cdt.face_edge_offset == 0) {
+            return fail(
+                fmt::format("NURBS face {} triangulation overlaps boundary constraints", face.id));
+          }
+          const uint32_t encoded = cdt.edge_orig[i][0];
+          const int polygon_index = int(encoded / cdt.face_edge_offset) - 1;
+          const int corner = int(encoded % cdt.face_edge_offset);
+          if (polygon_index < 0 || polygon_index >= loops.size() ||
+              corner >= loops[polygon_index].size())
+          {
+            return fail("NURBS surface preview received invalid constraint provenance");
+          }
+          const auto &polygon = loops[polygon_index];
+          const int a = output_to_input[cdt.edge[i].first];
+          const int b = output_to_input[cdt.edge[i].second];
+          const int expected_a = polygon[corner],
+                    expected_b = polygon[(corner + 1) % polygon.size()];
+          if (!((a == expected_a && b == expected_b) || (a == expected_b && b == expected_a))) {
+            return fail(fmt::format("NURBS face {} triangulation split a boundary sample interval",
+                                    face.id));
+          }
+          constraint_counts[polygon_index][corner]++;
         }
-      }
-      Vector<int> output_to_input;
-      for (const int i : cdt.vert.index_range()) {
-        if (cdt.vert_orig[i].size() != 1 || cdt.vert_orig[i][0] >= input.vert.size()) {
-          return fail(
-              fmt::format("NURBS face {} triangulation merged or created UV points", face.id));
+        for (const Vector<int> &counts : constraint_counts) {
+          if (std::any_of(counts.begin(), counts.end(), [](const int count) { return count != 1; }))
+          {
+            return fail(fmt::format("NURBS face {} triangulation lost or split a boundary interval",
+                                    face.id));
+          }
         }
-        const int original = int(cdt.vert_orig[i][0]);
-        if (cdt.vert[i] != input.vert[original]) {
-          return fail(fmt::format("NURBS face {} triangulation moved a UV point", face.id));
+        input_triangles.reserve(cdt.face.size());
+        for (const Vector<int> &triangle : cdt.face) {
+          if (triangle.size() != 3) {
+            return fail("NURBS surface preview triangulator returned a non-triangle");
+          }
+          input_triangles.append({output_to_input[triangle[0]],
+                                  output_to_input[triangle[1]],
+                                  output_to_input[triangle[2]]});
         }
-        output_to_input.append(original);
-      }
-      Vector<Vector<int>> constraint_counts;
-      for (const Vector<int> &polygon : loops) {
-        constraint_counts.append(Vector<int>(polygon.size(), 0));
-      }
-      for (const int i : cdt.edge.index_range()) {
-        if (cdt.edge_orig[i].is_empty()) {
-          continue;
+        if (cacheable) {
+          recent[replace] = {normalized, loops, input_triangles};
+          replace = (replace + 1) % 4;
         }
-        if (cdt.edge_orig[i].size() != 1 || cdt.face_edge_offset == 0) {
-          return fail(
-              fmt::format("NURBS face {} triangulation overlaps boundary constraints", face.id));
-        }
-        const uint32_t encoded = cdt.edge_orig[i][0];
-        const int polygon_index = int(encoded / cdt.face_edge_offset) - 1;
-        const int corner = int(encoded % cdt.face_edge_offset);
-        if (polygon_index < 0 || polygon_index >= loops.size() ||
-            corner >= loops[polygon_index].size())
-        {
-          return fail("NURBS surface preview received invalid constraint provenance");
-        }
-        const auto &polygon = loops[polygon_index];
-        const int a = output_to_input[cdt.edge[i].first];
-        const int b = output_to_input[cdt.edge[i].second];
-        const int expected_a = polygon[corner],
-                  expected_b = polygon[(corner + 1) % polygon.size()];
-        if (!((a == expected_a && b == expected_b) || (a == expected_b && b == expected_a))) {
-          return fail(fmt::format("NURBS face {} triangulation split a boundary sample interval",
-                                  face.id));
-        }
-        constraint_counts[polygon_index][corner]++;
-      }
-      for (const Vector<int> &counts : constraint_counts) {
-        if (std::any_of(counts.begin(), counts.end(), [](const int count) { return count != 1; }))
-        {
-          return fail(fmt::format("NURBS face {} triangulation lost or split a boundary interval",
-                                  face.id));
-        }
-      }
-      for (const Vector<int> &triangle : cdt.face) {
-        if (triangle.size() != 3) {
-          return fail("NURBS surface preview triangulator returned a non-triangle");
-        }
-        input_triangles.append({output_to_input[triangle[0]],
-                                output_to_input[triangle[1]],
-                                output_to_input[triangle[2]]});
       }
     }
     Set<int2> display_boundaries;
@@ -931,7 +1043,32 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
         display_boundaries.add(int2(std::min(a,b), std::max(a,b)));
       }
     }
+    /* Reserve from the actual triangulation, including clipped grids. Patches
+     * often share a sampling density. Bound the initial estimate for mixed
+     * sizes, then grow normally when later faces exceed that estimate. */
+    const int64_t interior_count = input_to_global.size() - rim_size;
+    const auto batch_capacity = [&](const int64_t current,
+                                    const int64_t added,
+                                    const int64_t limit,
+                                    const int64_t extra_limit) {
+      if (current != 0 || added == 0) {
+        return std::min(current + added, limit);
+      }
+      const int64_t faces = face_filter ? face_filter->size() : source.faces.count();
+      return std::min(added + std::min((faces - 1) * added, extra_limit), limit);
+    };
+    const int64_t interior_capacity = batch_capacity(
+        result.interior.size(),
+        interior_count,
+        options.max_points - result.boundary.positions.size(),
+        (8 << 20) / sizeof(SurfacePreviewPoint));
+    display_triangles.reserve(batch_capacity(display_triangles.size(),
+                                             input_triangles.size(),
+                                             options.max_triangles,
+                                             (32 << 20) / sizeof(SurfacePreviewTriangle)));
+    result.interior.reserve(interior_capacity);
     Vector<double2> interior_parameters;
+    interior_parameters.reserve(interior_count);
     for (const int3 triangle : input_triangles) {
       const int direction = orient2d(
           normalized[triangle[0]], normalized[triangle[1]], normalized[triangle[2]]);
@@ -971,20 +1108,51 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
       }
       for (const int i : IndexRange(3)) {
         const int a = evaluated.points[i], b = evaluated.points[(i+1)%3];
-        evaluated.display_edges[i] = display_boundaries.contains(int2(std::min(a,b), std::max(a,b)));
+        evaluated.display_edges[i] = a < result.boundary.positions.size() &&
+                                     b < result.boundary.positions.size() &&
+                                     display_boundaries.contains(int2(std::min(a,b), std::max(a,b)));
       }
-      result.triangles.append(evaluated);
+      display_triangles.append(evaluated);
     }
     if (!interior_parameters.is_empty()) {
-      const auto points = evaluate_surface_points(surface, interior_parameters, r_error);
-      if (!points) {
-        return std::nullopt;
-      }
-      for (const int i : interior_parameters.index_range()) {
-        const auto &point = (*points)[i];
+      const auto append_point = [&](const PointEvaluation &point, const int i) {
         result.interior.append({point.position, face.id, interior_parameters[i]});
         result.max_interior_weight_condition = std::max(result.max_interior_weight_condition,
                                                         point.weight_condition);
+      };
+      /* One-span faces have no interior knot sides. Evaluate each source point
+       * once for both position and normal, including on the first display. */
+      bool evaluated = prior &&
+                       prior->append_if_unchanged(face, surface, interior_parameters, result);
+      if (evaluated) {
+        reused_samples += int(interior_parameters.size());
+      }
+      if (!evaluated && r_interior_normals && surface.points_u == surface.order_u &&
+          surface.points_v == surface.order_v)
+      {
+        normal_samples.clear();
+        normal_samples.reserve(interior_parameters.size());
+        for (const double2 parameter : interior_parameters) {
+          normal_samples.append({parameter, {}});
+        }
+        if (const auto values = evaluate_surface_differentials(surface, normal_samples, nullptr)) {
+          r_interior_normals->reserve(interior_capacity);
+          r_interior_normals->resize(result.interior.size());
+          for (const int i : values->index_range()) {
+            append_point((*values)[i].point, i);
+            r_interior_normals->append((*values)[i].normal);
+          }
+          evaluated = true;
+        }
+      }
+      if (!evaluated) {
+        const auto points = evaluate_surface_points(surface, interior_parameters, r_error);
+        if (!points) {
+          return std::nullopt;
+        }
+        for (const int i : interior_parameters.index_range()) {
+          append_point((*points)[i], i);
+        }
       }
     }
     if (!append_isocurves(surface, face.id, loops, uv, minimum, maximum, options, result, r_error))
@@ -996,10 +1164,13 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
     refinement->original = std::move(result.boundary);
     return fail("NURBS trim preview needs additional shared edge samples");
   }
+  if (r_interior_normals && !r_interior_normals->is_empty()) {
+    r_interior_normals->resize(result.interior.size());
+  }
   NURBS_DEBUG_LOG(
       "surface tessellation: %.3f ms total; boundary %.3f ms, face sampling/triangulation "
       "%.3f ms; %d faces, %d boundaries, %d preview points, %d triangles, "
-      "%d interior subdivisions, %d rectangle grids",
+      "%d interior subdivisions, %d rectangle grids, %d reused triangulations, %d reused samples",
       (BLI_time_now_seconds() - tessellation_start) * 1000.0,
       boundary_ms,
       (BLI_time_now_seconds() - face_tessellation_start) * 1000.0,
@@ -1008,7 +1179,9 @@ static std::optional<SurfacePreview> tessellate_surface_subset(
       result.points_num(),
       int(result.triangles.size()),
       options.interior_subdivisions,
-      grid_faces);
+      grid_faces,
+      cached_faces,
+      reused_samples);
   return result;
 }
 
@@ -1016,9 +1189,18 @@ std::optional<SurfacePreview> tessellate_surfaces(const NurbsGeometry &source,
                                                   const SurfacePreviewOptions &options,
                                                   std::string *r_error)
 {
+  return tessellate_surfaces_for_display(source, options, r_error, nullptr);
+}
+
+std::optional<SurfacePreview> tessellate_surfaces_for_display(
+    const NurbsGeometry &source,
+    const SurfacePreviewOptions &options,
+    std::string *r_error,
+    Vector<std::optional<double3>> *r_interior_normals)
+{
   BoundaryRefinement refinement;
   auto result = tessellate_surface_subset(
-      source, options, r_error, std::nullopt, nullptr, &refinement);
+      source, options, r_error, std::nullopt, nullptr, &refinement, r_interior_normals);
   if (result || !refinement.original) {
     return result;
   }
@@ -1034,7 +1216,7 @@ std::optional<SurfacePreview> tessellate_surfaces(const NurbsGeometry &source,
     return {};
   }
   const auto refined = options_for_boundary(options, *boundary);
-  return tessellate_surface_subset(source, refined, r_error, std::move(boundary), nullptr);
+  return tessellate_surface_subset(source, refined, r_error, std::move(boundary), nullptr, nullptr, r_interior_normals);
 }
 
 std::optional<SurfacePreview> refresh_surface_preview(
@@ -1044,8 +1226,12 @@ std::optional<SurfacePreview> refresh_surface_preview(
     const SurfacePreviewOptions &previous_options,
     const SurfacePreview &previous,
     bool &r_reused,
-    std::string *r_error)
+    std::string *r_error,
+    Vector<std::optional<double3>> *r_interior_normals)
 {
+  if (r_interior_normals) {
+    r_interior_normals->clear();
+  }
   const double refresh_start = BLI_time_now_seconds();
   r_reused = false;
   std::optional<BoundaryEvaluation> boundary;
@@ -1053,15 +1239,28 @@ std::optional<SurfacePreview> refresh_surface_preview(
     NURBS_DEBUG_LOG("preview layout cache miss (%s) after %.3f ms validation; rebuilding",
                     reason,
                     (BLI_time_now_seconds() - refresh_start) * 1000.0);
+    if (!boundary && previous.max_interior_weight_condition == 1.0 &&
+        options == previous_options && detail::supported_arithmetic() &&
+        !previous.interior.is_empty() && source.faces.count() != previous_source.faces.count())
+    {
+      /* Unit conditioning means copying a subset cannot overstate the new
+       * maximum. A failure still goes through shared boundary refinement. */
+      const PreviousSamples prior(previous_source, previous);
+      if (auto result = tessellate_surface_subset(
+              source, options, r_error, std::nullopt, nullptr, nullptr, r_interior_normals, &prior))
+      {
+        return result;
+      }
+    }
     if (boundary) {
       const auto refined = options_for_boundary(options, *boundary);
       if (auto rebuilt = tessellate_surface_subset(
-              source, refined, r_error, std::move(boundary), nullptr))
+              source, refined, r_error, std::move(boundary), nullptr, nullptr, r_interior_normals))
       {
         return rebuilt;
       }
     }
-    return tessellate_surfaces(source, options, r_error);
+    return tessellate_surfaces_for_display(source, options, r_error, r_interior_normals);
   };
   if (options.boundary.segments_per_span != previous_options.boundary.segments_per_span ||
       options.boundary.max_sample_entries != previous_options.boundary.max_sample_entries ||
@@ -1084,7 +1283,7 @@ std::optional<SurfacePreview> refresh_surface_preview(
   if (!boundary) {
     return previous.boundary.extra_samples.is_empty() ?
                std::nullopt :
-               tessellate_surfaces(source, options, r_error);
+               tessellate_surfaces_for_display(source, options, r_error, r_interior_normals);
   }
   const auto &old = previous.boundary;
   if (boundary->positions.size() != old.positions.size() ||
@@ -1210,7 +1409,7 @@ std::optional<SurfacePreview> refresh_surface_preview(
     auto changed = tessellate_surface_subset(
         source, refined, r_error, std::move(boundary), &dirty_faces);
     if (!changed) {
-      return tessellate_surfaces(source, options, r_error);
+      return tessellate_surfaces_for_display(source, options, r_error, r_interior_normals);
     }
     SurfacePreview result;
     result.boundary = std::move(changed->boundary);
@@ -1296,12 +1495,12 @@ std::optional<SurfacePreview> refresh_surface_preview(
             triangle.points[j] = point_map[triangle.points[j]];
             BLI_assert(triangle.points[j] >= 0);
           }
-          result.triangles.append(triangle);
+          result.triangles.for_write().append(triangle);
         }
       }
       for (const auto &segment : input.isocurves) {
         if (segment.face_id == face.id) {
-          result.isocurves.append(
+          result.isocurves.for_write().append(
               {{point_map[segment.points.x], point_map[segment.points.y]}, face.id});
         }
       }
@@ -1333,27 +1532,56 @@ std::optional<SurfacePreview> refresh_surface_preview(
   result.reused_faces = source.faces.count();
   result.max_interior_weight_condition = previous.max_interior_weight_condition;
   const double interior_start = BLI_time_now_seconds();
-  Map<int64_t, Vector<int>> interior_by_face;
-  for (const int i : result.interior.index_range()) {
-    interior_by_face.lookup_or_add_default(result.interior[i].face_id).append(i);
-  }
-  for (const auto &face : source.faces) {
-    const auto *indices = interior_by_face.lookup_ptr(face.id);
-    if (!indices || unchanged_surfaces.contains(face.surface_id)) {
+  /* Tessellation normally appends each face's samples contiguously. Process runs
+   * directly, including repeated runs if a partial rebuild changed their order. */
+  Vector<SurfaceDifferentialSample> samples;
+  Vector<double2> parameters;
+  for (int64_t first = 0, end; first < result.interior.size(); first = end) {
+    const int64_t face = result.interior[first].face_id;
+    end = first + 1;
+    while (end < result.interior.size() && result.interior[end].face_id == face) {
+      ++end;
+    }
+    const auto &surface = *face_surfaces.lookup(face);
+    if (unchanged_surfaces.contains(surface.id)) {
       continue;
     }
-    Vector<double2> parameters;
-    parameters.reserve(indices->size());
-    for (const int i : *indices) {
+    /* Reuse the recentered rational evaluation for normals. Only a one-span
+     * chart has an unambiguous knot side at every interior corner. Never let
+     * a derivative failure reject a point that may later be filtered out. */
+    if (r_interior_normals && surface.points_u == surface.order_u &&
+        surface.points_v == surface.order_v)
+    {
+      samples.clear();
+      samples.reserve(end - first);
+      for (const int64_t i : IndexRange(first, end - first)) {
+        samples.append({result.interior[i].parameter, {}});
+      }
+      if (const auto values = evaluate_surface_differentials(surface, samples, nullptr)) {
+        if (r_interior_normals->is_empty()) {
+          r_interior_normals->resize(result.interior.size());
+        }
+        for (const int64_t j : samples.index_range()) {
+          const auto &value = (*values)[j];
+          result.interior[first + j].position = value.point.position;
+          result.max_interior_weight_condition = std::max(result.max_interior_weight_condition,
+                                                          value.point.weight_condition);
+          (*r_interior_normals)[first + j] = value.normal;
+        }
+        continue;
+      }
+    }
+    parameters.clear();
+    parameters.reserve(end - first);
+    for (const int64_t i : IndexRange(first, end - first)) {
       parameters.append(result.interior[i].parameter);
     }
-    const auto evaluated = evaluate_surface_points(
-        *face_surfaces.lookup(face.id), parameters, r_error);
+    const auto evaluated = evaluate_surface_points(surface, parameters, r_error);
     if (!evaluated) {
       return std::nullopt;
     }
-    for (const int j : indices->index_range()) {
-      result.interior[(*indices)[j]].position = (*evaluated)[j].position;
+    for (const int64_t j : parameters.index_range()) {
+      result.interior[first + j].position = (*evaluated)[j].position;
       result.max_interior_weight_condition = std::max(result.max_interior_weight_condition,
                                                       (*evaluated)[j].weight_condition);
     }
@@ -1406,59 +1634,107 @@ Map<int64_t, double3> face_display_centers(const NurbsGeometry &source,
   }
   if (!groups.representative.is_empty()) {
     Map<int64_t, std::pair<double3, double>> area_centers;
+    int64_t previous_face = 0;
+    std::pair<double3, double> *accumulator = nullptr;
     for (const auto &triangle : preview.triangles) {
-      const auto *face = groups.representative.lookup_ptr(triangle.face_id);
-      if (!face) {
+      if (triangle.face_id != previous_face) {
+        previous_face = triangle.face_id;
+        const auto *face = groups.representative.lookup_ptr(previous_face);
+        accumulator = face ? &area_centers.lookup_or_add(*face, {double3(0), 0}) : nullptr;
+      }
+      if (!accumulator) {
         continue;
       }
-      const double3 a = preview.position(triangle.points.x);
-      const double3 b = preview.position(triangle.points.y);
-      const double3 c = preview.position(triangle.points.z);
+      const double3 a = preview.position_ref(triangle.points.x);
+      const double3 b = preview.position_ref(triangle.points.y);
+      const double3 c = preview.position_ref(triangle.points.z);
       const double area = math::length(math::cross(b - a, c - a));
       if (area > 0 && std::isfinite(area)) {
-        auto &[sum, total] = area_centers.lookup_or_add(*face, {double3(0), 0});
+        auto &[sum, total] = *accumulator;
         sum += (a / 3 + b / 3 + c / 3) * area;
         total += area;
       }
     }
     for (const auto item : area_centers.items()) {
-      (*centers)[face_indices.lookup(item.key)] = item.value.first / item.value.second;
-    }
-  }
-  for (const auto &triangle : preview.triangles) {
-    const int64_t face = groups.face_id(triangle.face_id);
-    const int i = face_indices.lookup(face);
-    if (on_face[i]) {
-      continue;
-    }
-    const double3 a = preview.position(triangle.points.x);
-    const double3 b = preview.position(triangle.points.y);
-    const double3 c = preview.position(triangle.points.z);
-    const double3 center = (*centers)[i];
-    const double3 ab = b - a, ac = c - a, ap = center - a;
-    const double3 normal = math::cross(ab, ac);
-    const double normal_squared = math::length_squared(normal);
-    const double scale = std::max(
-        {math::length_squared(ab), math::length_squared(ac), math::length_squared(ap)});
-    const double plane_distance = math::dot(ap, normal);
-    // This is a display-anchor classification slack, never a source tolerance or fit budget.
-    constexpr double slack = 64 * std::numeric_limits<double>::epsilon();
-    if (normal_squared > 0 &&
-        plane_distance * plane_distance <= slack * slack * scale * normal_squared)
-    {
-      const double u = math::dot(math::cross(ap, ac), normal) / normal_squared;
-      const double v = math::dot(math::cross(ab, ap), normal) / normal_squared;
-      if (u >= -slack && v >= -slack && u + v <= 1 + slack) {
-        result.add_overwrite(face, center);
-        on_face[i] = true;
-        continue;
+      if (item.value.second > 0) {
+        (*centers)[face_indices.lookup(item.key)] = item.value.first / item.value.second;
       }
     }
-    const double3 candidate = a / 3 + b / 3 + c / 3;
-    const double distance = math::length_squared(candidate - center);
-    if (distance < closest[i]) {
-      closest[i] = distance;
-      result.add_overwrite(face, candidate);
+  }
+
+  /* Consecutive triangles share corners. Retain the exact quotient instead of
+   * multiplying by a rounded reciprocal or storing one vector per preview point. */
+  struct CachedThird {
+    int index = -1;
+    double3 value;
+  };
+  constexpr int cache_size = 512;
+  std::array<CachedThird, cache_size> thirds;
+  const auto third = [&](const int point, const double3 &position) -> double3 {
+    CachedThird &slot = thirds[point % cache_size];
+    if (slot.index != point) {
+      slot.index = point;
+      slot.value = position / 3;
+    }
+    return slot.value;
+  };
+
+  /* A face normally spans many consecutive triangles. Reduce locally and publish
+   * a single anchor per run. Keep the last distance across disjoint runs of
+   * the same patch group and retain the first centroid in case of a tie. */
+  const auto *triangle = preview.triangles.begin();
+  const auto *end = preview.triangles.end();
+  while (triangle != end) {
+    const int64_t patch = triangle->face_id;
+    const int64_t face = groups.face_id(patch);
+    const int i = face_indices.lookup(face);
+    const double3 center = (*centers)[i];
+    double nearest = closest[i];
+    double3 anchor = center;
+    bool found = on_face[i];
+    while (triangle != end && triangle->face_id == patch) {
+      const int3 indices = (triangle++)->points;
+      if (found) {
+        continue;
+      }
+      const double3 a = preview.position_ref(indices.x);
+      const double3 b = preview.position_ref(indices.y);
+      const double3 c = preview.position_ref(indices.z);
+      const double3 ab = b - a, ac = c - a, ap = center - a;
+      const double3 normal = math::cross(ab, ac);
+      const double normal_squared = math::length_squared(normal);
+      const double scale = std::max(
+          {math::length_squared(ab), math::length_squared(ac), math::length_squared(ap)});
+      const double plane_distance = math::dot(ap, normal);
+      // This is a display-anchor classification slack, never a source tolerance or fit budget.
+      constexpr double slack = 64 * std::numeric_limits<double>::epsilon();
+      if (normal_squared > 0 &&
+          plane_distance * plane_distance <= slack * slack * scale * normal_squared)
+      {
+        const double u = math::dot(math::cross(ap, ac), normal) / normal_squared;
+        const double v = math::dot(math::cross(ab, ap), normal) / normal_squared;
+        if (u >= -slack && v >= -slack && u + v <= 1 + slack) {
+          found = true;
+          continue;
+        }
+      }
+      const double3 a_third = third(indices.x, a);
+      const double3 b_third = third(indices.y, b);
+      const double3 c_third = third(indices.z, c);
+      const double3 candidate = a_third + b_third + c_third;
+      const double distance = math::length_squared(candidate - center);
+      if (distance < nearest) {
+        nearest = distance;
+        anchor = candidate;
+      }
+    }
+    if (found && !on_face[i]) {
+      on_face[i] = true;
+      result.add_overwrite(face, center);
+    }
+    else if (nearest < closest[i]) {
+      closest[i] = nearest;
+      result.add_overwrite(face, anchor);
     }
   }
   return result;

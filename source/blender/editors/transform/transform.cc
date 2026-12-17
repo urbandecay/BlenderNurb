@@ -997,8 +997,16 @@ static bool transform_event_modal_constraint(TransInfo *t, short modal_type)
     }
   }
   else {
-    short orient_index = 1;
-    if (t->orient_curr == O_DEFAULT || ELEM(constraint_curr, -1, constraint_new)) {
+    short orient_index = O_SCENE;
+    /* The face extrusion macro starts along the normal. The first explicit axis
+     * replaces that default, even for Z. Further presses cycle as usual. */
+    const bool replace_normal = t->data_type == &TransConvertType_Nurbs &&
+                                t->mode == TFM_TRANSLATION &&
+                                nurbs_take_initial_extrude_constraint(t) &&
+                                constraint_curr == CON_AXIS2;
+    if (!replace_normal &&
+        (t->orient_curr == O_DEFAULT || ELEM(constraint_curr, -1, constraint_new)))
+    {
       /* Successive presses on existing axis, cycle orientation modes. */
       orient_index = short((t->orient_curr + 1) % int(ARRAY_SIZE(t->orient)));
     }

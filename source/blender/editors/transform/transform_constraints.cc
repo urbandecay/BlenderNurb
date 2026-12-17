@@ -458,6 +458,13 @@ static void applyAxisConstraintVec(const TransInfo *t,
   transform_constraint_get_nearest(t, in, out);
 }
 
+bool transform_constraint_vector_is_uniform(const TransInfo *t)
+{
+  /* Axis constraints project the input once. With a non-null element their
+   * callback just copies that vector. Object constraints can change it. */
+  return !t->con.applyVec || t->con.applyVec == applyAxisConstraintVec;
+}
+
 /**
  * Generic callback for object based spatial constraints applied to linear motion
  *

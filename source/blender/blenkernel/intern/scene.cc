@@ -83,6 +83,7 @@
 #include "BKE_preview_image.hh"
 #include "BKE_rigidbody.h"
 #include "BKE_scene.hh"
+#include "geometry_budget.hh"
 #include "BKE_scene_runtime.hh"
 #include "BKE_screen.hh"
 #include "BKE_sound.hh"
@@ -3634,5 +3635,26 @@ void View3DCursor::set_matrix(const float4x4 &mat, const bool use_compat)
 }
 
 /** \} */
+
+int BKE_scene_geometry_budget_participants(Scene *scene)
+{
+  int participants = 0;
+  FOREACH_SCENE_OBJECT_BEGIN (scene, other) {
+    if (!other->data || !bke::budget_flag(other->id, "tessellation_use_scene", true)) {
+      continue;
+    }
+    if (ELEM(other->type, OB_SURF, OB_CURVES_LEGACY)) {
+      const Curve &curve = *id_cast<const Curve *>(other->data);
+      if (curve.editnurb && curve.editnurb->nurbs_edit) {
+        const auto lease = curve.editnurb->nurbs_edit->read_snapshot();
+        participants += bke::uses_triangle_budget(*other, &lease.geometry());
+        continue;
+      }
+    }
+    participants += bke::uses_triangle_budget(*other);
+  }
+  FOREACH_SCENE_OBJECT_END;
+  return participants;
+}
 
 }  // namespace blender

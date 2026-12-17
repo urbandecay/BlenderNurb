@@ -8,6 +8,10 @@
  * \ingroup bke
  */
 
+#include <memory>
+
+#include "BLI_array.hh"
+
 #include "BKE_nurbs_geometry.hh"
 
 namespace blender::bke::nurbs {
@@ -18,6 +22,26 @@ struct BoundarySample {
   /** Source curve evaluation, before using the shared topology vertex at an endpoint. */
   double3 curve_position;
   double weight_condition = 1.0;
+};
+
+/** Immutable raw polynomial bases for one edge's exact parameter list. */
+struct CurveBasisSamples {
+  int order = 0;
+  int points_num = 0;
+  int dimension = 0;
+  int segments_per_span = 0;
+  int max_sample_entries = 0;
+  double evaluation_allowance = 0.0;
+  bool allow_evaluation_roundoff = true;
+  double domain_start = 0.0;
+  double domain_end = 0.0;
+  double edge_parameter_start = 0.0;
+  double edge_parameter_end = 0.0;
+  Array<double> knots;
+  Array<double> parameters;
+  Array<int> first_coefficients;
+  /** Sample-major, with exactly `order` raw Cox-de Boor coefficients per parameter. */
+  Array<double> values;
 };
 
 struct EvaluatedBoundaryEdge {
@@ -63,6 +87,8 @@ struct BoundaryEvaluation {
   /** Source face/loop/use order, including holes and repeated seam uses. */
   Vector<EvaluatedBoundaryUse> uses;
   BoundarySampleParameters extra_samples;
+  /** Sparse, immutable basis cache for this preview, keyed by source edge ID. */
+  Map<int64_t, std::shared_ptr<const CurveBasisSamples>> curve_basis;
   /** Samples whose identical natural support evaluation reused their canonical edge result. */
   int64_t reused_natural_support_samples = 0;
 };
@@ -92,10 +118,38 @@ struct BoundaryEvaluationCache {
 };
 
 namespace detail {
+struct CurveBasisCacheView {
+  int first_coefficient = 0;
+  Span<double> values;
+};
+
+struct CurveBasisCacheOutput {
+  int first_coefficient = 0;
+  MutableSpan<double> values;
+};
+
+/** A batch belongs to one immutable edge. Only a full active span shares its
+ * centering and weight scale. Endpoints use the ordinary active-point frame. */
+struct CurvePointFrame {
+  int first_coefficient = -1;
+  double3 origin;
+  double weight_scale;
+  /** For linear through cubic spans with no zero weights, keep the original
+   * recentered coordinates and scaled weights until the active span changes. */
+  bool has_terms = false;
+  double4 terms[4];
+};
+
 /** Evaluate an immutable curve after its structure and arithmetic mode have been checked. */
 std::optional<PointEvaluation> evaluate_validated_curve(const NurbsCurveGeometry &curve,
                                                         double parameter,
                                                         std::string *r_error = nullptr);
+std::optional<PointEvaluation> evaluate_validated_curve(const NurbsCurveGeometry &curve,
+                                                        double parameter,
+                                                        std::string *r_error,
+                                                        const CurveBasisCacheView *cached_basis,
+                                                        CurveBasisCacheOutput *r_basis,
+                                                        CurvePointFrame *frame = nullptr);
 }
 
 /** Sufficient whole-interval bound for a full straight polynomial curve and its linear p-curve

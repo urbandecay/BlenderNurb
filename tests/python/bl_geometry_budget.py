@@ -88,6 +88,33 @@ class TriangleBudgetTest(unittest.TestCase):
         self.assertLess(triangles(first), single_object)
         self.assertLess(triangles(second), single_object)
 
+    def test_shared_target_tracks_first_and_last_live_face(self):
+        first = self.create_native_surface()
+        bpy.ops.object.mode_set(mode='OBJECT')
+        scene = bpy.context.scene
+        scene.tessellation_viewport = 12200
+        full = triangles(first)
+        bpy.ops.curve.primitive_nurbs_curve_add(enter_editmode=False)
+        second = bpy.context.object
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.curve.select_mode(type='EDGE')
+        self.assertTrue(second.data.is_native_nurbs)
+        self.assertEqual(triangles(first), full)
+        bpy.ops.curve.select_all(action='SELECT')
+        self.assertEqual(bpy.ops.curve.extrude_move(
+            TRANSFORM_OT_translate={'value': (0, 2, 0)}), {'FINISHED'})
+        bpy.ops.curve.select_mode(type='FACE')
+        shared = triangles(first)
+        self.assertLess(shared, full)
+        second.tessellation_use_scene = False
+        self.assertEqual(triangles(first), full)
+        second.tessellation_use_scene = True
+        self.assertEqual(triangles(first), shared)
+        bpy.ops.curve.select_all(action='SELECT')
+        self.assertEqual(bpy.ops.curve.delete(type='FACE'), {'FINISHED'})
+        self.assertEqual(triangles(first), full)
+        self.assertEqual(second.mode, 'EDIT')
+
     def test_detail_presets(self):
         bpy.ops.surface.primitive_nurbs_surface_surface_add()
         obj = bpy.context.object
@@ -140,6 +167,94 @@ class TriangleBudgetTest(unittest.TestCase):
         scene.tessellation_viewport_detail = 'LOW'
         bpy.ops.object.mode_set(mode='OBJECT')
         self.assertEqual(low, triangles(obj))
+
+    def test_duplicate_edge_refreshes_budget(self):
+        op = bpy.ops
+        self.assertEqual(op.solid.sketch_add(type='RECTANGLE', size=1), {'FINISHED'})
+        self.assertEqual(op.solid.extrude(distance=2), {'FINISHED'})
+        obj = bpy.context.object
+        bpy.context.scene.tessellation_viewport_detail = 'LOW'
+        op.mesh.select_mode(type='EDGE')
+        op.mesh.select_all(action='DESELECT')
+        bm = bmesh.from_edit_mesh(obj.data)
+        edge = next(iter(bm.edges))
+        edge.select_set(True)
+        bm.select_history.add(edge)
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+
+        def evaluated_counts():
+            bpy.context.view_layer.update()
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            geometry = evaluated.evaluated_geometry()
+            mesh = geometry.mesh
+            return len(mesh.vertices), len(mesh.edges), len(mesh.polygons)
+
+        before = evaluated_counts()
+        self.assertEqual(op.solid.duplicate(), {'FINISHED'})
+        bm = bmesh.from_edit_mesh(obj.data)
+        selected = [e for e in bm.edges if e.select]
+        self.assertEqual(len(selected), 1)
+        self.assertTrue(selected[0].is_wire)
+        self.assertEqual(bm.select_history.active, selected[0])
+        expected = before[0] + 2, before[1] + 1, before[2]
+        self.assertEqual(evaluated_counts(), expected)
+        op.object.mode_set(mode='OBJECT')
+        self.assertEqual(evaluated_counts(), expected)
+
+    def test_rigid_budget_preserves_live_materials_and_uvs(self):
+        op = bpy.ops
+        self.assertEqual(op.solid.sketch_add(type='RECTANGLE', size=1), {'FINISHED'})
+        self.assertEqual(op.solid.extrude(distance=2), {'FINISHED'})
+        obj = bpy.context.object
+        op.mesh.select_mode(type='EDGE')
+        op.mesh.select_all(action='DESELECT')
+        bm = bmesh.from_edit_mesh(obj.data)
+        for edge in bm.edges:
+            if all(v.co.z > 1.9 for v in edge.verts):
+                edge.select_set(True)
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        self.assertEqual(op.solid.bevel(offset=0.7, segments=7), {'FINISHED'})
+        op.mesh.select_mode(type='FACE')
+        op.mesh.select_all(action='SELECT')
+        for name in ('First', 'Second'):
+            obj.data.materials.append(bpy.data.materials.new(name))
+
+        def paint(slot):
+            bm = bmesh.from_edit_mesh(obj.data)
+            layer = bm.loops.layers.uv.get("PaintUV") or bm.loops.layers.uv.new("PaintUV")
+            for face in bm.faces:
+                face.material_index = slot
+                for loop in face.loops:
+                    loop[layer].uv = (slot, 0.25)
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+
+        def check(slot):
+            bpy.context.view_layer.update()
+            ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            mesh = ev.to_mesh()
+            try:
+                self.assertGreater(len(mesh.polygons), 512)
+                self.assertEqual({p.material_index for p in mesh.polygons}, {slot})
+                layer = mesh.uv_layers['PaintUV']
+                self.assertEqual(len(layer.uv), len(mesh.loops))
+                for value in layer.uv:
+                    self.assertAlmostEqual(value.vector.x, slot, places=5)
+                    self.assertAlmostEqual(value.vector.y, 0.25, places=5)
+                return [tuple(v.co) for v in mesh.vertices]
+            finally:
+                ev.to_mesh_clear()
+
+        bpy.context.scene.tessellation_viewport = 16000
+        for slot in (0, 1, 0):
+            paint(slot)
+            before = check(slot)
+            self.assertEqual(op.transform.translate(value=(0.125, 0, 0)), {'FINISHED'})
+            after = check(slot)
+            self.assertEqual(len(before), len(after))
+            self.assertAlmostEqual(min(p[0] for p in after) - min(p[0] for p in before),
+                                   0.125, places=6)
 
     def test_linked_solids(self):
         bpy.ops.solid.sketch_add(type='CIRCLE', size=1)

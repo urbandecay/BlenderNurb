@@ -123,6 +123,10 @@ const char *DEG_update_tag_as_string(IDRecalcFlag flag);
 void DEG_id_tag_update(ID *id, unsigned int flags);
 void DEG_id_tag_update_ex(Main *bmain, ID *id, unsigned int flags);
 
+/** Only control-point selection bits changed on an editing legacy curve.
+ * Active elements, hidden flags and geometry must be unchanged. */
+void DEG_curve_tag_point_selection(Main *bmain, ID *id);
+
 void DEG_graph_id_tag_update(Main *bmain, Depsgraph *depsgraph, ID *id, unsigned int flags);
 
 /**

@@ -548,6 +548,38 @@ void headerRotation(TransInfo *t, char *str, const int str_size, float final)
   }
 }
 
+static void rotate_point_location(TransData *td, const float smat[3][3], const float *center)
+{
+  float vec[3];
+  sub_v3_v3v3(vec, td->iloc, center);
+  mul_m3_v3(smat, vec);
+
+  add_v3_v3v3(td->loc, vec, center);
+
+  sub_v3_v3v3(vec, td->loc, td->iloc);
+  protectedTransBits(td->protectflag, vec);
+  add_v3_v3v3(td->loc, td->iloc, vec);
+}
+
+void rotate_curve_points(const TransInfo *t,
+                         const TransDataContainer *tc,
+                         MutableSpan<TransData> points,
+                         const float mat[3][3])
+{
+  /* createTransCurveVerts copies the same two object matrices to every control and
+   * handle in this container. Preserve the multiplication order and each pivot. */
+  float totmat[3][3], smat[3][3];
+  mul_m3_m3m3(totmat, mat, points.first().mtx);
+  mul_m3_m3m3(smat, points.first().smtx, totmat);
+  const bool local = transdata_check_local_center(t, t->around);
+  for (TransData &td : points) {
+    if (!(td.flag & TD_SKIP)) {
+      BLI_assert(!(td.flag & TD_USEQUAT));
+      rotate_point_location(&td, smat, local ? td.center : tc->center_local);
+    }
+  }
+}
+
 void ElementRotation_ex(const TransInfo *t,
                         const TransDataContainer *tc,
                         TransData *td,
@@ -562,14 +594,7 @@ void ElementRotation_ex(const TransInfo *t,
     mul_m3_m3m3(totmat, mat, td->mtx);
     mul_m3_m3m3(smat, td->smtx, totmat);
 
-    sub_v3_v3v3(vec, td->iloc, center);
-    mul_m3_v3(smat, vec);
-
-    add_v3_v3v3(td->loc, vec, center);
-
-    sub_v3_v3v3(vec, td->loc, td->iloc);
-    protectedTransBits(td->protectflag, vec);
-    add_v3_v3v3(td->loc, td->iloc, vec);
+    rotate_point_location(td, smat, center);
 
     if (td->flag & TD_USEQUAT) {
       mul_m3_series(fmat, td->smtx, mat, td->mtx);

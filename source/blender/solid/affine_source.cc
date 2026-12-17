@@ -106,22 +106,40 @@ static void transform_trimmed_face(Face &face, bool mirrored, double trim_stretc
   }
 }
 
-std::vector<uint8_t> encode_flat_source(const Model &model)
+/* A full edit needs the exact flat history key as well as validation bounds.
+ * Serialize while the proof is live, before the checked candidate is moved or
+ * published. Stored references are still independently replayed and compared. */
+static bool validate_transform(const Model &candidate,
+                               std::vector<double> &bounds,
+                               std::vector<uint8_t> *r_key,
+                               size_t expected_bytes,
+                               std::string *error)
 {
-  Model flat = model; flat.affine_source.reset();
-  return encode(flat,{});
+  ScopedSourceValidation checked(candidate, bounds, error);
+  if (!checked.valid()) {
+    return false;
+  }
+  if (r_key && std::ranges::any_of(candidate.surfaces, [](const Surface &s) { return bool(s.spline); })) {
+    *r_key = affine_history_key(candidate, expected_bytes);
+  }
+  return true;
 }
+
 static std::optional<EditResult> transform_source_components_impl(
     const Model &model,
     Selection selection,
     const Affine &matrix,
     std::string *error,
-    const ValidatedModel *validated_source);
+    const ValidatedModel *validated_source,
+    std::vector<double> *r_bounds = nullptr,
+    std::vector<uint8_t> *r_key = nullptr);
 
 static std::optional<Model> transform_complete_impl(const Model &model,
                                                     const Affine &matrix,
                                                     std::string *error,
-                                                    const ValidatedModel *source)
+                                                    const ValidatedModel *source,
+                                                    std::vector<double> *r_bounds = nullptr,
+                                                    std::vector<uint8_t> *r_key = nullptr)
 {
   const double determinant = dot(matrix.columns[0],cross(matrix.columns[1],matrix.columns[2]));
   auto finite = [](Vec3 p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
@@ -143,7 +161,7 @@ static std::optional<Model> transform_complete_impl(const Model &model,
       all.vertices.push_back(vertex.id);
     }
     auto moved = transform_source_components_impl(
-        model, std::move(all), matrix, error, source);
+        model, std::move(all), matrix, error, source, r_bounds, r_key);
     return moved ? std::optional(std::move(moved->model)) : std::nullopt;
   }
   auto direction = [&](Vec3 p) {
@@ -173,7 +191,18 @@ static std::optional<Model> transform_complete_impl(const Model &model,
     proofs.reuse_transformed_spline_trims(*source, result, matrix);
   }
   // Spatial poles follow the affine map. UV trims, knots, and weights retain their chart.
-  if (!(legacy ? validate(result, error) : validate_source(result, error))) return {};
+  if (legacy && !validate(result, error)) {
+    return {};
+  }
+  if (r_bounds ? !validate_transform(result,
+                                     *r_bounds,
+                                     r_key,
+                                     model.affine_source ? model.affine_source->original.size() : 0,
+                                     error) :
+                 (!legacy && !validate_source(result, error)))
+  {
+    return {};
+  }
   return result;
 }
 std::optional<Model> transform_complete_geometry(const Model &model, const Affine &matrix,
@@ -383,41 +412,54 @@ std::shared_ptr<const AffineSource> restore_affine_source(
   reference->original = std::move(original); reference->transforms = std::move(transforms);
   if (!recover(current,*reference)) return {};
   if (std::ranges::any_of(current.surfaces, [](const Surface &s) { return bool(s.spline); })) {
-    auto output = encode_flat_source(current);
-    if (output.size() <= max_affine_source_bytes) {
-      reference->last_output = std::move(output);
-    }
+    reference->last_output = affine_history_key(current, reference->original.size());
   }
   return reference;
 }
-void remember_affine_source(const Model &before,Model &after,const Affine &matrix)
+static void record_affine_source(const Model &before,
+                                 Model &after,
+                                 const Affine &matrix,
+                                 std::vector<uint8_t> *key)
 {
   after.affine_source.reset();
   if (before.vertices.empty()) return;
   auto reference = std::make_shared<AffineSource>();
   const auto &previous = before.affine_source;
   if (previous && previous->transforms.size() < max_affine_steps &&
-      !previous->last_output.empty() && previous->last_output == encode_flat_source(before)) {
+      !previous->last_output.empty() &&
+      previous->last_output == affine_history_key(before, previous->last_output.size()))
+  {
     reference->original = previous->original;
     reference->transforms = previous->transforms;
   }
-  else if (const auto frame = recover_affine_source(before);
-           frame && frame->transforms.size() < max_affine_steps) {
-    reference->original = before.affine_source->original;
-    reference->transforms = frame->transforms;
+  else {
+    /* A full construction history starts a new flat source. Replaying the entire
+     * old history here cannot affect that decision or any bytes of the new frame. */
+    const auto frame = previous && previous->transforms.size() < max_affine_steps ?
+                           recover_affine_source(before) :
+                           std::nullopt;
+    if (frame) {
+      reference->original = previous->original;
+      reference->transforms = frame->transforms;
+    }
+    else {
+      reference->original = encode_flat_source(before);
+    }
   }
-  else reference->original = encode_flat_source(before);
   if (reference->original.empty() || reference->original.size() > max_affine_source_bytes) return;
   reference->transforms.push_back(matrix);
   if (std::ranges::any_of(after.surfaces, [](const Surface &s) { return bool(s.spline); })) {
-    reference->last_output = encode_flat_source(after);
-    if (reference->last_output.size() > max_affine_source_bytes) {
-      reference->last_output = {};
-    }
+    reference->last_output = key ? std::move(*key) :
+                                   affine_history_key(after, reference->original.size());
   }
   // after was produced by the same complete-transform routine. Readers and
   // Boolean consumers independently replay this record before trusting it.
   after.affine_source = std::move(reference);
+}
+
+void remember_affine_source(const Model &before, Model &after, const Affine &matrix)
+{
+  record_affine_source(before, after, matrix, nullptr);
 }
 }  // namespace detail
 std::optional<Model> apply_affine_source(const Model &local,std::span<const Affine> transforms,
@@ -701,7 +743,9 @@ static std::optional<EditResult> transform_source_components_impl(
     Selection selection,
     const Affine &matrix,
     std::string *error,
-    const ValidatedModel *validated_source)
+    const ValidatedModel *validated_source,
+    std::vector<double> *r_bounds,
+    std::vector<uint8_t> *r_key)
 {
   const auto scope = component_scope(model, selection);
   if (!scope) {
@@ -787,7 +831,15 @@ static std::optional<EditResult> transform_source_components_impl(
   if (validated_source) {
     proofs.reuse_transformed_spline_trims(*validated_source, moved, matrix);
   }
-  if (!validate_source(moved, error)) return {};
+  if (r_bounds ? !validate_transform(moved,
+                                     *r_bounds,
+                                     r_key,
+                                     model.affine_source ? model.affine_source->original.size() : 0,
+                                     error) :
+                 !validate_source(moved, error))
+  {
+    return {};
+  }
   return result;
 }
 
@@ -956,29 +1008,57 @@ void remember_replayed_extrusion(const AffineSourceFrame &frame,
 }
 }  // namespace detail
 
-std::optional<EditResult> transform_validated_spline_components(
-    const ValidatedModel &source, Selection selection, const Affine &matrix, std::string *error)
+static std::optional<EditResult> transform_checked_components(
+    const ValidatedModel &source, Selection selection, const Affine &matrix,
+    std::string *error, std::vector<double> *r_bounds)
 {
+  detail::ScopedSourceValidation validated(source);
   const Model &model = source.model();
   selection = normalize_selection(model, std::move(selection));
   const bool complete = selection.vertices.size() == model.vertices.size();
   detail::ScopedParameterCurveProofs proofs;
   proofs.reuse_verified_spline_trims(source);
+  std::vector<uint8_t> key;
+  auto *r_key = complete && r_bounds ? &key : nullptr;
   // A complete rotation also transforms unused curves, as required by replay.
   if (complete && matrix.columns != Affine{}.columns) {
-    auto moved = detail::transform_complete_impl(model, matrix, error, &source);
+    auto moved = detail::transform_complete_impl(model, matrix, error, &source, r_bounds, r_key);
     if (!moved) {
       return {};
     }
-    detail::remember_affine_source(model, *moved, matrix);
+    detail::record_affine_source(model, *moved, matrix, r_key);
     return EditResult{std::move(*moved), std::move(selection)};
   }
   auto result = detail::transform_source_components_impl(
-      model, std::move(selection), matrix, error, &source);
+      model, std::move(selection), matrix, error, &source, r_bounds, r_key);
   if (result && complete) {
-    detail::remember_affine_source(model, result->model, matrix);
+    detail::record_affine_source(model, result->model, matrix, r_key);
   }
   return result;
+}
+
+std::optional<EditResult> transform_validated_spline_components(
+    const ValidatedModel &source, Selection selection, const Affine &matrix, std::string *error)
+{
+  return transform_checked_components(source, std::move(selection), matrix, error, nullptr);
+}
+
+std::optional<ValidatedModel> ValidatedModel::transform_spline_components(
+    Selection &selection, const Affine &matrix, std::string *error) const
+{
+  std::vector<double> bounds;
+  auto result = transform_checked_components(*this, selection, matrix, error, &bounds);
+  if (!result) {
+    return {};
+  }
+  /* Both transform paths check all source records and fill the bounds before returning.
+   * Only optional affine history metadata is added between that check and this move. */
+  ValidatedModel next(std::make_shared<const Model>(std::move(result->model)));
+  if (!bounds.empty()) {
+    next.spline_bounds_ = std::make_shared<const std::vector<double>>(std::move(bounds));
+  }
+  selection = std::move(result->selection);
+  return next;
 }
 
 std::optional<EditResult> translate_validated_spline_components(

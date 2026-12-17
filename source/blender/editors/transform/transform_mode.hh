@@ -97,6 +97,10 @@ void ElementRotation(const TransInfo *t,
                      TransDataExtension *td_ext,
                      const float mat[3][3],
                      short around);
+void rotate_curve_points(const TransInfo *t,
+                         const TransDataContainer *tc,
+                         MutableSpan<TransData> points,
+                         const float mat[3][3]);
 void headerResize(TransInfo *t, const float vec[3], char *str, int str_size);
 void ElementResize(const TransInfo *t,
                    const TransDataContainer *tc,

@@ -140,4 +140,36 @@ TEST(math_solvers, DoubleSVDInvalidDataAndRankFailuresPreserveOutput)
   EXPECT_EQ(result[1], 8);
 }
 
+TEST(math_solvers, RepeatedLargeFitsRecheckRightHandSideAndConditioning)
+{
+  constexpr int n = 64;
+  double matrix[n * n] = {};
+  double target[n] = {};
+  double result[n] = {};
+  for (int i = 0; i < n; ++i) {
+    matrix[i * n + i] = 1.0;
+    target[i] = 1.0 + i;
+  }
+  int rank;
+  double ratio;
+  auto compute = [&](double threshold) {
+    return EIG_svd_solve_least_squares_double(
+        n, n, 1, matrix, target, threshold, result, &rank, &ratio);
+  };
+  ASSERT_TRUE(compute(1e-10));
+  EXPECT_EQ(rank, n);
+  target[0] = -3;
+  ASSERT_TRUE(compute(1e-10));
+  EXPECT_NEAR(result[0], -3.0, 1e-10);
+  matrix[0] = 0.25;
+  ASSERT_TRUE(compute(1e-10));
+  EXPECT_NEAR(result[0], -12.0, 1e-10);
+  EXPECT_NEAR(ratio, 0.25, 1e-10);
+  EXPECT_FALSE(compute(0.5));
+  EXPECT_NEAR(ratio, 0.25, 1e-10);
+  EXPECT_TRUE(compute(0.2));
+  matrix[0] = 0.0;
+  EXPECT_FALSE(compute(1e-10));
+}
+
 }  // namespace blender

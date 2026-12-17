@@ -282,6 +282,7 @@ static void cubic_list_clear(CubicList *clist)
 /** \name Cubic Evaluation
  * \{ */
 
+#ifndef USE_FAST_PATH
 static void cubic_calc_point(
         const Cubic *cubic, const double t, const uint dims,
         double r_v[])
@@ -296,6 +297,27 @@ static void cubic_calc_point(
 		r_v[j] = ((((p01 * s) + (p12 * t))) * s) +
 		         ((((p12 * s) + (p23 * t))) * t);
 	}
+}
+#endif
+
+/* Accumulate the distance in coordinate order while the interpolated coordinate
+ * is still available, without allocating a temporary point for each fit. */
+static double cubic_calc_point_error(
+        const Cubic *cubic, const double t, const uint dims,
+        const double point[])
+{
+	CUBIC_VARS_CONST(cubic, dims, p0, p1, p2, p3);
+	const double s = 1.0 - t;
+	double error = 0.0;
+
+	for (uint j = 0; j < dims; j++) {
+		const double p01 = (p0[j] * s) + (p1[j] * t);
+		const double p12 = (p1[j] * s) + (p2[j] * t);
+		const double p23 = (p2[j] * s) + (p3[j] * t);
+		const double value = ((p01 * s + p12 * t) * s) + ((p12 * s + p23 * t) * t);
+		error += sq(point[j] - value);
+	}
+	return error;
 }
 
 #ifndef USE_FAST_PATH
@@ -327,19 +349,21 @@ static void cubic_calc_acceleration(
 
 #ifdef USE_FAST_PATH
 /**
- * Compute point, first derivative (speed), and second derivative (acceleration) in one pass.
- * Combines #cubic_calc_point, #cubic_calc_speed, and #cubic_calc_acceleration to share
- * intermediate values and reduce redundant control point access.
+ * Accumulate the three Newton dot products while evaluating each coordinate.
+ * Preserve the summation order of the separate point, speed and acceleration vectors.
  */
-static void cubic_calc_point_speed_accel(
+static double cubic_root_step(
         const Cubic *cubic, const double t, const uint dims,
-        double r_point[], double r_speed[], double r_accel[])
+        const double point[])
 {
 	CUBIC_VARS_CONST(cubic, dims, p0, p1, p2, p3);
 	const double s = 1.0 - t;
 	const double ss = s * s;
 	const double tt = t * t;
 	const double st2 = 2.0 * s * t;
+	double distance_speed = 0.0;
+	double speed_squared = 0.0;
+	double distance_accel = 0.0;
 
 	for (uint j = 0; j < dims; j++) {
 		/* Control point differences, computed once. */
@@ -353,14 +377,21 @@ static void cubic_calc_point_speed_accel(
 		const double p23 = p2[j] + d23 * t;
 		const double p012 = p01 * s + p12 * t;
 		const double p123 = p12 * s + p23 * t;
-		r_point[j] = p012 * s + p123 * t;
+		const double value = p012 * s + p123 * t;
 
 		/* First derivative: 3 * ((d01)*s^2 + 2*(d12)*s*t + (d23)*t^2). */
-		r_speed[j] = 3.0 * (d01 * ss + d12 * st2 + d23 * tt);
+		const double speed = 3.0 * (d01 * ss + d12 * st2 + d23 * tt);
 
 		/* Second derivative: 6 * ((d12 - d01)*s + (d23 - d12)*t). */
-		r_accel[j] = 6.0 * ((d12 - d01) * s + (d23 - d12) * t);
+		const double accel = 6.0 * ((d12 - d01) * s + (d23 - d12) * t);
+
+		const double delta = value - point[j];
+		distance_speed += delta * speed;
+		speed_squared += speed * speed;
+		distance_accel += delta * accel;
 	}
+	/* A zero denominator yields a non-finite parameter, rejected by the caller. */
+	return t - distance_speed / (speed_squared + distance_accel);
 }
 #endif /* USE_FAST_PATH */
 
@@ -381,16 +412,9 @@ static double cubic_calc_error(
 	uint   error_index = 0;
 
 	const double *pt_real = points_offset + dims;
-#ifdef USE_VLA
-	double        pt_eval[dims];
-#else
-	double       *pt_eval = alloca(sizeof(double) * dims);
-#endif
 
 	for (uint i = 1; i < points_offset_len - 1; i++, pt_real += dims) {
-		cubic_calc_point(cubic, u[i], dims, pt_eval);
-
-		const double err_sq = len_squared_vnvn(pt_real, pt_eval, dims);
+		const double err_sq = cubic_calc_point_error(cubic, u[i], dims, pt_real);
 		if (err_sq >= error_max_sq) {
 			error_max_sq = err_sq;
 			error_index = i;
@@ -417,16 +441,9 @@ static double cubic_calc_error_simple(
 	double error_max_sq = 0.0;
 
 	const double *pt_real = points_offset + dims;
-#ifdef USE_VLA
-	double        pt_eval[dims];
-#else
-	double       *pt_eval = alloca(sizeof(double) * dims);
-#endif
 
 	for (uint i = 1; i < points_offset_len - 1; i++, pt_real += dims) {
-		cubic_calc_point(cubic, u[i], dims, pt_eval);
-
-		const double err_sq = len_squared_vnvn(pt_real, pt_eval, dims);
+		const double err_sq = cubic_calc_point_error(cubic, u[i], dims, pt_real);
 		if (err_sq >= error_threshold_sq) {
 			return error_threshold_sq;
 		}
@@ -774,14 +791,6 @@ static void cubic_from_points(
 
 	/* Point Pairs. */
 	double alpha_l, alpha_r;
-#ifdef USE_VLA
-	double a[2][dims];
-#else
-	double *a[2] = {
-	    alloca(sizeof(double) * dims),
-	    alloca(sizeof(double) * dims),
-	};
-#endif
 
 	{
 		double x[2] = {0.0}, c[2][2] = {{0.0}};
@@ -791,26 +800,25 @@ static void cubic_from_points(
 #ifdef USE_FAST_PATH
 			double b1, b2, b0_plus_b1, b2_plus_b3;
 			bernstein_all(u_prime[i], &b1, &b2, &b0_plus_b1, &b2_plus_b3);
-			mul_vnvn_fl(a[0], tan_l, b1, dims);
-			mul_vnvn_fl(a[1], tan_r, b2, dims);
 #else
-			mul_vnvn_fl(a[0], tan_l, B1(u_prime[i]), dims);
-			mul_vnvn_fl(a[1], tan_r, B2(u_prime[i]), dims);
-
+			const double b1 = B1(u_prime[i]);
+			const double b2 = B2(u_prime[i]);
 			const double b0_plus_b1 = B0plusB1(u_prime[i]);
 			const double b2_plus_b3 = B2plusB3(u_prime[i]);
 #endif
 
 			/* Inline dot product. */
 			for (uint j = 0; j < dims; j++) {
+				const double a0 = tan_l[j] * b1;
+				const double a1 = tan_r[j] * b2;
 				const double tmp = (pt[j] - (p0[j] * b0_plus_b1)) + (p3[j] * b2_plus_b3);
 
-				x[0] += a[0][j] * tmp;
-				x[1] += a[1][j] * tmp;
+				x[0] += a0 * tmp;
+				x[1] += a1 * tmp;
 
-				c[0][0] += a[0][j] * a[0][j];
-				c[0][1] += a[0][j] * a[1][j];
-				c[1][1] += a[1][j] * a[1][j];
+				c[0][0] += a0 * a0;
+				c[0][1] += a0 * a1;
+				c[1][1] += a1 * a1;
 			}
 
 			c[1][0] = c[0][1];
@@ -1015,6 +1023,9 @@ static double cubic_find_root(
         const double u,
         const uint dims)
 {
+#ifdef USE_FAST_PATH
+	return cubic_root_step(cubic, u, dims, p);
+#else
 	/* Newton-Raphson Method. */
 	/* All vectors. */
 #ifdef USE_VLA
@@ -1027,19 +1038,16 @@ static double cubic_find_root(
 	double *q2_u = alloca(sizeof(double) * dims);
 #endif
 
-#ifdef USE_FAST_PATH
-	cubic_calc_point_speed_accel(cubic, u, dims, q0_u, q1_u, q2_u);
-#else
 	cubic_calc_point(cubic, u, dims, q0_u);
 	cubic_calc_speed(cubic, u, dims, q1_u);
 	cubic_calc_acceleration(cubic, u, dims, q2_u);
-#endif
 
 	/* May divide-by-zero, caller must check for that case. */
 	/* `u - ((q0_u - p) * q1_u) / (q1_u.length_squared() + (q0_u - p) * q2_u)` */
 	isub_vnvn(q0_u, p, dims);
 	return u - dot_vnvn(q0_u, q1_u, dims) /
 	       (len_squared_vn(q1_u, dims) + dot_vnvn(q0_u, q2_u, dims));
+#endif
 }
 
 static int compare_double_fn(const void *a_, const void *b_)
@@ -1058,33 +1066,38 @@ static bool cubic_reparameterize(
         const Cubic *cubic,
         const double *points_offset,
         const uint    points_offset_len,
-        const double *u,
-        const uint    dims,
-
-        double       *r_u_prime)
+        double *u,
+        const uint    dims)
 {
 	/*
 	 * Recalculate the values of u[] based on the Newton-Raphson method.
 	 */
 
+	bool ordered = true;
 	const double *pt = points_offset;
 	for (uint i = 0; i < points_offset_len; i++, pt += dims) {
-		r_u_prime[i] = cubic_find_root(cubic, pt, u[i], dims);
-		if (!isfinite(r_u_prime[i])) {
+		u[i] = cubic_find_root(cubic, pt, u[i], dims);
+		if (i && u[i - 1] >= u[i]) {
+			ordered = false;
+		}
+		if (!isfinite(u[i])) {
 			return false;
 		}
 	}
 
-	qsort(r_u_prime, points_offset_len, sizeof(double), compare_double_fn);
+	/* Keep the ordinary sort for reversals and ties, including signed zero. */
+	if (!ordered) {
+		qsort(u, points_offset_len, sizeof(double), compare_double_fn);
+	}
 
-	if ((r_u_prime[0] < 0.0) ||
-	    (r_u_prime[points_offset_len - 1] > 1.0))
+	if ((u[0] < 0.0) ||
+	    (u[points_offset_len - 1] > 1.0))
 	{
 		return false;
 	}
 
-	assert(r_u_prime[0] >= 0.0);
-	assert(r_u_prime[points_offset_len - 1] <= 1.0);
+	assert(u[0] >= 0.0);
+	assert(u[points_offset_len - 1] <= 1.0);
 	return true;
 }
 
@@ -1120,7 +1133,10 @@ static bool fit_cubic_to_points(
 		return true;
 	}
 
-	double *u = malloc(sizeof(double) * points_offset_len);
+	/* Most decimation candidates cover just two resolution spans. */
+	double local_u[64];
+	double *allocated_u = points_offset_len > 64 ? malloc(sizeof(double) * points_offset_len) : NULL;
+	double *u = points_offset_len > 64 ? allocated_u : local_u;
 
 #ifdef USE_CIRCULAR_FALLBACK
 	const double points_offset_coords_length  =
@@ -1198,11 +1214,12 @@ static bool fit_cubic_to_points(
 	if (!(error_max_sq < error_threshold_sq)) {
 		cubic_copy(cubic_test, r_cubic, dims);
 
-		/* If error not too large, try some re-parameterization and iteration. */
-		double *u_prime = malloc(sizeof(double) * points_offset_len);
+		/* If error not too large, try some re-parameterization and iteration.
+		 * The re-parameterizer reads and writes each parameter at the same index before sorting
+		 * the result, so its input and output can share this buffer. */
 		for (uint iter = 0; iter < iteration_max; iter++) {
 			if (!cubic_reparameterize(
-			        cubic_test, points_offset, points_offset_len, u, dims, u_prime))
+			        cubic_test, points_offset, points_offset_len, u, dims))
 			{
 				break;
 			}
@@ -1212,10 +1229,10 @@ static bool fit_cubic_to_points(
 #ifdef USE_CIRCULAR_FALLBACK
 			        points_offset_coords_length,
 #endif
-			        u_prime, tan_l, tan_r, dims, cubic_test);
+			        u, tan_l, tan_r, dims, cubic_test);
 
 			const double error_max_sq_test = cubic_calc_error(
-			        cubic_test, points_offset, points_offset_len, u_prime, dims,
+			        cubic_test, points_offset, points_offset_len, u, dims,
 			        &split_index);
 
 			if (error_max_sq > error_max_sq_test) {
@@ -1230,20 +1247,16 @@ static bool fit_cubic_to_points(
 			}
 			else {
 				assert((error_max_sq < error_threshold_sq));
-				free(u_prime);
-				free(u);
+				free(allocated_u);
 				return true;
 			}
-
-			SWAP(double *, u, u_prime);
 		}
-		free(u_prime);
-		free(u);
+		free(allocated_u);
 
 		return false;
 	}
 	else {
-		free(u);
+		free(allocated_u);
 		return true;
 	}
 }

@@ -11,8 +11,10 @@
 #include "id_index.hh"
 #include "planar_projection.hh"
 #include "straight_trim_crossing.hh"
+#include "spline_sampling.hh"
 
 #include "BLI_delaunay_2d.hh"
+#include "BLI_map.hh"
 #include "BLI_task.h"
 #include "BLI_task.hh"
 
@@ -139,6 +141,55 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_display_loops(
     polygon=std::move(joined);
   }
   std::vector<std::array<int,3>> triangles;
+  triangles.reserve(polygon.size());
+  /* Ears of long sampled trims normally cover just a few neighbors. Bound consecutive
+   * runs in the original chart, preserving the clipping order and the exact tests at the
+   * leaves. A bridge can repeat the same vertex, so track its remaining multiplicity. */
+  struct ChartRange {
+    Vec3 low, high;
+    size_t begin, end;
+    int left = -1, right = -1;
+  };
+  std::vector<ChartRange> ranges;
+  std::vector<int> original;
+  std::vector<int> remaining;
+  const bool indexed = order == DisplayEarOrder::Spaced && !exact_chart &&
+                       normal == Vec3{0, 0, 1} && polygon.size() >= 64 &&
+                       positions.size() <= 4 * polygon.size() &&
+                       std::isfinite(scale) && scale < 1e100;
+  if (indexed) {
+    original = polygon;
+    remaining.resize(positions.size());
+    ranges.reserve(polygon.size() / 2);
+    const auto build = [&](auto &self, size_t begin, size_t end) -> int {
+      const int node = int(ranges.size());
+      const Vec3 first = positions[original[begin]];
+      ChartRange box{first, first, begin, end};
+      ranges.push_back(box);
+      if (end - begin <= 12) {
+        for (size_t i = begin; i < end; ++i) {
+          const int index = original[i];
+          ++remaining[index];
+          for (int axis = 0; axis < 2; ++axis) {
+            box.low[axis] = std::min(box.low[axis], positions[index][axis]);
+            box.high[axis] = std::max(box.high[axis], positions[index][axis]);
+          }
+        }
+      }
+      else {
+        const size_t middle = (begin + end) / 2;
+        box.left = self(self, begin, middle);
+        box.right = self(self, middle, end);
+        for (int axis = 0; axis < 2; ++axis) {
+          box.low[axis] = std::min(ranges[box.left].low[axis], ranges[box.right].low[axis]);
+          box.high[axis] = std::max(ranges[box.left].high[axis], ranges[box.right].high[axis]);
+        }
+      }
+      ranges[node] = box;
+      return node;
+    };
+    build(build, 0, original.size());
+  }
   size_t first_candidate = 0;
   while (polygon.size()>3) {
     if (order == DisplayEarOrder::ShortestAngular) {
@@ -164,20 +215,39 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_display_loops(
       const size_t i = (first_candidate + offset) % polygon.size();
       const int ai=polygon[(i+polygon.size()-1)%polygon.size()],bi=polygon[i],ci=polygon[(i+1)%polygon.size()];
       const Vec3 a=positions[ai],b=positions[bi],c=positions[ci];
-      if (side_sign(a, b, c, eps * std::max(length(b - a), length(c - b))) <= 0) continue;
-      bool occupied=false;
-      for (int index:polygon) {
-        const Vec3 p=positions[index];
-        if (index==ai || index==bi || index==ci || length(p-a)<=eps || length(p-b)<=eps || length(p-c)<=eps) continue;
-        if (side_sign(a, b, p, eps * length(b - a)) >= 0 &&
-            side_sign(b, c, p, eps * length(c - b)) >= 0 &&
-            side_sign(c, a, p, eps * length(a - c)) >= 0)
-        {
-          occupied = true;
-          break;
+      const double ab = length(b - a), bc = length(c - b);
+      if (side_sign(a, b, c, eps * std::max(ab, bc)) <= 0) continue;
+      const double eab = eps * ab, ebc = eps * bc, eca = eps * length(a - c);
+      const auto occupies = [&](int index) {
+        if (index == ai || index == bi || index == ci) return false;
+        const Vec3 p = positions[index];
+        return side_sign(a, b, p, eab) >= 0 && side_sign(b, c, p, ebc) >= 0 &&
+               side_sign(c, a, p, eca) >= 0 &&
+               !(length(p - a) <= eps || length(p - b) <= eps || length(p - c) <= eps);
+      };
+      const auto occupied = [&](auto &self, const ChartRange &box) -> bool {
+        /* For +Z charts the same rounded cross product is monotone along each axis.
+         * Reject only if even its maximizing corner is strictly outside the band. */
+        const auto outside = [&](Vec3 u, Vec3 v, double band) {
+          const Vec3 corner{v.y > u.y ? box.low.x : box.high.x,
+                            v.x > u.x ? box.high.y : box.low.y, 0};
+          return side_sign(u, v, corner, band) < 0;
+        };
+        if (outside(a, b, eab) || outside(b, c, ebc) || outside(c, a, eca)) return false;
+        if (box.left >= 0) {
+          return self(self, ranges[box.left]) || self(self, ranges[box.right]);
         }
+        for (size_t i = box.begin; i < box.end; ++i) {
+          if (remaining[original[i]] && occupies(original[i])) return true;
+        }
+        return false;
+      };
+      if (indexed ? occupied(occupied, ranges.front()) :
+                    std::any_of(polygon.begin(), polygon.end(), occupies))
+      {
+        continue;
       }
-      if (occupied) continue;
+      if (indexed) --remaining[bi];
       triangles.push_back({ai,bi,ci});
       polygon.erase(polygon.begin() + i);
       if (order != DisplayEarOrder::Sequential) {
@@ -391,6 +461,30 @@ static std::optional<SplineDisplayRectangle> spline_display_rectangle(
   return rectangle;
 }
 
+/** Keep one sampler alive for the duration of a rim traversal. */
+class DisplayCurveSampler {
+  const Curve &curve_;
+  std::optional<detail::CurveSampler> spline_;
+
+ public:
+  explicit DisplayCurveSampler(const Curve &curve) : curve_(curve)
+  {
+    if (curve.kind == CurveKind::BSpline && curve.spline) {
+      spline_.emplace(*curve.spline);
+    }
+  }
+
+  Vec3 position(double t) const
+  {
+    if (!spline_) {
+      return evaluate(curve_, t);
+    }
+    const auto value = spline_->sample(t);
+    const double invalid = std::numeric_limits<double>::quiet_NaN();
+    return value ? value->position : Vec3{invalid, invalid, invalid};
+  }
+};
+
 static bool tessellate_spline_rectangle(const Face &face,
                                         const SplineDisplayRectangle &rectangle,
                                         const RationalBSplineSurface &surface,
@@ -406,19 +500,21 @@ static bool tessellate_spline_rectangle(const Face &face,
     SurfaceUV uv;
     Vec3 position, normal;
   };
+  const detail::SurfaceSampler surface_sampler(surface);
   std::array<std::vector<Sample>, 4> boundary;
   for (int side = 0; side < 4; ++side) {
     const Coedge &use = *rectangle.sides[side];
     const Edge &edge = *edges.at(use.edge);
     const auto &path = paths.at(use.edge);
     const auto parameters = edge_parameters.find(use.edge);
+    const DisplayCurveSampler rim(*use.parameter_curve);
     auto &samples = boundary[side];
     samples.reserve(path.size());
     for (size_t i = 0; i < path.size(); ++i) {
       const size_t index = rectangle.reversed[side] ? path.size() - 1 - i : i;
       const double t = parameters != edge_parameters.end() ? parameters->second[index] :
           std::lerp(edge.start, edge.end, double(index) / (path.size() - 1));
-      const Vec3 uv = evaluate(*use.parameter_curve, t);
+      const Vec3 uv = rim.position(t);
       samples.push_back({path[index], {uv.x, uv.y}, {}, {}});
     }
   }
@@ -468,7 +564,7 @@ static bool tessellate_spline_rectangle(const Face &face,
         sample = {-1, {boundary[0][i].uv[0], boundary[3][j].uv[1]}, {}, {}};
       }
       if (sample.index < 0 || calculate_normals) {
-        const auto surface_point = evaluate_spline(surface, sample.uv[0], sample.uv[1]);
+        const auto surface_point = surface_sampler.sample(sample.uv[0], sample.uv[1]);
         if (!surface_point) {
           return false;
         }
@@ -509,9 +605,18 @@ static bool tessellate_spline_rectangle(const Face &face,
  * Starting with only boundary ears can produce hundreds of narrow diagonals spanning the
  * trim. Splitting each diagonal independently creates far more vertices than the resolution
  * requires. The constrained triangulation keeps the shared edge intervals intact. */
+/* These lookups do not determine output order. Vertices and triangles are
+ * still emitted in the original chart and triangulator order. */
+struct DisplayEdgeHash {
+  size_t operator()(const std::pair<int, int> &edge) const
+  {
+    return (uint64_t(uint32_t(edge.first)) << 32) | uint32_t(edge.second);
+  }
+};
+
 static std::optional<std::vector<std::array<int, 3>>> triangulate_spline_display_grid(
     const std::vector<std::vector<int>> &rings,
-    const std::set<std::pair<int, int>> &boundary,
+    const std::vector<std::pair<int, int>> &boundary,
     std::vector<Vec3> &chart,
     const Vec3 minimum,
     const Vec3 extent,
@@ -605,7 +710,7 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_spline_display
   for (const size_t i : IndexRange(samples.size())) {
     input.vert[chart.size() + i] = normalize(samples[i]);
   }
-  const auto cdt = meshintersect::delaunay_2d_calc(input, CDT_INSIDE_WITH_HOLES);
+  const auto cdt = meshintersect::delaunay_2d_calc_for_surface(input);
   Array<int> indices(cdt.vert.size());
   for (const int i : cdt.vert.index_range()) {
     const auto &original = cdt.vert_orig[i];
@@ -616,7 +721,14 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_spline_display
     }
     indices[i] = original[0];
   }
-  std::map<std::pair<int, int>, int> incidence;
+  /* A boundary edge must occur once in the triangles and each interior edge twice.
+   * Count the outside of the trim as its first incidence. This also detects missing
+   * rim edges, with no second lookup for every interior edge. */
+  Map<int2, int> incidence;
+  incidence.reserve(cdt.face.size() * 2 + boundary.size());
+  for (const auto &[a, b] : boundary) {
+    incidence.add_new(int2(a, b), 1);
+  }
   std::vector<bool> used(input.vert.size(), false);
   std::vector<std::array<int, 3>> triangles;
   triangles.reserve(cdt.face.size());
@@ -632,18 +744,13 @@ static std::optional<std::vector<std::array<int, 3>>> triangulate_spline_display
     }
     for (int i = 0; i < 3; ++i) {
       used[tri[i]] = true;
-      ++incidence[std::minmax(tri[i], tri[(i + 1) % 3])];
+      const auto [first, last] = std::minmax(tri[i], tri[(i + 1) % 3]);
+      ++incidence.lookup_or_add(int2(first, last), 0);
     }
     triangles.push_back(tri);
   }
-  for (const auto &edge : boundary) {
-    const auto found = incidence.find(edge);
-    if (found == incidence.end() || found->second != 1) {
-      return {};
-    }
-  }
-  for (const auto &[edge, count] : incidence) {
-    if (count != (boundary.contains(edge) ? 1 : 2)) {
+  for (const int count : incidence.values()) {
+    if (count != 2) {
       return {};
     }
   }
@@ -686,7 +793,9 @@ static bool tessellate_mapped_face(const Face &face,
   std::vector<SurfaceUV> boundary_parameters;
   std::vector<int> display_indices;
   std::vector<std::vector<int>> rings;
-  std::set<std::pair<int, int>> boundary;
+  /* Each ring occurrence has its own index and every ring has at least three
+   * vertices, so the undirected boundary pairs are already unique. */
+  std::vector<std::pair<int, int>> boundary;
   // Several fitted openings can share one face. Retain their knot samples
   // on both incident faces so the display still closes along every border.
   constexpr size_t max_boundary_samples = 4096;
@@ -695,13 +804,14 @@ static bool tessellate_mapped_face(const Face &face,
     for (const Coedge &use : uses) {
       const Edge &edge = *edges.at(use.edge);
       const auto &path = paths.at(use.edge);
+      const DisplayCurveSampler rim(*use.parameter_curve);
       const auto samples = edge_parameters.find(use.edge);
       for (size_t i = 0; i + 1 < path.size(); ++i) {
         const size_t index = use.reversed ? path.size() - 1 - i : i;
         const double t = samples != edge_parameters.end() ?
                              samples->second[index] :
                              std::lerp(edge.start, edge.end, double(index) / (path.size() - 1));
-        const Vec3 uv = evaluate(*use.parameter_curve, t);
+        const Vec3 uv = rim.position(t);
         if (!std::isfinite(uv.x) || !std::isfinite(uv.y) || chart.size() >= max_boundary_samples) {
           return false;
         }
@@ -715,7 +825,7 @@ static bool tessellate_mapped_face(const Face &face,
       return false;
     }
     for (size_t i = 0; i < ring.size(); ++i) {
-      boundary.insert(std::minmax(ring[i], ring[(i + 1) % ring.size()]));
+      boundary.push_back(std::minmax(ring[i], ring[(i + 1) % ring.size()]));
     }
     rings.push_back(std::move(ring));
     return true;
@@ -748,6 +858,14 @@ static bool tessellate_mapped_face(const Face &face,
   }
   const Vec3 trim_extent = chart_max - chart_min;
   const size_t boundary_vertex_count = chart.size();
+  /* Ring vertices are appended once per occurrence, including on seams.
+   * Each has exactly one forward neighbor on its own boundary. */
+  std::vector<int> successor(boundary_vertex_count);
+  for (const auto &ring : rings) {
+    for (size_t i = 0; i < ring.size(); ++i) {
+      successor[ring[i]] = ring[(i + 1) % ring.size()];
+    }
+  }
   // Use the longest shared boundary span as a lower bound on the refinement step.
   // Interior splits cannot shorten a shared span.
   double step = std::max(trim_extent.x, trim_extent.y) / resolution;
@@ -794,7 +912,7 @@ static bool tessellate_mapped_face(const Face &face,
   for (int attempt = 0; attempt < 7 && !complete; ++attempt, step *= 2, angular_step *= 2) {
     chart.resize(seed_vertex_count);
     refined = *triangles;
-    std::map<std::pair<int, int>, int> midpoints;
+    std::unordered_map<std::pair<int, int>, int, DisplayEdgeHash> midpoints;
     size_t i = 0;
     while (i < refined.size()) {
       const auto tri = refined[i];
@@ -802,7 +920,9 @@ static bool tessellate_mapped_face(const Face &face,
       double priority = 0;
       for (int j = 0; j < 3; ++j) {
         const int a = tri[j], b = tri[(j + 1) % 3];
-        if (boundary.contains(std::minmax(a, b))) {
+        if (size_t(a) < boundary_vertex_count && size_t(b) < boundary_vertex_count &&
+            (successor[a] == b || successor[b] == a))
+        {
           continue;
         }
         const Vec3 difference = chart[a] - chart[b];
@@ -878,6 +998,7 @@ static bool tessellate_mapped_face(const Face &face,
     }
     std::vector<Vec3> corner_normals;
     if (calculate_normals) {
+      corner_normals.reserve(3);
       for (const int vertex : tri) {
         const Vec3 normal = normals[vertex];
         const double size = length(normal);
@@ -891,6 +1012,7 @@ static bool tessellate_mapped_face(const Face &face,
       }
     }
     std::vector<SurfaceUV> parameters;
+    parameters.reserve(3);
     for (const int index : tri) {
       parameters.push_back(size_t(index) < boundary_vertex_count ? boundary_parameters[index] :
                                                                  chart_parameter(chart[index]));
@@ -1165,12 +1287,16 @@ struct SplineDisplayCache {
     std::shared_ptr<const Curve> chart;
     std::vector<double> parameters;
     std::vector<int> points;
+    /* At minimum detail another face can share a candidate diagonal.
+     * Encode each point's owner count followed by its exact face IDs. */
+    std::vector<Id> incidence;
 
     bool same_sampling(const Rim &other) const
     {
       return edge == other.edge && endpoints == other.endpoints && start == other.start &&
              end == other.end && reversed == other.reversed && chart == other.chart &&
-             parameters == other.parameters && points.size() == other.points.size();
+             parameters == other.parameters && points.size() == other.points.size() &&
+             incidence == other.incidence;
     }
   };
   struct Patch {
@@ -1198,12 +1324,14 @@ struct SplineDisplayCache {
   std::shared_ptr<const DisplayMesh> samples;
 };
 
-static SplineDisplayCache::Patch spline_display_patch(const Face &face,
-                                                        const Surface &surface,
-                                                        const IdIndex<Edge> &edges,
-                                                        const DisplayPaths &paths,
-                                                        const EdgeParameters &edge_parameters,
-                                                        const DisplayMesh &mesh)
+static SplineDisplayCache::Patch spline_display_patch(
+    const Face &face,
+    const Surface &surface,
+    const IdIndex<Edge> &edges,
+    const DisplayPaths &paths,
+    const EdgeParameters &edge_parameters,
+    const DisplayMesh &mesh,
+    const std::vector<std::vector<Id>> *owners)
 {
   SplineDisplayCache::Patch patch{
       surface.spline, face.orientation, {}, mesh.positions.size(), 0, mesh.polygons.size(), 0};
@@ -1221,7 +1349,16 @@ static SplineDisplayCache::Patch spline_display_patch(const Face &face,
                       use.parameter_curve,
                       parameters != edge_parameters.end() ? parameters->second :
                                                             std::vector<double>{},
-                      paths.at(use.edge)});
+                      paths.at(use.edge),
+                      {}});
+      if (owners) {
+        auto &rim = rims.back();
+        for (const int index : rim.points) {
+          const auto &faces = (*owners)[index];
+          rim.incidence.push_back(Id(faces.size()));
+          rim.incidence.insert(rim.incidence.end(), faces.begin(), faces.end());
+        }
+      }
     }
   };
   add_loop(face.outer);
@@ -1273,8 +1410,13 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
                                                   const SplineDisplayCache *previous,
                                                   SplineDisplayCache *cache,
                                                   bool adaptive,
-                                                  bool budgeted)
+                                                  bool budgeted,
+                                                  int *deferred_triangles,
+                                                  const std::unordered_map<Id, int> *line_sample_counts)
 {
+  if (deferred_triangles) {
+    *deferred_triangles = 0;
+  }
   const bool log_breakdown = std::getenv("BLENDER_BEVEL_PROFILE") != nullptr;
   segments = std::clamp(segments, budgeted ? 6 : 8, 4096);
   /* Source bevel divisions describe editable faces. Display sampling must still follow
@@ -1320,8 +1462,22 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
   {
     previous = nullptr;
   }
+  if (previous && deferred_triangles) {
+    /* A replacement support needs fresh triangulation. Keep the complete trial in this
+     * case so a different winner does not cause a second expensive triangulation. */
+    for (const Face &face : model.faces) {
+      const Surface &surface = *surfaces.at(face.surface);
+      if (surface.kind == SurfaceKind::BSpline) {
+        const auto old = previous->patches.find(face.id);
+        if (old == previous->patches.end() || old->second.surface != surface.spline) {
+          deferred_triangles = nullptr;
+          break;
+        }
+      }
+    }
+  }
   std::vector<int> cached_points;
-  if (previous) {
+  if (previous && !deferred_triangles) {
     cached_points.resize(previous->samples->positions.size(), -1);
   }
   const double cone_angle_step = 2 * std::numbers::pi / std::max(1, segments);
@@ -1526,8 +1682,14 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
     const auto compact = spline_rails.find(e.id);
     const int edge_samples = compact != spline_rails.end() && !full_spline_sampling.contains(e.id) ?
                                  std::min(samples, compact->second) : samples;
-    const int count = minimum == minimum_segments.end() ? edge_samples :
-                                                           std::max(edge_samples, minimum->second);
+    int count = minimum == minimum_segments.end() ? edge_samples :
+                                                      std::max(edge_samples, minimum->second);
+    if (c.kind == CurveKind::Line && line_sample_counts) {
+      const auto saved = line_sample_counts->find(e.id);
+      if (saved != line_sample_counts->end()) {
+        count = saved->second;
+      }
+    }
     auto &path = paths[e.id];
     path.reserve(count + 1);
     path.push_back(vertices.at(e.vertices[0]));
@@ -1563,10 +1725,11 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         return length(a - b) <= roundoff;
       };
       const Vec3 endpoint = mesh.positions[vertices.at(e.vertices[1])];
+      const DisplayCurveSampler sampler(c);
       Vec3 previous = mesh.positions[path.front()];
       size_t kept = 1;
       for (size_t i = 1; i + 1 < parameters.size(); ++i) {
-        const Vec3 sample = evaluate(c, parameters[i]);
+        const Vec3 sample = sampler.position(parameters[i]);
         if (indistinguishable(sample, previous) || indistinguishable(sample, endpoint)) {
           continue;
         }
@@ -1671,8 +1834,9 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
     }
     const SurfaceDomain domain{{spline.u_knots[spline.u_degree], spline.v_knots[spline.v_degree]},
                                {spline.u_knots[spline.u_count], spline.v_knots[spline.v_count]}};
+    const detail::SurfaceSampler surface_sampler(spline, message);
     const auto sample = [&](SurfaceUV uv) {
-      return evaluate_spline(spline, uv[0], uv[1], message);
+      return surface_sampler.sample(uv[0], uv[1], message);
     };
     const auto &counts = std::as_const(round_segments);
     const auto count = counts.find(face.id);
@@ -1773,12 +1937,28 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
       std::optional<SplineDisplayCache::Patch> patch;
       bool sampled = false;
       if (cache) {
-        patch = spline_display_patch(f, s, edges, paths, edge_parameters, mesh);
+        patch = spline_display_patch(f,
+                                     s,
+                                     edges,
+                                     paths,
+                                     edge_parameters,
+                                     mesh,
+                                     spline_resolution == 1 ? &*boundary_face_owners : nullptr);
         if (previous) {
           const auto old = previous->patches.find(f.id);
           if (old != previous->patches.end() && patch->same_sampling(old->second)) {
-            replay_spline_display_patch(
-                old->second, *patch, *previous->samples, cached_points, f, point, append_polygon);
+            if (deferred_triangles) {
+              /* A density trial only needs the triangle count. This patch already passed
+               * the usual exact rim, support, orientation and incidence checks. Its interior
+               * points are private to this patch. Never publish this partial display. */
+              for (size_t i = old->second.first_polygon; i < old->second.last_polygon; ++i) {
+                *deferred_triangles += std::max(0, int(previous->samples->polygons[i].size()) - 2);
+              }
+            }
+            else {
+              replay_spline_display_patch(
+                  old->second, *patch, *previous->samples, cached_points, f, point, append_polygon);
+            }
             sampled = true;
           }
         }
@@ -2307,7 +2487,7 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
           return owner != f.id && std::ranges::find(owners, owner) != owners.end();
         });
       };
-      std::map<std::pair<int, int>, int> midpoints;
+      std::unordered_map<std::pair<int, int>, int, DisplayEdgeHash> midpoints;
       size_t cursor = 0;
       while (cursor < triangles->size()) {
         const auto tri = (*triangles)[cursor++];
@@ -2576,15 +2756,19 @@ static std::optional<DisplayMesh> tessellate_checked(const Model &model,
                                                       const SplineDisplayCache *previous = nullptr,
                                                       SplineDisplayCache *cache = nullptr,
                                                       bool adaptive = true,
-                                                      bool budgeted = false)
+                                                      bool budgeted = false,
+                                                      int *deferred_triangles = nullptr,
+                                                      const std::unordered_map<Id, int> *line_sample_counts = nullptr)
 {
   bool retry = false;
   std::string message;
   auto mesh = tessellate_impl(
-      model, segments, &message, calculate_normals, false, retry, previous, cache, adaptive, budgeted);
+      model, segments, &message, calculate_normals, false, retry, previous, cache, adaptive, budgeted,
+      deferred_triangles, line_sample_counts);
   if (!mesh && retry) {
     mesh = tessellate_impl(
-        model, segments, &message, calculate_normals, true, retry, previous, cache, adaptive, budgeted);
+        model, segments, &message, calculate_normals, true, retry, previous, cache, adaptive, budgeted,
+        deferred_triangles, line_sample_counts);
   }
   if (!mesh && error) {
     *error = std::move(message);
@@ -2719,26 +2903,71 @@ std::shared_ptr<const DisplayMesh> tessellate_budget_preview(
     bool calculate_normals, int reference_triangles, BudgetDisplayCache &cache)
 {
   int used = 0;
-  const auto sample = [&](int segments, int pass) -> std::shared_ptr<const DisplayMesh> {
-    used = pass + 1;
-    auto &previous = cache.passes[pass];
-    // Adaptive sampling can change the interior grid even for identical rims.
-    if (previous && (previous->budget_segments != segments ||
-                     previous->budget_adaptive != adaptive))
-    {
-      previous.reset();
+  const auto saved = cache.passes;
+  const int previous_winner = cache.chosen;
+  struct Trial {
+    std::shared_ptr<const DisplayMesh> display;
+    int triangles;
+  };
+  const auto evaluate = [&](int segments, int pass, bool measure_only) -> std::optional<Trial> {
+    used = std::max(used, pass + 1);
+    auto &slot = cache.passes[pass];
+    /* The search can visit the same grid at a different pass after an edit.
+     * Reuse only the identical model at the identical requested settings.
+     * For patch replay the effective spline grid and each actual rim must
+     * match. Adaptive passes also depend on the unrounded angular step. */
+    const int resolution = std::clamp(segments / 4, 1, 64);
+    const SplineDisplayCache *previous = nullptr;
+    int best = -1;
+    const auto consider = [&](const auto &candidate) {
+      if (!candidate || candidate->budget_adaptive != adaptive ||
+          candidate->samples->has_analytic_normals != calculate_normals ||
+          candidate->resolution != resolution)
+      {
+        return;
+      }
+      const bool exact = candidate->budget_segments == segments;
+      const bool same_model = candidate->budget_source.lock() == model.shared_model();
+      if (same_model && exact) {
+        slot = candidate;
+        best = 4;
+        return;
+      }
+      /* Minimum-density patch keys include all neighboring face IDs. */
+      if (adaptive && !exact) {
+        return;
+      }
+      const int score = 2 * int(same_model) + int(exact);
+      if (score > best) {
+        previous = candidate.get();
+        best = score;
+      }
+    };
+    for (int i = 0; i < pass && best < 4; i++) {
+      consider(cache.passes[i]);
     }
-    if (previous &&
-        previous->samples->has_analytic_normals == calculate_normals &&
-        previous->budget_source.lock() == model.shared_model())
-    {
-      return previous->samples;
+    for (const auto &candidate : saved) {
+      if (best == 4) {
+        break;
+      }
+      consider(candidate);
     }
+    if (best == 4) {
+      return Trial{slot->samples, count_display_triangles(*slot->samples)};
+    }
+    int deferred = 0;
     auto next = std::make_shared<SplineDisplayCache>();
     auto display = tessellate_checked(model.model(), segments, nullptr, calculate_normals,
-                                       previous.get(), next.get(), adaptive, true);
+                                       previous, next.get(), adaptive, true,
+                                       measure_only && previous ? &deferred : nullptr);
     if (!display) {
       return {};
+    }
+    const int triangles = percent ? 0 : count_display_triangles(*display);
+    if (deferred) {
+      /* Preserve the previous complete cache entry. If this trial wins we will materialize
+       * its full display using the same sampling controls below. */
+      return Trial{nullptr, triangles + deferred};
     }
     auto samples = std::make_shared<const DisplayMesh>(std::move(*display));
     // Avoid retaining large intermediate meshes from high resolution searches.
@@ -2747,21 +2976,29 @@ std::shared_ptr<const DisplayMesh> tessellate_budget_preview(
       next->budget_segments = segments;
       next->budget_adaptive = adaptive;
       next->samples = samples;
-      previous = std::move(next);
+      slot = std::move(next);
     }
     else {
-      previous.reset();
+      slot.reset();
     }
-    return samples;
+    return Trial{std::move(samples), triangles};
   };
   cache.chosen = -1;
   cache.measurements = {};
   auto result = choose_display_density(
-      model, percent, target, reference_triangles, sample, count_display_triangles, &cache);
+      model, percent, target, reference_triangles,
+      [&](int segments, int pass) {
+        return evaluate(segments, pass, !percent && pass != previous_winner);
+      },
+      [](const Trial &trial) { return trial.triangles; }, &cache);
+  if (result && !result->display) {
+    const int pass = cache.chosen;
+    result = evaluate(cache.measurements[pass].segments, pass, false);
+  }
   for (int i = used; i < BudgetDisplayCache::max_passes; ++i) {
     cache.passes[i].reset();
   }
-  return result;
+  return result ? result->display : nullptr;
 }
 
 std::shared_ptr<const DisplayMesh> tessellate_preview(
@@ -2911,6 +3148,9 @@ std::optional<DisplayMesh> tessellate_appended(const Model &source,
                                                const Model &appended,
                                                const DisplayMesh &samples)
 {
+  if (source.faces.size() > appended.faces.size()) {
+    return {};
+  }
   Model patch;
   patch.next_id = appended.next_id;
   patch.faces.assign(appended.faces.begin() + source.faces.size(), appended.faces.end());
@@ -2953,10 +3193,48 @@ std::optional<DisplayMesh> tessellate_appended(const Model &source,
       patch.vertices.push_back(vertex);
     }
   }
+  /* A planar wall does not tell us the density of an adjacent spline trim.
+   * Reconstruct only straight shared paths and verify every coordinate and source
+   * index below. Nonuniform or hidden paths require a full tessellation. */
+  std::unordered_map<Id, int> rim_counts;
+  const bool straight_walls = !patch.faces.empty() &&
+      std::ranges::all_of(patch.faces, [](const Face &f) { return f.holes.empty(); }) &&
+      std::ranges::all_of(patch.surfaces, [](const Surface &s) {
+        return s.kind == SurfaceKind::Plane;
+      }) &&
+      std::ranges::all_of(patch.curves, [](const Curve &c) { return c.kind == CurveKind::Line; });
+  if (straight_walls) {
+    for (const Id id : rims) {
+      if (id < source.next_id) {
+        rim_counts.emplace(id, 0);
+      }
+    }
+    if (!rim_counts.empty()) {
+      for (const Id id : samples.edge_source) {
+        if (auto it = rim_counts.find(id); it != rim_counts.end()) {
+          ++it->second;
+        }
+      }
+      for (const auto &[id, count] : rim_counts) {
+        if (!count) {
+          return {};
+        }
+      }
+    }
+  }
   const int segments = std::ranges::any_of(source.surfaces, [](const Surface &s) {
     return s.kind == SurfaceKind::Sphere;
   }) ? 128 : 64;
-  auto added = tessellate_checked(patch, segments, nullptr, samples.has_analytic_normals);
+  auto added = tessellate_checked(patch,
+                                  segments,
+                                  nullptr,
+                                  samples.has_analytic_normals,
+                                  nullptr,
+                                  nullptr,
+                                  true,
+                                  false,
+                                  nullptr,
+                                  rim_counts.empty() ? nullptr : &rim_counts);
   if (!added) {
     return {};
   }
@@ -3056,7 +3334,8 @@ std::optional<DisplayMesh> append_budget_preview(const Model &source,
                                                  const DisplayMesh &samples,
                                                  const int target,
                                                  int &reference,
-                                                 BudgetDisplayCache &cache)
+                                                 BudgetDisplayCache &cache,
+                                                 const DisplayMesh *full_display)
 {
   const Model &out = appended.model();
   const IdIndex<Curve> curves(out.curves);
@@ -3067,7 +3346,12 @@ std::optional<DisplayMesh> append_budget_preview(const Model &source,
       return {};
     }
   }
-  int delta = 0;
+  if (source.faces.size() > out.faces.size() || source.edges.size() > out.edges.size()) {
+    return {};
+  }
+  const size_t walls = out.faces.size() - source.faces.size();
+  std::unordered_map<Id, int> shared;
+  bool touches_existing = false;
   for (size_t i = source.faces.size(); i < out.faces.size(); ++i) {
     const Face &face = out.faces[i];
     if (!face.holes.empty() || face.outer.size() != 4 ||
@@ -3075,15 +3359,82 @@ std::optional<DisplayMesh> append_budget_preview(const Model &source,
       return {};
     }
     for (const Coedge &use : face.outer) {
-      if (curves.at(edges.at(use.edge)->curve)->kind != CurveKind::Line) {
+      const Edge &edge = *edges.at(use.edge);
+      if (curves.at(edge.curve)->kind != CurveKind::Line) {
         return {};
       }
+      if (edge.id < source.next_id) {
+        ++shared[edge.id];
+      }
+      touches_existing |= edge.vertices[0] < source.next_id || edge.vertices[1] < source.next_id;
     }
-    delta += 2;
   }
-  // Each new straight quad contributes two triangles at every density. Any
-  // unmeasured pass or a different winner requires normal adaptive sampling.
-  if (target > 0 && delta > 0) {
+  const bool spline_neighbors = touches_existing &&
+      std::ranges::any_of(source.surfaces, [](const Surface &s) {
+        return s.kind == SurfaceKind::BSpline;
+      });
+  /* The full-resolution edit cage and the budget trials can have different numbers
+   * of samples on the very same straight trim. Each shared interior point contributes
+   * one more corner (and therefore one more triangle) per incident planar wall. */
+  const auto added_triangles = [&](const DisplayMesh &display) -> std::optional<int> {
+    int count = int(walls) * 2;
+    if (shared.empty()) {
+      return count;
+    }
+    auto missing = shared;
+    for (const Id edge : display.edge_source) {
+      const auto found = shared.find(edge);
+      if (found != shared.end() && !missing.erase(edge)) {
+        count += found->second;
+      }
+    }
+    return missing.empty() ? std::optional<int>(count) : std::nullopt;
+  };
+  const auto selected_delta = added_triangles(samples);
+  if (!selected_delta) {
+    return {};
+  }
+  /* Only the spline path below can prove a variable number of rim samples across
+   * trials. Other supports retain the original four-corner wall requirement. */
+  if (!spline_neighbors && !shared.empty() &&
+      (*selected_delta != int(walls) * 2 || !full_display ||
+       added_triangles(*full_display) != selected_delta))
+  {
+    return {};
+  }
+  int delta = *selected_delta;
+  std::array<int, BudgetDisplayCache::max_passes> changes{};
+  changes.fill(delta);
+  if (spline_neighbors) {
+    /* At the lowest resolution incident face identities can affect existing diagonals.
+     * A missing or transported trial has no proof of its original sampling either. */
+    if (!full_display) {
+      return {};
+    }
+    const auto full_delta = added_triangles(*full_display);
+    if (!full_delta) {
+      return {};
+    }
+    delta = *full_delta;
+    for (int i = 0; i < BudgetDisplayCache::max_passes; ++i) {
+      const auto &pass = cache.passes[i];
+      const int segments = cache.measurements[i].segments;
+      if (!segments && (i != 0 || target > 0)) {
+        continue;
+      }
+      if (!pass || pass->resolution <= 1 || pass->budget_source.lock().get() != &source ||
+          (segments && pass->budget_segments != segments))
+      {
+        return {};
+      }
+      const auto change = added_triangles(*pass->samples);
+      if (!change) {
+        return {};
+      }
+      changes[i] = *change;
+    }
+  }
+  if (target > 0 && walls > 0) {
     if (cache.chosen < 0) {
       return {};
     }
@@ -3097,26 +3448,27 @@ std::optional<DisplayMesh> append_budget_preview(const Model &source,
     };
     const auto chosen = choose_display_density(
         appended, 0, target, reference + delta, predict,
-        [&](int pass) { return cache.measurements[pass].triangles + delta; });
-    if (!complete || !chosen || *chosen != cache.chosen) {
+        [&](int pass) { return cache.measurements[pass].triangles + changes[pass]; });
+    if (!complete || !chosen || *chosen != cache.chosen || changes[*chosen] != *selected_delta) {
       return {};
     }
   }
-  // The join also verifies sampling and identity of any existing shared rim.
   auto result = tessellate_appended(source, out, samples);
   if (!result || result->polygons.size() > 200000 ||
-      result->polygons.size() != samples.polygons.size() + delta / 2) {
+      result->polygons.size() != samples.polygons.size() + walls) {
     return {};
   }
+  int actual = 0;
   for (size_t i = samples.polygons.size(); i < result->polygons.size(); ++i) {
-    if (result->polygons[i].size() != 4) {
-      return {};
-    }
+    actual += int(result->polygons[i].size()) - 2;
+  }
+  if (actual != *selected_delta) {
+    return {};
   }
   reference += delta;
-  for (auto &pass : cache.measurements) {
-    if (pass.segments) {
-      pass.triangles += delta;
+  for (int i = 0; i < BudgetDisplayCache::max_passes; ++i) {
+    if (cache.measurements[i].segments) {
+      cache.measurements[i].triangles += changes[i];
     }
   }
   return result;

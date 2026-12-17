@@ -109,14 +109,17 @@ I operator-(I a, I b)
   }
   return outward(a.lo-b.hi,a.hi-b.lo);
 }
-I operator*(I a, I b)
+I operator*(const I &a, const I &b)
 {
-  if ((zero(a) && std::isfinite(b.lo) && std::isfinite(b.hi)) ||
-      (zero(b) && std::isfinite(a.lo) && std::isfinite(a.hi))) return I(0);
-  if (a.lo == 1 && a.hi == 1) return b;
-  if (b.lo == 1 && b.hi == 1) return a;
-  if (a.lo == -1 && a.hi == -1) return {-b.hi,-b.lo};
-  if (b.lo == -1 && b.hi == -1) return {-a.hi,-a.lo};
+  // Test the exact scalar identities only for singleton intervals.
+  const bool point_a = a.lo == a.hi;
+  const bool point_b = b.lo == b.hi;
+  if ((point_a && a.lo == 0 && std::isfinite(b.lo) && std::isfinite(b.hi)) ||
+      (point_b && b.lo == 0 && std::isfinite(a.lo) && std::isfinite(a.hi))) return I(0);
+  if (point_a && a.lo == 1) return b;
+  if (point_b && b.lo == 1) return a;
+  if (point_a && a.lo == -1) return {-b.hi, -b.lo};
+  if (point_b && b.lo == -1) return {-a.hi, -a.lo};
   // For intervals strictly on one side of zero, monotonicity chooses the
   // two extrema. Keep the full check for intervals that can contain zero.
   if (a.lo > 0 && a.lo <= a.hi) {
@@ -203,6 +206,15 @@ J operator*(const J &a, const J &b)
 {
   J r;
   r.derivative_order = std::min(a.derivative_order, b.derivative_order);
+  // Patch enclosure only needs position or one first derivative. The direct
+  // convolution retains both interval products, including unresolved 0 * infinity.
+  if (r.derivative_order <= 1) {
+    r.c[0] = a.c[0] * b.c[0];
+    if (r.derivative_order == 1) {
+      r.c[1] = a.c[0] * b.c[1] + a.c[1] * b.c[0];
+    }
+    return r;
+  }
   if (finite(a) && finite(b)) {
     int da = -1, db = -1;
     for (int i = 0; i <= r.derivative_order; ++i) {
@@ -492,7 +504,7 @@ P spline_surface_jet(const RationalBSplineSurface &s,
       // Control coefficients are constants. Only knot interpolation creates
       // derivatives, so compute each weighted pole as a scalar interval.
       HomogeneousJet control;
-      if (fixed_coordinate) {
+      if (fixed_coordinate || u.derivative_order == v.derivative_order) {
         for (J &coefficient : control) {
           coefficient.derivative_order = derivative_order;
         }
@@ -5998,6 +6010,11 @@ void detail::ScopedParameterCurveProofs::reuse_verified_spline_trims(const Valid
   const size_t limit = Cache::max_proofs;
   const Model &model = source.model();
   const auto bounds = source.spline_trim_bounds();
+  /* Each bound records one validated spline coedge. Reserve the first batch
+   * to avoid repeatedly moving all the curve and surface descriptors. */
+  if (proofs.empty() && !bounds.empty()) {
+    proofs.reserve(std::min(limit, bounds.size()));
+  }
   size_t index = 0;
   const IdIndex<Edge> edges(model.edges);
   const IdIndex<Curve> curves(model.curves);
@@ -6018,13 +6035,14 @@ void detail::ScopedParameterCurveProofs::reuse_verified_spline_trims(const Valid
         const Edge &edge = *edges.at(use.edge);
         const double bound = bounds.empty() ? std::numeric_limits<double>::infinity() :
                                               bounds[index++];
+        const Curve &spatial = *curves.at(edge.curve);
         if (auto *proof = current_->find(
-                *curves.at(edge.curve), *use.parameter_curve, support, edge, use.parameter_tolerance))
+                spatial, *use.parameter_curve, support, edge, use.parameter_tolerance))
         {
           proof->bound = std::min(proof->bound, bound);
         }
         else {
-          proofs.push_back({*curves.at(edge.curve), *use.parameter_curve, support, edge.start,
+          proofs.push_back({spatial, *use.parameter_curve, support, edge.start,
                             edge.end, use.parameter_tolerance, bound});
         }
       }

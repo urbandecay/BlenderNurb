@@ -20,6 +20,7 @@
 #include "BLI_math_matrix.h"
 #include "BLI_math_vector.h"
 #include "BLI_rand.h"
+#include "BLI_set.hh"
 #include "BLI_vector.hh"
 
 #include "BKE_context.hh"
@@ -494,6 +495,35 @@ static void selectend_nurb(Object *obedit, eEndPoint_Types selfirst, bool doswap
   }
 }
 
+/* The active spline or point can be stored on an evaluated Curve copy.
+ * Ordinary selection bits live on the shared edit data. Only use the lighter
+ * update for point-only operators on a simple, unshared legacy curve. */
+struct PointSelectionUpdate {
+  int spline;
+  int point;
+
+  explicit PointSelectionUpdate(const Object &object)
+  {
+    const Curve &curve = *id_cast<const Curve *>(object.data);
+    spline = curve.actnu;
+    point = curve.actvert;
+  }
+
+  void tag(bContext *C, Object &object) const
+  {
+    Curve &curve = *id_cast<Curve *>(object.data);
+    if (object.type == OB_CURVES_LEGACY && object.modifiers.is_empty() && curve.id.us == 1 &&
+        !curve.key && curve.editnurb && !curve.editnurb->nurbs_edit &&
+        curve.actnu == spline && curve.actvert == point)
+    {
+      DEG_curve_tag_point_selection(CTX_data_main(C), &curve.id);
+    }
+    else {
+      DEG_id_tag_update(&curve.id, ID_RECALC_SELECT);
+    }
+  }
+};
+
 static wmOperatorStatus de_select_first_exec(bContext *C, wmOperator * /*op*/)
 {
   const Main *bmain = CTX_data_main(C);
@@ -503,10 +533,11 @@ static wmOperatorStatus de_select_first_exec(bContext *C, wmOperator * /*op*/)
       *bmain, scene, view_layer, CTX_wm_view3d(C));
 
   for (Object *obedit : objects) {
+    const PointSelectionUpdate prior(*obedit);
     selectend_nurb(obedit, FIRST, true, false);
-    DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
-    WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
     BKE_curve_nurb_vert_active_validate(id_cast<Curve *>(obedit->data));
+    prior.tag(C, *obedit);
+    WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
   }
   return OPERATOR_FINISHED;
 }
@@ -535,10 +566,11 @@ static wmOperatorStatus de_select_last_exec(bContext *C, wmOperator * /*op*/)
       *bmain, scene, view_layer, CTX_wm_view3d(C));
 
   for (Object *obedit : objects) {
+    const PointSelectionUpdate prior(*obedit);
     selectend_nurb(obedit, LAST, true, false);
-    DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
-    WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
     BKE_curve_nurb_vert_active_validate(id_cast<Curve *>(obedit->data));
+    prior.tag(C, *obedit);
+    WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
   }
 
   return OPERATOR_FINISHED;
@@ -650,6 +682,7 @@ static wmOperatorStatus de_select_all_exec(bContext *C, wmOperator *op)
       continue;
     }
 
+    const PointSelectionUpdate prior(*obedit);
     switch (action) {
       case SEL_SELECT:
         changed = ED_curve_select_all(cu->editnurb);
@@ -664,9 +697,9 @@ static wmOperatorStatus de_select_all_exec(bContext *C, wmOperator *op)
     }
 
     if (changed) {
-      DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
-      WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
       BKE_curve_nurb_vert_active_validate(cu);
+      prior.tag(C, *obedit);
+      WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
     }
   }
 
@@ -941,6 +974,7 @@ static wmOperatorStatus select_linked_exec(bContext *C, wmOperator * /*op*/)
   Vector<Object *> objects = BKE_view_layer_array_from_objects_in_edit_mode_unique_data(
       *bmain, scene, view_layer, CTX_wm_view3d(C));
   for (Object *obedit : objects) {
+    const PointSelectionUpdate prior(*obedit);
     Curve *cu = id_cast<Curve *>(obedit->data);
     EditNurb *editnurb = cu->editnurb;
     ListBaseT<Nurb> *nurbs = &editnurb->nurbs;
@@ -955,7 +989,7 @@ static wmOperatorStatus select_linked_exec(bContext *C, wmOperator * /*op*/)
     }
 
     if (changed) {
-      DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
+      prior.tag(C, *obedit);
       WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
     }
   }
@@ -1170,11 +1204,12 @@ static wmOperatorStatus select_next_exec(bContext *C, wmOperator * /*op*/)
       *bmain, scene, view_layer, CTX_wm_view3d(C));
 
   for (Object *obedit : objects) {
+    const PointSelectionUpdate prior(*obedit);
 
     ListBaseT<Nurb> *editnurb = object_editcurve_get(obedit);
     select_adjacent_cp(editnurb, 1, false, SELECT);
 
-    DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
+    prior.tag(C, *obedit);
     WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
   }
   return OPERATOR_FINISHED;
@@ -1210,11 +1245,12 @@ static wmOperatorStatus select_previous_exec(bContext *C, wmOperator * /*op*/)
       *bmain, scene, view_layer, CTX_wm_view3d(C));
 
   for (Object *obedit : objects) {
+    const PointSelectionUpdate prior(*obedit);
 
     ListBaseT<Nurb> *editnurb = object_editcurve_get(obedit);
     select_adjacent_cp(editnurb, -1, false, SELECT);
 
-    DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
+    prior.tag(C, *obedit);
     WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
   }
   return OPERATOR_FINISHED;
@@ -1324,8 +1360,9 @@ static wmOperatorStatus curve_select_more_exec(bContext *C, wmOperator * /*op*/)
   Vector<Object *> objects = BKE_view_layer_array_from_objects_in_edit_mode_unique_data(
       *bmain, scene, view_layer, CTX_wm_view3d(C));
   for (Object *obedit : objects) {
+    const PointSelectionUpdate prior(*obedit);
     curve_select_more(obedit);
-    DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
+    prior.tag(C, *obedit);
     WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
   }
   return OPERATOR_FINISHED;
@@ -1542,8 +1579,9 @@ static wmOperatorStatus curve_select_less_exec(bContext *C, wmOperator * /*op*/)
   Vector<Object *> objects = BKE_view_layer_array_from_objects_in_edit_mode_unique_data(
       *bmain, scene, view_layer, CTX_wm_view3d(C));
   for (Object *obedit : objects) {
+    const PointSelectionUpdate prior(*obedit);
     curve_select_less(obedit);
-    DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
+    prior.tag(C, *obedit);
     WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
   }
   return OPERATOR_FINISHED;
@@ -1584,6 +1622,7 @@ static wmOperatorStatus curve_select_random_exec(bContext *C, wmOperator *op)
 
   for (const int ob_index : objects.index_range()) {
     Object *obedit = objects[ob_index];
+    const PointSelectionUpdate prior(*obedit);
     ListBaseT<Nurb> *editnurb = object_editcurve_get(obedit);
     int seed_iter = seed;
 
@@ -1657,7 +1696,7 @@ static wmOperatorStatus curve_select_random_exec(bContext *C, wmOperator *op)
 
     MEM_delete(verts_selection_mask);
     BKE_curve_nurb_vert_active_validate(id_cast<Curve *>(obedit->data));
-    DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
+    prior.tag(C, *obedit);
     WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
   }
 
@@ -1769,6 +1808,7 @@ static wmOperatorStatus select_nth_exec(bContext *C, wmOperator *op)
   Vector<Object *> objects = BKE_view_layer_array_from_objects_in_edit_mode_unique_data(
       *bmain, scene, view_layer, CTX_wm_view3d(C));
   for (Object *obedit : objects) {
+    const PointSelectionUpdate prior(*obedit);
     Curve *cu = id_cast<Curve *>(obedit->data);
 
     if (!ED_curve_select_check(v3d, cu->editnurb)) {
@@ -1778,7 +1818,7 @@ static wmOperatorStatus select_nth_exec(bContext *C, wmOperator *op)
     if (ed_curve_select_nth(id_cast<Curve *>(obedit->data), &op_params) == true) {
       changed = true;
 
-      DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
+      prior.tag(C, *obedit);
       WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
     }
   }
@@ -2073,7 +2113,8 @@ static wmOperatorStatus curve_select_similar_exec(bContext *C, wmOperator *op)
 
   KDTree<float> *tree_1d = nullptr;
   KDTree<float3> *tree_3d = nullptr;
-  short type_ref = 0;
+  /* Spline types are enum values. CU_POLY is zero and disappears in a bit mask. */
+  Set<eNurbType> selected_types;
 
   switch (optype) {
     case SIMCURHAND_RADIUS:
@@ -2096,7 +2137,7 @@ static wmOperatorStatus curve_select_similar_exec(bContext *C, wmOperator *op)
       }
       switch (optype) {
         case SIMCURHAND_TYPE: {
-          type_ref |= nu.type;
+          selected_types.add(nu.type);
           break;
         }
         case SIMCURHAND_RADIUS:
@@ -2119,6 +2160,7 @@ static wmOperatorStatus curve_select_similar_exec(bContext *C, wmOperator *op)
 
   /* Select control points with desired type. */
   for (Object *obedit : objects) {
+    const PointSelectionUpdate prior(*obedit);
     Curve *cu = id_cast<Curve *>(obedit->data);
     EditNurb *editnurb = cu->editnurb;
     bool changed = false;
@@ -2126,7 +2168,7 @@ static wmOperatorStatus curve_select_similar_exec(bContext *C, wmOperator *op)
     for (Nurb &nu : editnurb->nurbs) {
       switch (optype) {
         case SIMCURHAND_TYPE: {
-          if (nu.type & type_ref) {
+          if (selected_types.contains(nu.type)) {
             changed |= ED_curve_nurb_select_all(&nu);
           }
           break;
@@ -2134,14 +2176,14 @@ static wmOperatorStatus curve_select_similar_exec(bContext *C, wmOperator *op)
         case SIMCURHAND_RADIUS:
         case SIMCURHAND_WEIGHT:
         case SIMCURHAND_DIRECTION:
-          changed = curve_nurb_select_similar_type(
+          changed |= curve_nurb_select_similar_type(
               obedit, &nu, optype, tree_1d, tree_3d, thresh, compare);
           break;
       }
     }
 
     if (changed) {
-      DEG_id_tag_update(obedit->data, ID_RECALC_SELECT);
+      prior.tag(C, *obedit);
       WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
     }
   }

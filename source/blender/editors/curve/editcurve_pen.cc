@@ -1553,8 +1553,38 @@ wmKeyMap *curve_pen_modal_keymap(wmKeyConfig *keyconf)
   return keymap;
 }
 
+static bool curve_pen_starts_stroke(const wmEvent &event)
+{
+  return event.type == LEFTMOUSE && ELEM(event.val, KM_PRESS, KM_DBL_CLICK);
+}
+
+static void curve_pen_exit(bContext * /*C*/, wmOperator *op)
+{
+  if (auto *cpd = static_cast<CurvePenData *>(op->customdata)) {
+    if (cpd->msd) {
+      MEM_delete(cpd->msd);
+    }
+    MEM_delete(cpd);
+    op->customdata = nullptr;
+  }
+}
+
+static void curve_pen_begin(bContext *C, wmOperator *op, const wmEvent *event);
+
 static wmOperatorStatus curve_pen_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
+  /* A menu invocation has no stroke yet. Avoid tagging the curve on every
+   * hover or timer event, and let Escape leave before any edit is made. */
+  if (!op->customdata) {
+    if (ELEM(event->type, EVT_ESCKEY, RIGHTMOUSE)) {
+      return OPERATOR_CANCELLED;
+    }
+    if (curve_pen_starts_stroke(*event)) {
+      curve_pen_begin(C, op, event);
+    }
+    return OPERATOR_RUNNING_MODAL;
+  }
+
   Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
   Object *obedit = CTX_data_edit_object(C);
 
@@ -1590,14 +1620,8 @@ static wmOperatorStatus curve_pen_modal(bContext *C, wmOperator *op, const wmEve
   const eBezTriple_Handle extrude_handle = eBezTriple_Handle(
       RNA_enum_get(op->ptr, "extrude_handle"));
 
-  CurvePenData *cpd;
-  if (op->customdata == nullptr) {
-    op->customdata = cpd = MEM_new_zeroed<CurvePenData>(__func__);
-  }
-  else {
-    cpd = static_cast<CurvePenData *>(op->customdata);
-    cpd->select_multi = event->modifier == KM_SHIFT;
-  }
+  auto *cpd = static_cast<CurvePenData *>(op->customdata);
+  cpd->select_multi = event->modifier == KM_SHIFT;
 
   if (event->type == EVT_MODAL_MAP) {
     if (cpd->msd == nullptr) {
@@ -1729,10 +1753,7 @@ static wmOperatorStatus curve_pen_modal(bContext *C, wmOperator *op, const wmEve
         }
       }
 
-      if (cpd->msd != nullptr) {
-        MEM_delete(cpd->msd);
-      }
-      MEM_delete(cpd);
+      curve_pen_exit(C, op);
       ret = OPERATOR_FINISHED;
     }
   }
@@ -1744,7 +1765,7 @@ static wmOperatorStatus curve_pen_modal(bContext *C, wmOperator *op, const wmEve
   return ret;
 }
 
-static wmOperatorStatus curve_pen_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+static void curve_pen_begin(bContext *C, wmOperator *op, const wmEvent *event)
 {
   Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
   ViewContext vc = ED_view3d_viewcontext_init(C, depsgraph);
@@ -1771,63 +1792,68 @@ static wmOperatorStatus curve_pen_invoke(bContext *C, wmOperator *op, const wmEv
   const eBezTriple_Handle extrude_handle = eBezTriple_Handle(
       RNA_enum_get(op->ptr, "extrude_handle"));
 
-  if (ELEM(event->type, LEFTMOUSE) && ELEM(event->val, KM_PRESS, KM_DBL_CLICK)) {
-    /* Get the details of points selected at the start of the operation.
-     * Used for closing the spline when endpoints are clicked consecutively and for selecting a
-     * single point. */
-    get_first_selected_point(cu, vc.v3d, &nu, &bezt, &bp);
-    cpd->nu = nu;
-    cpd->bezt = bezt;
-    cpd->bp = bp;
+  /* Get the details of points selected at the start of the operation.
+   * Used for closing the spline when endpoints are clicked consecutively and for selecting a
+   * single point. */
+  get_first_selected_point(cu, vc.v3d, &nu, &bezt, &bp);
+  cpd->nu = nu;
+  cpd->bezt = bezt;
+  cpd->bp = bp;
 
-    /* Get the details of the vertex closest to the mouse at the start of the operation. */
-    Nurb *nu1;
-    BezTriple *bezt1;
-    BPoint *bp1;
-    int bezt_idx = 0;
-    cpd->found_point = get_closest_vertex_to_point_in_nurbs(
-        &vc, nurbs, mval_fl, &nu1, &bezt1, &bp1, &bezt_idx);
+  /* Get the details of the vertex closest to the mouse at the start of the operation. */
+  Nurb *nu1;
+  BezTriple *bezt1;
+  BPoint *bp1;
+  int bezt_idx = 0;
+  cpd->found_point = get_closest_vertex_to_point_in_nurbs(
+      &vc, nurbs, mval_fl, &nu1, &bezt1, &bp1, &bezt_idx);
 
-    if (move_point && nu1 && !nu1->hide &&
-        (bezt || (bezt1 && !BEZT_ISSEL_IDX(bezt1, bezt_idx)) || (bp1 && !(bp1->f1 & SELECT))))
-    {
-      /* Select the closest bezt or bp. */
-      ED_curve_deselect_all(cu->editnurb);
-      if (bezt1) {
-        BEZT_SEL_IDX(bezt1, bezt_idx);
-        BKE_curve_nurb_vert_active_set(cu, nu1, bezt1);
-      }
-      else if (bp1) {
-        bp1->f1 |= SELECT;
-        BKE_curve_nurb_vert_active_set(cu, nu1, bp1);
-      }
-
-      cpd->selection_made = true;
+  if (move_point && nu1 && !nu1->hide &&
+      (bezt || (bezt1 && !BEZT_ISSEL_IDX(bezt1, bezt_idx)) || (bp1 && !(bp1->f1 & SELECT))))
+  {
+    /* Select the closest bezt or bp. */
+    ED_curve_deselect_all(cu->editnurb);
+    if (bezt1) {
+      BEZT_SEL_IDX(bezt1, bezt_idx);
+      BKE_curve_nurb_vert_active_set(cu, nu1, bezt1);
     }
-    if (cpd->found_point) {
-      /* Close the spline on press. */
-      if (close_spline && close_spline_method == ON_PRESS && cpd->nu && !is_cyclic(cpd->nu)) {
-        copy_v2_v2_int(vc.mval, event->mval);
-        cpd->new_point = cpd->changed = cpd->link_handles = make_cyclic_if_endpoints(
-            &vc, cpd->nu, cpd->bezt, cpd->bp);
-      }
+    else if (bp1) {
+      bp1->f1 |= SELECT;
+      BKE_curve_nurb_vert_active_set(cu, nu1, bp1);
     }
-    else if (!cpd->changed) {
-      if (is_spline_nearby(&vc, op, event, threshold_dist_px)) {
-        cpd->spline_nearby = true;
 
-        /* If move segment is disabled, then insert point on key press and set
-         * "new_point" to true so that the new point's handles can be controlled. */
-        if (insert_point && !move_seg) {
-          insert_point_to_segment(&vc, event);
-          cpd->new_point = cpd->changed = cpd->link_handles = true;
-        }
-      }
-      else if (extrude_point) {
-        extrude_points_from_selected_vertices(&vc, event, extrude_handle);
+    cpd->selection_made = true;
+  }
+  if (cpd->found_point) {
+    /* Close the spline on press. */
+    if (close_spline && close_spline_method == ON_PRESS && cpd->nu && !is_cyclic(cpd->nu)) {
+      copy_v2_v2_int(vc.mval, event->mval);
+      cpd->new_point = cpd->changed = cpd->link_handles = make_cyclic_if_endpoints(
+          &vc, cpd->nu, cpd->bezt, cpd->bp);
+    }
+  }
+  else if (!cpd->changed) {
+    if (is_spline_nearby(&vc, op, event, threshold_dist_px)) {
+      cpd->spline_nearby = true;
+
+      /* If move segment is disabled, then insert point on key press and set
+       * "new_point" to true so that the new point's handles can be controlled. */
+      if (insert_point && !move_seg) {
+        insert_point_to_segment(&vc, event);
         cpd->new_point = cpd->changed = cpd->link_handles = true;
       }
     }
+    else if (extrude_point) {
+      extrude_points_from_selected_vertices(&vc, event, extrude_handle);
+      cpd->new_point = cpd->changed = cpd->link_handles = true;
+    }
+  }
+}
+
+static wmOperatorStatus curve_pen_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  if (curve_pen_starts_stroke(*event)) {
+    curve_pen_begin(C, op, event);
   }
   WM_event_add_modal_handler(C, op);
 
@@ -1844,6 +1870,7 @@ void CURVE_OT_pen(wmOperatorType *ot)
   /* API callbacks. */
   ot->invoke = curve_pen_invoke;
   ot->modal = curve_pen_modal;
+  ot->cancel = curve_pen_exit;
   ot->poll = ED_operator_editcurve;
 
   /* flags */

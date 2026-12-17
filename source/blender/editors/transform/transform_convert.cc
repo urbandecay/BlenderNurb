@@ -136,6 +136,14 @@ static void sort_trans_data_dist_container(const TransInfo *t, TransDataContaine
    * often preceded by "sort selected first". */
   MEM_SAFE_DELETE(tc->sorted_index_map);
 
+  /* For a complete selection the distance comparator uses only the original
+   * index. Mixed selections still need its exact distance tie behavior. */
+  const Span<TransData> data(tc->data, tc->data_len);
+  if (std::ranges::all_of(data, [](const TransData &td) { return td.flag & TD_SELECTED; })) {
+    tc->sorted_index_map = MEM_new_array_uninitialized<int>(tc->data_len, __func__);
+    array_utils::fill_index_range(MutableSpan<int>(tc->sorted_index_map, tc->data_len));
+    return;
+  }
   make_sorted_index_map(tc, compare);
 }
 void sort_trans_data_dist(TransInfo *t)
@@ -149,26 +157,28 @@ void sort_trans_data_dist(TransInfo *t)
  * Construct an index map to visit `tc->data`, `tc->data_ext`, and `tc->data_2d` in order of
  * selection state (selected first).
  */
-static void sort_trans_data_selected_first_container(TransDataContainer *tc)
+void sort_trans_data_selected_first_container(TransDataContainer *tc)
 {
   BLI_assert_msg(tc->sorted_index_map == nullptr,
                  "Expected sorting by selection state to only happen once");
 
-  const auto compare = [&](const int a, const int b) {
-    /* If the selection state is the same, they are equivalent. To keep memory
-     * access sequential (and thus more predictable for pre-caching) when
-     * iterating the arrays, keep them sorted by array index. */
-    const bool is_selected_a = tc->data[a].flag & TD_SELECTED;
-    const bool is_selected_b = tc->data[b].flag & TD_SELECTED;
-    if (is_selected_a == is_selected_b) {
-      return a < b;
+  /* The two selection groups are both ordered by original index. Fill
+   * from opposite ends, then restore the order of the unselected suffix.
+   * This also handles a fully selected container in a single linear pass. */
+  tc->sorted_index_map = MEM_new_array_uninitialized<int>(tc->data_len, __func__);
+  MutableSpan<int> order(tc->sorted_index_map, tc->data_len);
+  int front = 0;
+  int back = tc->data_len;
+  for (const int i : order.index_range()) {
+    if (tc->data[i].flag & TD_SELECTED) {
+      order[front++] = i;
     }
-
-    /* If A is selected, a comes before b, so return true.
-     * If B is selected, a comes after b, so return false. */
-    return is_selected_a;
-  };
-  make_sorted_index_map(tc, compare);
+    else {
+      order[--back] = i;
+    }
+  }
+  BLI_assert(front == back);
+  std::ranges::reverse(order.drop_front(front));
 }
 static void sort_trans_data_selected_first(TransInfo *t)
 {
@@ -236,6 +246,17 @@ static void set_prop_dist(TransInfo *t, const bool with_dist)
   int td_table_len = 0;
   FOREACH_TRANS_DATA_CONTAINER (t, tc) {
     tc->foreach_index_selected([&](const int /*i*/) { td_table_len++; });
+  }
+
+  /* Only unselected elements query the tree. Check the combined count because
+   * a fully selected object can still influence points on a different object. */
+  if (td_table_len == t->data_len_all) {
+    FOREACH_TRANS_DATA_CONTAINER (t, tc) {
+      for (TransData &td : MutableSpan(tc->data, tc->data_len)) {
+        td.rdist = 0.0f;
+      }
+    }
+    return;
   }
 
   /* Pointers to selected's #TransData.
@@ -366,9 +387,20 @@ void calc_distanceCurveVerts(TransData *head, TransData *tail, bool cyclic)
 
 TransDataCurveHandleFlags *initTransDataCurveHandles(TransData *td, BezTriple *bezt)
 {
+  return initTransDataCurveHandles(td, bezt, nullptr);
+}
+
+TransDataCurveHandleFlags *initTransDataCurveHandles(TransData *td,
+                                                      BezTriple *bezt,
+                                                      TransDataCurveHandleFlags *pooled_hdata)
+{
   TransDataCurveHandleFlags *hdata;
   td->flag |= TD_BEZTRIPLE;
-  hdata = td->hdata = MEM_new_uninitialized<TransDataCurveHandleFlags>("CuHandle Data");
+  hdata = pooled_hdata;
+  if (hdata == nullptr) {
+    hdata = MEM_new_uninitialized<TransDataCurveHandleFlags>("CuHandle Data");
+  }
+  td->hdata = hdata;
   hdata->ih1 = bezt->h1;
   hdata->h1 = &bezt->h1;
   hdata->ih2 = bezt->h2; /* In case the second is not selected. */
@@ -695,11 +727,6 @@ static void init_proportional_edit(TransInfo *t)
     }
 
     sort_trans_data_dist(t);
-  }
-  else if (ELEM(t->obedit_type, OB_CURVES_LEGACY)) {
-    /* Needed because bezier handles can be partially selected
-     * and are still added into transform data. */
-    sort_trans_data_selected_first(t);
   }
 }
 

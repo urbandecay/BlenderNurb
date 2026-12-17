@@ -61,6 +61,7 @@ class Session {
   Session(const Session &) = delete;
   Session &operator=(const Session &) = delete;
   static std::unique_ptr<Session> begin(bContext *C, std::string *error = nullptr);
+  static std::unique_ptr<Session> begin(Object &object, std::string *error);
   Object &object() const
   {
     return *object_;
@@ -104,7 +105,12 @@ class Session {
   {
     return display_preview_;
   }
-  bool preview_affine(bContext *C, const solid::Affine &matrix, std::string *error);
+  bool preview_affine(bContext *C,
+                      const solid::Affine &matrix,
+                      std::string *error,
+                      bool use_source_samples = false);
+  /** Apply a source transform without modifying the snapshot or its validation. */
+  std::optional<solid::EditResult> transformed(const solid::Affine &matrix, std::string *error) const;
   bool commit_affine(bContext *C, std::string *error);
 };
 

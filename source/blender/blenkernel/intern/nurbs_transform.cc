@@ -995,7 +995,9 @@ static std::optional<VertexTransformRequests> vertex_transform_requests(
 static bool update_control_point_boundaries(const NurbsGeometry &source,
                                             GeometryTransformResult &result,
                                             const double max_error,
-                                            std::string *r_error)
+                                            std::string *r_error,
+                                            const Set<int64_t> &skipped_faces = {},
+                                            const TopologyIndex *source_index = nullptr)
 {
   auto fail = [&](const char *message) {
     if (r_error) {
@@ -1003,9 +1005,16 @@ static bool update_control_point_boundaries(const NurbsGeometry &source,
     }
     return false;
   };
-  const auto old_index = TopologyIndex::build(source, r_error);
+  std::optional<TopologyIndex> old_index_storage;
+  if (!source_index) {
+    old_index_storage = TopologyIndex::build(source, r_error);
+    if (!old_index_storage) {
+      return false;
+    }
+    source_index = &*old_index_storage;
+  }
   const auto new_index = TopologyIndex::build(*result.geometry, r_error);
-  if (!old_index || !new_index) {
+  if (!new_index) {
     return false;
   }
   Map<int64_t, const NurbsCurveGeometry *> old_curves, new_curves;
@@ -1025,6 +1034,9 @@ static bool update_control_point_boundaries(const NurbsGeometry &source,
     output_faces.add_new(face.id, &face);
   }
   for (const auto &face : source.faces) {
+    if (skipped_faces.contains(face.id)) {
+      continue;
+    }
     auto *support = surfaces.lookup(face.surface_id);
     bool changed_face = false;
     bool rectangle = face.loops.is_single() &&
@@ -1034,7 +1046,7 @@ static bool update_control_point_boundaries(const NurbsGeometry &source,
         high(-std::numeric_limits<double>::infinity());
     for (const auto &loop : face.loops) {
       for (const auto &use : loop.edge_uses) {
-        const auto &old_curve = *old_curves.lookup(old_index->edge(use.edge_id)->curve_id);
+        const auto &old_curve = *old_curves.lookup(source_index->edge(use.edge_id)->curve_id);
         const auto &new_curve = *new_curves.lookup(new_index->edge(use.edge_id)->curve_id);
         changed_face |= old_curve.points_num != new_curve.points_num;
         for (int i = 0; i < std::min(old_curve.points_num, new_curve.points_num); i++) {
@@ -1076,7 +1088,7 @@ static bool update_control_point_boundaries(const NurbsGeometry &source,
     auto &surface = *support;
     for (const auto &loop : face.loops) {
       for (const auto &use : loop.edge_uses) {
-        const auto &old_edge = *old_index->edge(use.edge_id);
+        const auto &old_edge = *source_index->edge(use.edge_id);
         const auto &new_edge = *new_index->edge(use.edge_id);
         const auto &before = *old_curves.lookup(old_edge.curve_id);
         const auto &after = *new_curves.lookup(new_edge.curve_id);
@@ -1394,16 +1406,1011 @@ std::optional<GeometryTransformResult> transform_curve_control_points(
   return result;
 }
 
+/** A verified rational octant patch used by the rounded-corner bevel chart. */
+struct RoundCornerChartFrame {
+  int64_t face_id = 0;
+  int64_t surface_id = 0;
+  std::array<int64_t, 3> station_ids{};
+  double3 center{0};
+  std::array<double3, 3> axes{};
+  double chart_error_bound = 0;
+};
+
+static bool round_corner_chart_knot_pattern(const NurbsSurfaceGeometry &surface)
+{
+  if (surface.order_u != 3 || surface.order_v != 3 || surface.points_u != 3 ||
+      surface.points_v != 3 || surface.points_num != 9 || surface.knots_u_num != 6 ||
+      surface.knots_v_num != 6)
+  {
+    return false;
+  }
+  const double low = surface.knots_u[0], high = surface.knots_u[5];
+  const bool centered_chart = low == -0.625 && high == 0.625;
+  const bool station_chart = low == 0.0 && high == 1.0;
+  return (centered_chart || station_chart) && surface.knots_v[0] == low &&
+         surface.knots_v[5] == high &&
+         std::all_of(surface.knots_u, surface.knots_u + 3, [&](const double knot) {
+           return knot == low;
+         }) &&
+         std::all_of(surface.knots_u + 3, surface.knots_u + 6, [&](const double knot) {
+           return knot == high;
+         }) &&
+         std::all_of(surface.knots_v, surface.knots_v + 3, [&](const double knot) {
+           return knot == low;
+         }) &&
+         std::all_of(surface.knots_v + 3, surface.knots_v + 6, [&](const double knot) {
+           return knot == high;
+         });
+}
+
+static bool round_corner_chart_coefficient_pattern(const NurbsSurfaceGeometry &surface)
+{
+  if (!round_corner_chart_knot_pattern(surface)) {
+    return false;
+  }
+  const double low = surface.knots_u[0], high = surface.knots_u[5];
+  const std::array<double, 3> squared{low * low, low * high, high * high};
+  for (int v = 0; v < 3; v++) {
+    for (int u = 0; u < 3; u++) {
+      if (surface.points[v * 3 + u].weight != 1 + squared[u] + squared[v]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static std::optional<RoundCornerChartFrame> round_corner_chart_frame(
+    const NurbsTopologyFace &face,
+    const NurbsSurfaceGeometry &surface,
+    const TopologyIndex &index,
+    const double max_error)
+{
+  if (!face.loops.is_single() || !round_corner_chart_knot_pattern(surface))
+  {
+    return std::nullopt;
+  }
+  const auto &loop = *static_cast<const NurbsTopologyLoop *>(face.loops.first);
+  if (loop.is_inner || loop.edge_uses.count() != 3) {
+    return std::nullopt;
+  }
+
+  const double low = surface.knots_u[0], high = surface.knots_u[5];
+  const bool centered_chart = low == -0.625 && high == 0.625;
+  const bool station_chart = low == 0.0 && high == 1.0;
+
+  Vector<int64_t> station_ids;
+  for (const NurbsTopologyEdgeUse &use : loop.edge_uses) {
+    const auto *edge = index.edge(use.edge_id);
+    if (!edge) {
+      return std::nullopt;
+    }
+    for (const int64_t vertex_id : edge->vertex_ids) {
+      if (!station_ids.contains(vertex_id)) {
+        station_ids.append(vertex_id);
+      }
+    }
+  }
+  if (station_ids.size() != 3) {
+    return std::nullopt;
+  }
+  const std::array<double, 3> linear{low, (low + high) / 2, high};
+  const std::array<double, 3> squared{low * low, low * high, high * high};
+  double basis[3][3] = {};
+  if (station_chart) {
+    basis[0][0] = basis[1][1] = basis[2][2] = 1;
+  }
+  else {
+    const double root_two = std::sqrt(2.0), root_six = std::sqrt(6.0),
+                 root_three = std::sqrt(3.0);
+    const double centered_basis[3][3] = {{1 / root_two, -1 / root_two, 0},
+                                         {1 / root_six, 1 / root_six, -2 / root_six},
+                                         {1 / root_three, 1 / root_three, 1 / root_three}};
+    for (int row = 0; row < 3; row++) {
+      for (int column = 0; column < 3; column++) {
+        basis[row][column] = centered_basis[row][column];
+      }
+    }
+  }
+  long double normal[4][4] = {};
+  long double right_hand_sides[3][4] = {};
+  double scale = 1;
+  for (int v = 0; v < 3; v++) {
+    for (int u = 0; u < 3; u++) {
+      const double denominator = 1 + squared[u] + squared[v];
+      const NurbsControlPoint &point = surface.points[v * 3 + u];
+      if (point.weight != denominator || !std::isfinite(point.weight) ||
+          !std::isfinite(point.position[0]) || !std::isfinite(point.position[1]) ||
+          !std::isfinite(point.position[2]))
+      {
+        return std::nullopt;
+      }
+      double coefficients[4] = {1, 0, 0, 0};
+      for (int i = 0; i < 3; i++) {
+        const double numerator = 2 * linear[u] * basis[0][i] + 2 * linear[v] * basis[1][i] +
+                                 (1 - squared[u] - squared[v]) * basis[2][i];
+        coefficients[i + 1] = numerator / denominator;
+      }
+      for (int row = 0; row < 4; row++) {
+        for (int column = 0; column < 4; column++) {
+          normal[row][column] += static_cast<long double>(coefficients[row]) *
+                                 static_cast<long double>(coefficients[column]);
+        }
+        for (int axis = 0; axis < 3; axis++) {
+          right_hand_sides[axis][row] += static_cast<long double>(coefficients[row]) *
+                                         static_cast<long double>(point.position[axis]);
+        }
+      }
+      scale = std::max(scale, math::length(double3(point.position)));
+    }
+  }
+
+  RoundCornerChartFrame candidate;
+  candidate.face_id = face.id;
+  candidate.surface_id = surface.id;
+  for (int axis = 0; axis < 3; axis++) {
+    long double augmented[4][5] = {};
+    for (int row = 0; row < 4; row++) {
+      for (int column = 0; column < 4; column++) {
+        augmented[row][column] = normal[row][column];
+      }
+      augmented[row][4] = right_hand_sides[axis][row];
+    }
+    for (int column = 0; column < 4; column++) {
+      int pivot = column;
+      for (int row = column + 1; row < 4; row++) {
+        if (std::abs(augmented[row][column]) > std::abs(augmented[pivot][column])) {
+          pivot = row;
+        }
+      }
+      if (!(std::abs(augmented[pivot][column]) >
+            64 * std::numeric_limits<long double>::epsilon()))
+      {
+        return std::nullopt;
+      }
+      if (pivot != column) {
+        std::swap(augmented[pivot], augmented[column]);
+      }
+      const long double divisor = augmented[column][column];
+      for (int entry = column; entry < 5; entry++) {
+        augmented[column][entry] /= divisor;
+      }
+      for (int row = 0; row < 4; row++) {
+        if (row == column) {
+          continue;
+        }
+        const long double factor = augmented[row][column];
+        for (int entry = column; entry < 5; entry++) {
+          augmented[row][entry] -= factor * augmented[column][entry];
+        }
+      }
+    }
+    candidate.center[axis] = double(augmented[0][4]);
+    for (int i = 0; i < 3; i++) {
+      candidate.axes[i][axis] = double(augmented[i + 1][4]);
+    }
+  }
+  if (!std::isfinite(candidate.center.x) || !std::isfinite(candidate.center.y) ||
+      !std::isfinite(candidate.center.z) ||
+      !std::all_of(candidate.axes.begin(), candidate.axes.end(), [](const double3 &axis) {
+        return std::isfinite(axis.x) && std::isfinite(axis.y) && std::isfinite(axis.z);
+      }) ||
+      !std::isfinite(scale))
+  {
+    return std::nullopt;
+  }
+
+  const double determinant = math::dot(
+      candidate.axes[0], math::cross(candidate.axes[1], candidate.axes[2]));
+  const double axis_scale = std::max({math::length(candidate.axes[0]),
+                                      math::length(candidate.axes[1]),
+                                      math::length(candidate.axes[2])});
+  if (!std::isfinite(determinant) || determinant == 0 || !std::isfinite(axis_scale) ||
+      !(axis_scale > 0))
+  {
+    return std::nullopt;
+  }
+  const double condition = std::max(1.0,
+                                    axis_scale * axis_scale * axis_scale /
+                                        std::abs(determinant));
+  const double station_tolerance = detail::multiply_upper(
+      detail::multiply_upper(4096 * std::numeric_limits<double>::epsilon(), scale), condition);
+  if (!std::isfinite(condition) || !std::isfinite(station_tolerance)) {
+    return std::nullopt;
+  }
+
+  std::array<bool, 3> assigned_stations = {};
+  for (int axis = 0; axis < 3; axis++) {
+    const double3 expected = candidate.center + candidate.axes[axis];
+    int match = -1;
+    double closest = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < 3; i++) {
+      const auto *vertex = index.vertex(station_ids[i]);
+      if (assigned_stations[i] || !vertex) {
+        continue;
+      }
+      const double deviation = math::distance(expected, double3(vertex->position));
+      if (deviation < closest) {
+        closest = deviation;
+        match = i;
+      }
+    }
+    if (match < 0 || closest > station_tolerance) {
+      return std::nullopt;
+    }
+    assigned_stations[match] = true;
+    candidate.station_ids[axis] = station_ids[match];
+    scale = std::max(scale, math::length(expected));
+  }
+
+  double error = 0;
+  for (int v = 0; v < 3; v++) {
+    for (int u = 0; u < 3; u++) {
+      const double denominator = 1 + squared[u] + squared[v];
+      double3 expected = candidate.center;
+      for (int i = 0; i < 3; i++) {
+        const double numerator = 2 * linear[u] * basis[0][i] +
+                                 2 * linear[v] * basis[1][i] +
+                                 (1 - squared[u] - squared[v]) * basis[2][i];
+        expected += candidate.axes[i] * (numerator / denominator);
+      }
+      error = std::max(error,
+                       math::distance(expected,
+                                      double3(surface.points[v * 3 + u].position)));
+      if (!std::isfinite(error) || !std::isfinite(expected.x) || !std::isfinite(expected.y) ||
+          !std::isfinite(expected.z))
+      {
+        return std::nullopt;
+      }
+    }
+  }
+  const double roundoff = detail::multiply_upper(
+      detail::multiply_upper(4096 * std::numeric_limits<double>::epsilon(), scale), condition);
+  candidate.chart_error_bound = detail::add_upper(error, roundoff);
+  if (!std::isfinite(candidate.chart_error_bound)) {
+    return std::nullopt;
+  }
+  return candidate.chart_error_bound <= max_error ? std::optional<RoundCornerChartFrame>(candidate) :
+                                                     std::nullopt;
+}
+
+struct CornerAffineTransform {
+  double4x4 matrix = double4x4::identity();
+  double construction_error_bound = 0;
+};
+
+struct RoundCornerChartEdits {
+  Map<int64_t, double4x4> surface_affines;
+  Map<int64_t, double4x4> edge_affines;
+  Set<int64_t> face_ids;
+  double error_bound = 0;
+};
+
+static std::optional<CornerAffineTransform> corner_affine_transform(
+    const RoundCornerChartFrame &source,
+    const double3 &new_center,
+    const std::array<double3, 3> &new_axes,
+    const double max_error)
+{
+  if (!std::isfinite(new_center.x) || !std::isfinite(new_center.y) ||
+      !std::isfinite(new_center.z) ||
+      !std::all_of(new_axes.begin(), new_axes.end(), [](const double3 &axis) {
+        return std::isfinite(axis.x) && std::isfinite(axis.y) && std::isfinite(axis.z);
+      }))
+  {
+    return std::nullopt;
+  }
+  const double3 cofactors[3] = {math::cross(source.axes[1], source.axes[2]),
+                                math::cross(source.axes[2], source.axes[0]),
+                                math::cross(source.axes[0], source.axes[1])};
+  const double determinant = math::dot(source.axes[0], cofactors[0]);
+  const double new_determinant = math::dot(new_axes[0], math::cross(new_axes[1], new_axes[2]));
+  if (!std::isfinite(determinant) || determinant == 0 || !std::isfinite(new_determinant) ||
+      new_determinant == 0 || std::signbit(determinant) != std::signbit(new_determinant))
+  {
+    return std::nullopt;
+  }
+  double3 inverse_rows[3];
+  for (int i = 0; i < 3; i++) {
+    inverse_rows[i] = cofactors[i] / determinant;
+  }
+  const double old_scale = std::max({math::length(source.axes[0]),
+                                     math::length(source.axes[1]),
+                                     math::length(source.axes[2])});
+  const double inverse_scale = std::max({math::length(inverse_rows[0]),
+                                         math::length(inverse_rows[1]),
+                                         math::length(inverse_rows[2])});
+  const double new_scale = std::max({math::length(new_axes[0]),
+                                     math::length(new_axes[1]),
+                                     math::length(new_axes[2])});
+  const double condition = detail::multiply_upper(old_scale, inverse_scale);
+  const double scale = std::max({1.0, old_scale, new_scale, math::length(source.center),
+                                 math::length(new_center)});
+  const double construction_error = detail::multiply_upper(
+      detail::multiply_upper(4096 * std::numeric_limits<double>::epsilon(),
+                            std::max(1.0, condition)),
+      scale);
+  if (!std::isfinite(old_scale) || !std::isfinite(inverse_scale) ||
+      !std::isfinite(new_scale) || !std::isfinite(scale) || !std::isfinite(condition) ||
+      !std::isfinite(construction_error) ||
+      construction_error > max_error)
+  {
+    return std::nullopt;
+  }
+
+  CornerAffineTransform result;
+  result.construction_error_bound = construction_error;
+  double linear[3][3] = {};
+  for (int row = 0; row < 3; row++) {
+    for (int column = 0; column < 3; column++) {
+      for (int axis = 0; axis < 3; axis++) {
+        linear[row][column] += new_axes[axis][row] * inverse_rows[axis][column];
+      }
+      result.matrix[column][row] = linear[row][column];
+    }
+  }
+  for (int row = 0; row < 3; row++) {
+    result.matrix[3][row] = new_center[row] -
+                            (linear[row][0] * source.center.x +
+                             linear[row][1] * source.center.y +
+                             linear[row][2] * source.center.z);
+  }
+  for (int column = 0; column < 4; column++) {
+    for (int row = 0; row < 4; row++) {
+      if (!std::isfinite(result.matrix[column][row])) {
+        return std::nullopt;
+      }
+    }
+  }
+  return result;
+}
+
+template<typename GroupFn>
+static std::optional<RoundCornerChartEdits> plan_round_corner_chart_edits(
+    const NurbsGeometry &source,
+    const TopologyIndex &index,
+    const Vector<double4x4> &matrices,
+    GroupFn group,
+    const double max_error,
+    std::string *r_error)
+{
+  auto fail = [&](const char *message) -> std::optional<RoundCornerChartEdits> {
+    if (r_error) {
+      *r_error = message;
+    }
+    return std::nullopt;
+  };
+  RoundCornerChartEdits edits;
+  Map<int64_t, const NurbsSurfaceGeometry *> source_surfaces;
+  for (const auto &surface : source.surfaces) {
+    source_surfaces.add_new(surface.id, &surface);
+  }
+  for (const NurbsTopologyFace &face : source.faces) {
+    if (!face.loops.is_single()) {
+      continue;
+    }
+    const auto &loop = *static_cast<const NurbsTopologyLoop *>(face.loops.first);
+    if (loop.is_inner || loop.edge_uses.count() != 3) {
+      continue;
+    }
+    Vector<int64_t> station_ids;
+    for (const NurbsTopologyEdgeUse &use : loop.edge_uses) {
+      const auto *edge = index.edge(use.edge_id);
+      if (!edge) {
+        return fail("Rounded corner transform lost triangle incidence");
+      }
+      for (const int64_t vertex_id : edge->vertex_ids) {
+        if (!station_ids.contains(vertex_id)) {
+          station_ids.append(vertex_id);
+        }
+      }
+    }
+    if (station_ids.size() != 3 ||
+        !std::any_of(station_ids.begin(), station_ids.end(), [&](const int64_t id) {
+          return group(id) >= 0;
+        }))
+    {
+      continue;
+    }
+    const auto *surface = source_surfaces.lookup_ptr(face.surface_id);
+    if (!surface) {
+      return fail("Rounded corner transform references a missing surface support");
+    }
+    if (!round_corner_chart_coefficient_pattern(**surface)) {
+      continue;
+    }
+    const auto frame = round_corner_chart_frame(face, **surface, index, max_error);
+    if (!frame) {
+      return fail("Selected rounded corner chart is outside the certified octant class");
+    }
+
+    std::array<double3, 3> stations;
+    std::array<double3, 3> displacements;
+    bool same_group = group(frame->station_ids[0]) >= 0;
+    const int common = group(frame->station_ids[0]);
+    double station_error = 0;
+    for (int i = 0; i < 3; i++) {
+      const auto *vertex = index.vertex(frame->station_ids[i]);
+      if (!vertex) {
+        return fail("Rounded corner transform lost a station vertex");
+      }
+      stations[i] = double3(vertex->position);
+      const int current_group = group(frame->station_ids[i]);
+      same_group &= current_group == common;
+      if (current_group >= 0 &&
+          !transform_position(&stations[i].x, matrices[current_group], station_error))
+      {
+        return fail("Rounded corner station transform overflowed");
+      }
+      displacements[i] = stations[i] - double3(vertex->position);
+      if (!std::isfinite(displacements[i].x) || !std::isfinite(displacements[i].y) ||
+          !std::isfinite(displacements[i].z))
+      {
+        return fail("Rounded corner station displacement is not finite");
+      }
+    }
+    double3 new_center = frame->center;
+    if (same_group) {
+      if (!transform_position(&new_center.x, matrices[common], station_error)) {
+        return fail("Rounded corner center transform overflowed");
+      }
+    }
+    else if (displacements[0] == displacements[1] &&
+             displacements[0] == displacements[2])
+    {
+      if (!detail::translate_position(&new_center.x, displacements[0], station_error)) {
+        return fail("Rounded corner center translation overflowed");
+      }
+    }
+    std::array<double3, 3> new_axes;
+    for (int i = 0; i < 3; i++) {
+      new_axes[i] = stations[i] - new_center;
+    }
+    const auto affine = corner_affine_transform(*frame, new_center, new_axes, max_error);
+    if (!affine) {
+      return fail("Rounded corner frame is collapsed, inverted, or uncertifiable");
+    }
+    const double frame_error = detail::add_upper(
+        detail::add_upper(frame->chart_error_bound, affine->construction_error_bound),
+        station_error);
+    if (!std::isfinite(frame_error) || frame_error > max_error) {
+      return fail("Rounded corner frame construction exceeds the position error budget");
+    }
+    edits.error_bound = std::max(edits.error_bound, frame_error);
+    if (const double4x4 *previous = edits.surface_affines.lookup_ptr(frame->surface_id)) {
+      if (*previous != affine->matrix) {
+        return fail("Shared rounded corner supports request conflicting affine frame edits");
+      }
+    }
+    else {
+      edits.surface_affines.add_new(frame->surface_id, affine->matrix);
+    }
+    edits.face_ids.add(face.id);
+    for (const auto &use : loop.edge_uses) {
+      if (const double4x4 *previous = edits.edge_affines.lookup_ptr(use.edge_id)) {
+        if (*previous != affine->matrix) {
+          return fail("Shared rounded corner edges request conflicting affine frame edits");
+        }
+      }
+      else {
+        edits.edge_affines.add_new(use.edge_id, affine->matrix);
+      }
+    }
+  }
+  if (edits.face_ids.is_empty()) {
+    return edits;
+  }
+  for (const NurbsTopologyFace &face : source.faces) {
+    if (edits.surface_affines.contains(face.surface_id) && !edits.face_ids.contains(face.id)) {
+      return fail("Rounded corner support is shared with an unaffected face");
+    }
+  }
+  return edits;
+}
+
+static bool transform_whole_face_supports(
+    const NurbsGeometry &source,
+    GeometryTransformResult &result,
+    const TopologyIndex &index,
+    const Map<int64_t, int> &assignments,
+    const Vector<double4x4> &matrices,
+    const double max_error,
+    std::string *r_error,
+    const Set<int64_t> &skipped_faces = {})
+{
+  auto fail = [&](const char *message) {
+    if (r_error) {
+      *r_error = message;
+    }
+    return false;
+  };
+  auto group = [&](const int64_t vertex) {
+    const int value = assignments.lookup_default(vertex, -1);
+    return value >= 0 && matrices[value] != double4x4::identity() ? value : -1;
+  };
+  Map<int64_t, const NurbsSurfaceGeometry *> old_surfaces;
+  Map<int64_t, NurbsSurfaceGeometry *> new_surfaces;
+  for (const auto &surface : source.surfaces) {
+    old_surfaces.add_new(surface.id, &surface);
+  }
+  for (auto &surface : result.geometry->surfaces) {
+    new_surfaces.add_new(surface.id, &surface);
+  }
+  /* Check ownership after the boundary update. A rectangular trim may now
+   * have its own private support even if it used to share the parent. */
+  Map<int64_t, int> face_groups, support_groups;
+  for (const auto &face : result.geometry->faces) {
+    if (skipped_faces.contains(face.id)) {
+      face_groups.add_new(face.id, -1);
+      continue;
+    }
+    int common = -2;
+    bool whole = true;
+    for (const auto &loop : face.loops) {
+      for (const auto &use : loop.edge_uses) {
+        const auto *edge = index.edge(use.edge_id);
+        if (!edge) {
+          return fail("NURBS affine face transform lost a boundary edge");
+        }
+        for (const int64_t id : edge->vertex_ids) {
+          const int value = group(id);
+          if (common == -2) {
+            common = value;
+          }
+          whole &= common == value;
+        }
+      }
+    }
+    const int face_group = whole && common >= 0 ? common : -1;
+    face_groups.add_new(face.id, face_group);
+    if (face_group < 0) {
+      continue;
+    }
+    if (const int *previous = support_groups.lookup_ptr(face.surface_id)) {
+      if (*previous != face_group) {
+        return fail("Shared NURBS supports request incompatible whole-face transforms");
+      }
+    }
+    else {
+      support_groups.add_new(face.surface_id, face_group);
+    }
+  }
+  for (const auto &face : result.geometry->faces) {
+    if (skipped_faces.contains(face.id)) {
+      continue;
+    }
+    if (const int *group = support_groups.lookup_ptr(face.surface_id)) {
+      if (face_groups.lookup(face.id) != *group) {
+        return fail("A whole-face NURBS transform conflicts with a shared support owner");
+      }
+    }
+  }
+  Set<int64_t> transformed_supports;
+  for (auto &face : result.geometry->faces) {
+    if (skipped_faces.contains(face.id)) {
+      continue;
+    }
+    const int common = face_groups.lookup(face.id);
+    if (common < 0) {
+      continue;
+    }
+    const auto *original_face = index.face(face.id);
+    auto *surface = new_surfaces.lookup(face.surface_id);
+    const auto *original = original_face ? old_surfaces.lookup(original_face->surface_id) : nullptr;
+    if (!surface || !original) {
+      return fail("NURBS affine face transform lost its support surface");
+    }
+    if (transformed_supports.contains(surface->id)) {
+      continue;
+    }
+    auto crop = restrict_surface(*original,
+                                 {surface->knots_u[surface->order_u - 1],
+                                  surface->knots_v[surface->order_v - 1]},
+                                 {surface->knots_u[surface->points_u],
+                                  surface->knots_v[surface->points_v]},
+                                 max_error,
+                                 r_error);
+    if (!crop || crop->surface->points_num != surface->points_num) {
+      return false;
+    }
+    result.position_error_bound = std::max(result.position_error_bound,
+                                           crop->geometry_error_bound);
+    for (int i = 0; i < surface->points_num; i++) {
+      std::copy_n(crop->surface->points[i].position, 3, surface->points[i].position);
+      if (!transform_position(
+              surface->points[i].position, matrices[common], result.position_error_bound))
+      {
+        return fail("NURBS affine face transform overflowed");
+      }
+    }
+    transformed_supports.add(surface->id);
+  }
+  return true;
+}
+
+static bool account_boundary_errors(const NurbsGeometry &source,
+                                    const BoundaryEvaluation &boundary,
+                                    const TopologyIndex &index,
+                                    const double tolerance_scale_bound,
+                                    const double max_error,
+                                    GeometryTransformResult &result,
+                                    std::string *r_error)
+{
+  auto fail = [&](const char *message) {
+    if (r_error) {
+      *r_error = message;
+    }
+    return false;
+  };
+  if (!std::isfinite(tolerance_scale_bound) || tolerance_scale_bound < 0) {
+    return fail("NURBS boundary tolerance scale is not finite");
+  }
+  Map<int64_t, const NurbsTopologyEdgeUse *> source_uses;
+  Map<int64_t, const NurbsTopologyFace *> source_faces;
+  for (const auto &face : source.faces) {
+    source_faces.add_new(face.id, &face);
+    for (const auto &loop : face.loops) {
+      for (const auto &use : loop.edge_uses) {
+        source_uses.add_new(use.id, &use);
+      }
+    }
+  }
+  auto add_excess = [&](const double gap, const double tolerance) {
+    if (!std::isfinite(gap) || gap < 0 || !std::isfinite(tolerance) || tolerance < 0) {
+      return false;
+    }
+    const double allowed = detail::multiply_upper(tolerance, tolerance_scale_bound);
+    if (!std::isfinite(allowed)) {
+      return false;
+    }
+    if (gap > allowed) {
+      const auto excess = detail::bounded_subtract({gap}, {allowed});
+      if (!excess.valid()) {
+        return false;
+      }
+      result.boundary_error_bound = std::max(
+          result.boundary_error_bound, detail::add_upper(excess.value, excess.error));
+    }
+    return true;
+  };
+  for (const EvaluatedBoundaryEdge &edge_result : boundary.edges) {
+    const auto *edge = index.edge(edge_result.edge_id);
+    if (!edge || !std::isfinite(edge_result.max_endpoint_deviation) ||
+        edge_result.max_endpoint_deviation < 0)
+    {
+      return fail("NURBS boundary endpoint gap is not finite");
+    }
+    const auto *a = index.vertex(edge->vertex_ids[0]);
+    const auto *b = index.vertex(edge->vertex_ids[1]);
+    if (!a || !b ||
+        !add_excess(edge_result.max_endpoint_deviation,
+                    std::max({edge->tolerance, a->tolerance, b->tolerance})))
+    {
+      return fail("NURBS boundary endpoint gap exceeds its error accounting range");
+    }
+  }
+  for (const EvaluatedBoundaryUse &evaluated : boundary.uses) {
+    const auto *use = source_uses.lookup(evaluated.use_id);
+    const auto *face = source_faces.lookup(evaluated.face_id);
+    const auto *edge = use ? index.edge(use->edge_id) : nullptr;
+    if (!use || !face || !edge) {
+      return fail("NURBS boundary gap lost its source incidence");
+    }
+    if (!std::isfinite(evaluated.max_curve_support_deviation) ||
+        evaluated.max_curve_support_deviation < 0 ||
+        !std::isfinite(evaluated.max_display_support_deviation) ||
+        evaluated.max_display_support_deviation < 0 ||
+        (evaluated.curve_support_deviation_bound &&
+         (!std::isfinite(*evaluated.curve_support_deviation_bound) ||
+          *evaluated.curve_support_deviation_bound < 0)))
+    {
+      return fail("NURBS boundary support gap is not finite");
+    }
+    double gap = std::max(evaluated.max_curve_support_deviation,
+                          evaluated.max_display_support_deviation);
+    if (evaluated.curve_support_deviation_bound) {
+      gap = std::max(gap, *evaluated.curve_support_deviation_bound);
+    }
+    if (!add_excess(gap, std::max({face->tolerance, edge->tolerance, use->tolerance}))) {
+      return fail("NURBS boundary support gap exceeds its error accounting range");
+    }
+  }
+  if (result.boundary_error_bound > max_error) {
+    return fail("NURBS boundary gap exceeds the coordinate error budget");
+  }
+  return true;
+}
+
+static std::optional<GeometryTransformResult> transform_curved_endpoints_with_round_charts(
+    const NurbsGeometry &source,
+    const TopologyIndex &index,
+    const RoundCornerChartEdits &chart_edits,
+    const Map<int64_t, int> &assignments,
+    const Vector<double4x4> &matrices,
+    const double max_error,
+    const double tolerance_scale_bound,
+    std::string *r_error)
+{
+  auto fail = [&](const char *message) -> std::optional<GeometryTransformResult> {
+    if (r_error) {
+      *r_error = message;
+    }
+    return std::nullopt;
+  };
+  if (!evaluate_boundaries(source, {}, r_error)) {
+    return std::nullopt;
+  }
+  auto group = [&](const int64_t vertex) {
+    const int value = assignments.lookup_default(vertex, -1);
+    return value >= 0 && matrices[value] != double4x4::identity() ? value : -1;
+  };
+  const Map<int64_t, double4x4> &surface_affines = chart_edits.surface_affines;
+  const Map<int64_t, double4x4> &edge_affines = chart_edits.edge_affines;
+  const Set<int64_t> &chart_faces = chart_edits.face_ids;
+  if (chart_faces.is_empty()) {
+    return fail("No supported rounded corner chart was found for the requested edit");
+  }
+
+  GeometryTransformResult result;
+  result.geometry.reset(geometry_copy(&source));
+  result.position_error_bound = chart_edits.error_bound;
+  result.tolerance_scale_bound = tolerance_scale_bound;
+  Map<int64_t, NurbsSurfaceGeometry *> output_surfaces;
+  Map<int64_t, NurbsCurveGeometry *> output_curves;
+  Map<int64_t, NurbsTopologyVertex *> output_vertices;
+  Map<int64_t, int> curve_owners;
+  for (auto &surface : result.geometry->surfaces) {
+    output_surfaces.add_new(surface.id, &surface);
+  }
+  for (auto &curve : result.geometry->curves) {
+    output_curves.add_new(curve.id, &curve);
+  }
+  for (auto &vertex : result.geometry->vertices) {
+    output_vertices.add_new(vertex.id, &vertex);
+  }
+  for (const auto &edge : source.edges) {
+    curve_owners.lookup_or_add(edge.curve_id, 0)++;
+  }
+  for (const auto item : surface_affines.items()) {
+    auto *surface = output_surfaces.lookup(item.key);
+    if (!surface) {
+      return fail("Rounded corner affine edit lost its support surface");
+    }
+    for (int i = 0; i < surface->points_num; i++) {
+      if (!transform_position(surface->points[i].position, item.value, result.position_error_bound)) {
+        return fail("Rounded corner support transform overflowed");
+      }
+    }
+  }
+
+  double restriction_error = 0;
+  Set<int64_t> changed_edges;
+  for (auto &edge : result.geometry->edges) {
+    const int a = group(edge.vertex_ids[0]), b = group(edge.vertex_ids[1]);
+    const double4x4 *corner_affine = edge_affines.lookup_ptr(edge.id);
+    if (!corner_affine && a < 0 && b < 0) {
+      continue;
+    }
+    auto *curve = output_curves.lookup(edge.curve_id);
+    if (!curve) {
+      return fail("Curved endpoint transform lost an edge support");
+    }
+    const double low = curve->knots[curve->order - 1], high = curve->knots[curve->points_num];
+    if (curve_owners.lookup(edge.curve_id) != 1 || !clamped_direction(
+                                                          curve->order,
+                                                          curve->points_num,
+                                                          curve->knots) ||
+        edge.parameter_range[0] != low || edge.parameter_range[1] != high)
+    {
+      auto crop = restrict_curve(*curve, double2(edge.parameter_range), max_error, r_error);
+      if (!crop || result.geometry->next_id == std::numeric_limits<int64_t>::max()) {
+        return std::nullopt;
+      }
+      restriction_error = std::max(restriction_error, crop->geometry_error_bound);
+      curve = crop->curve.release();
+      curve->id = result.geometry->next_id++;
+      edge.curve_id = curve->id;
+      output_curves.add_new(curve->id, curve);
+      BLI_addtail(&result.geometry->curves, curve);
+    }
+    if (corner_affine) {
+      for (int i = 0; i < curve->points_num; i++) {
+        if (!transform_position(
+                curve->points[i].position, *corner_affine, result.position_error_bound))
+        {
+          return fail("Rounded corner boundary transform overflowed");
+        }
+      }
+    }
+    else {
+      for (int i = 0; i < curve->points_num; i++) {
+        const int transform = a == b ? a : (i == 0 ? a : (i == curve->points_num - 1 ? b : -1));
+        if (transform >= 0 &&
+            !transform_position(
+                curve->points[i].position, matrices[transform], result.position_error_bound))
+        {
+          return fail("Curved endpoint control transform overflowed");
+        }
+      }
+    }
+    changed_edges.add(edge.id);
+  }
+  result.position_error_bound = detail::add_upper(result.position_error_bound, restriction_error);
+  restriction_error = 0;
+
+  Set<int64_t> moved_vertices;
+  for (const auto item : assignments.items()) {
+    if (matrices[item.value] == double4x4::identity()) {
+      continue;
+    }
+    auto *vertex = output_vertices.lookup(item.key);
+    if (!vertex || !transform_position(vertex->position, matrices[item.value],
+                                       result.position_error_bound))
+    {
+      return fail("NURBS affine vertex edit overflowed");
+    }
+    const auto *original = index.vertex(item.key);
+    if (!original) {
+      return fail("NURBS affine vertex edit lost its source vertex");
+    }
+    if (double3(vertex->position) != double3(original->position)) {
+      moved_vertices.add(item.key);
+    }
+  }
+
+  Map<int64_t, double3> endpoint_positions;
+  for (const int64_t edge_id : changed_edges) {
+    const auto *source_edge = index.edge(edge_id);
+    if (!source_edge) {
+      return fail("Curved endpoint transform lost topology incidence");
+    }
+    const auto *output_edge = [&]() -> const NurbsTopologyEdge * {
+      for (const auto &edge : result.geometry->edges) {
+        if (edge.id == edge_id) {
+          return &edge;
+        }
+      }
+      return nullptr;
+    }();
+    const auto *curve = output_edge ? output_curves.lookup(output_edge->curve_id) : nullptr;
+    if (!curve) {
+      return fail("Curved endpoint transform lost its output curve");
+    }
+    for (int end = 0; end < 2; end++) {
+      const auto value = evaluate_curve_bounded(*curve, output_edge->parameter_range[end],
+                                                max_error, r_error);
+      if (!value) {
+        return std::nullopt;
+      }
+      result.position_error_bound = std::max(result.position_error_bound, value->error_bound);
+      const int64_t vertex_id = source_edge->vertex_ids[end];
+      const auto *vertex = output_vertices.lookup(vertex_id);
+      if (!vertex) {
+        return fail("Curved endpoint transform lost a topology vertex");
+      }
+      const double allowed = std::max({max_error, source_edge->tolerance,
+                                       index.vertex(vertex_id)->tolerance});
+      if (math::distance(value->position, double3(vertex->position)) > allowed) {
+        return fail("Curved endpoint support does not meet its transformed vertex");
+      }
+      if (const double3 *previous = endpoint_positions.lookup_ptr(vertex_id)) {
+        if (math::distance(*previous, value->position) >
+            std::max(allowed, 2 * result.position_error_bound))
+        {
+          return fail("Shared curved endpoints request conflicting vertex positions");
+        }
+      }
+      else {
+        endpoint_positions.add_new(vertex_id, value->position);
+      }
+    }
+  }
+
+  for (auto &edge : result.geometry->edges) {
+    if (!changed_edges.contains(edge.id)) {
+      continue;
+    }
+    auto *curve = output_curves.lookup(edge.curve_id);
+    for (int end = 0; end < 2; end++) {
+      const auto *vertex = output_vertices.lookup(edge.vertex_ids[end]);
+      const int endpoint = end ? curve->points_num - 1 : 0;
+      const double gap = math::distance(double3(curve->points[endpoint].position),
+                                        double3(vertex->position));
+      result.position_error_bound = std::max(result.position_error_bound, gap);
+      if (gap > max_error) {
+        return fail("Rounded corner endpoint reconciliation exceeds the position budget");
+      }
+      std::copy_n(vertex->position, 3, curve->points[endpoint].position);
+    }
+  }
+
+  /* Keep every incident restricted support on the same exact topology station. */
+  for (auto &edge : result.geometry->edges) {
+    bool moved = false;
+    for (int end = 0; end < 2; end++) {
+      moved |= moved_vertices.contains(edge.vertex_ids[end]);
+    }
+    if (!moved || changed_edges.contains(edge.id)) {
+      continue;
+    }
+    auto *curve = output_curves.lookup(edge.curve_id);
+    const bool needs_private_restriction =
+        curve_owners.lookup_default(edge.curve_id, 0) != 1 ||
+        !clamped_direction(curve->order, curve->points_num, curve->knots) ||
+        edge.parameter_range[0] != curve->knots[curve->order - 1] ||
+        edge.parameter_range[1] != curve->knots[curve->points_num];
+    if (needs_private_restriction) {
+      auto crop = restrict_curve(*curve, double2(edge.parameter_range), max_error, r_error);
+      if (!crop || result.geometry->next_id == std::numeric_limits<int64_t>::max()) {
+        return std::nullopt;
+      }
+      restriction_error = std::max(restriction_error, crop->geometry_error_bound);
+      curve = crop->curve.release();
+      curve->id = result.geometry->next_id++;
+      edge.curve_id = curve->id;
+      output_curves.add_new(curve->id, curve);
+      BLI_addtail(&result.geometry->curves, curve);
+    }
+    for (int end = 0; end < 2; end++) {
+      if (!moved_vertices.contains(edge.vertex_ids[end])) {
+        continue;
+      }
+      const auto *vertex = output_vertices.lookup(edge.vertex_ids[end]);
+      std::copy_n(vertex->position, 3, curve->points[end ? curve->points_num - 1 : 0].position);
+    }
+  }
+  result.position_error_bound = detail::add_upper(result.position_error_bound, restriction_error);
+
+  if (!update_control_point_boundaries(source, result, max_error, r_error, chart_faces, &index))
+  {
+    return std::nullopt;
+  }
+  if (!transform_whole_face_supports(
+          source, result, index, assignments, matrices, max_error, r_error, chart_faces))
+  {
+    return std::nullopt;
+  }
+
+  const auto boundary = evaluate_boundaries(*result.geometry, {}, r_error);
+  if (!boundary || !account_boundary_errors(source,
+                                            *boundary,
+                                            index,
+                                            tolerance_scale_bound,
+                                            max_error,
+                                            result,
+                                            r_error) ||
+      result.position_error_bound > max_error ||
+      !geometry_validate_structure(*result.geometry, r_error))
+  {
+    return fail("NURBS curved endpoint movement exceeds its coordinate error budget");
+  }
+  return result;
+}
+
 /** Visible topology endpoints are also the end coefficients of their incident clamped
  * curves. Give trimmed/shared edges private supports before editing those coefficients;
  * interior handles retain their positions, just as when the control cage is visible. */
 static std::optional<GeometryTransformResult> transform_curved_endpoints(
     const NurbsGeometry &source,
+    const TopologyIndex &index,
     const Map<int64_t, int> &assignments,
     const Vector<double4x4> &matrices,
     const double max_error,
+    const double tolerance_scale_bound,
     std::string *r_error)
 {
+  auto group = [&](const int64_t vertex) {
+    const int value = assignments.lookup_default(vertex, -1);
+    return value >= 0 && matrices[value] != double4x4::identity() ? value : -1;
+  };
+  auto chart_edits = plan_round_corner_chart_edits(source, index, matrices, group, max_error, r_error);
+  if (!chart_edits) {
+    return std::nullopt;
+  }
+  if (!chart_edits->face_ids.is_empty()) {
+    return transform_curved_endpoints_with_round_charts(
+        source, index, *chart_edits, assignments, matrices, max_error, tolerance_scale_bound, r_error);
+  }
   OwnedGeometry prepared(geometry_copy(&source));
   Map<int64_t, NurbsCurveGeometry *> curves;
   Map<int64_t, int> owners;
@@ -1413,10 +2420,6 @@ static std::optional<GeometryTransformResult> transform_curved_endpoints(
   for (const auto &edge : source.edges) {
     owners.lookup_or_add(edge.curve_id, 0)++;
   }
-  auto group = [&](const int64_t vertex) {
-    const int value = assignments.lookup_default(vertex, -1);
-    return value >= 0 && matrices[value] != double4x4::identity() ? value : -1;
-  };
   Vector<CurveControlPointTransform> requests;
   double restriction_error = 0;
   for (auto &edge : prepared->edges) {
@@ -1454,58 +2457,12 @@ static std::optional<GeometryTransformResult> transform_curved_endpoints(
   }
   result->position_error_bound = detail::add_upper(result->position_error_bound,
                                                    restriction_error);
-  Map<int64_t, const NurbsSurfaceGeometry *> old_surfaces;
-  Map<int64_t, NurbsSurfaceGeometry *> new_surfaces;
-  for (const auto &surface : prepared->surfaces) {
-    old_surfaces.add_new(surface.id, &surface);
-  }
-  for (auto &surface : result->geometry->surfaces) {
-    new_surfaces.add_new(surface.id, &surface);
-  }
-  const auto index = TopologyIndex::build(*prepared, r_error);
-  if (!index) {
+  result->tolerance_scale_bound = std::max(result->tolerance_scale_bound,
+                                           tolerance_scale_bound);
+  if (!transform_whole_face_supports(
+          *prepared, *result, index, assignments, matrices, max_error, r_error))
+  {
     return std::nullopt;
-  }
-  /* A whole selected face transports its interior coefficients as well as its boundary. */
-  for (auto &face : result->geometry->faces) {
-    int common = -2;
-    bool whole = true;
-    for (const auto &loop : face.loops) {
-      for (const auto &use : loop.edge_uses) {
-        for (const int64_t id : index->edge(use.edge_id)->vertex_ids) {
-          const int value = group(id);
-          if (common == -2) {
-            common = value;
-          }
-          whole &= common == value;
-        }
-      }
-    }
-    if (!whole || common < 0) {
-      continue;
-    }
-    auto *surface = new_surfaces.lookup(face.surface_id);
-    const auto *original = old_surfaces.lookup(index->face(face.id)->surface_id);
-    auto crop = restrict_surface(*original,
-                                 {surface->knots_u[surface->order_u - 1],
-                                  surface->knots_v[surface->order_v - 1]},
-                                 {surface->knots_u[surface->points_u],
-                                  surface->knots_v[surface->points_v]},
-                                 max_error,
-                                 r_error);
-    if (!crop || crop->surface->points_num != surface->points_num) {
-      return std::nullopt;
-    }
-    result->position_error_bound = std::max(result->position_error_bound,
-                                           crop->geometry_error_bound);
-    for (int i = 0; i < surface->points_num; i++) {
-      std::copy_n(crop->surface->points[i].position, 3, surface->points[i].position);
-      if (!transform_position(surface->points[i].position,
-                              matrices[common], result->position_error_bound))
-      {
-        return std::nullopt;
-      }
-    }
   }
   /* Isolated topology vertices have no curve coefficient to carry their movement. */
   Set<int64_t> incident;
@@ -1521,8 +2478,15 @@ static std::optional<GeometryTransformResult> transform_curved_endpoints(
       return std::nullopt;
     }
   }
-  if (result->position_error_bound > max_error ||
-      !evaluate_boundaries(*result->geometry, {}, r_error) ||
+  const auto boundary = evaluate_boundaries(*result->geometry, {}, r_error);
+  if (!boundary || !account_boundary_errors(source,
+                                            *boundary,
+                                            index,
+                                            result->tolerance_scale_bound,
+                                            max_error,
+                                            *result,
+                                            r_error) ||
+      result->position_error_bound > max_error ||
       !geometry_validate_structure(*result->geometry, r_error))
   {
     return std::nullopt;
@@ -1646,7 +2610,14 @@ std::optional<GeometryTransformResult> transform_vertices(const NurbsGeometry &s
         !linear_curve(*curves.lookup(edge.curve_id),
                       edge.parameter_range[0], edge.parameter_range[1]))
     {
-      return transform_curved_endpoints(source, assignments, matrices, max_position_error, r_error);
+      return transform_curved_endpoints(
+          source,
+          *index,
+          assignments,
+          matrices,
+          max_position_error,
+          result.tolerance_scale_bound,
+          r_error);
     }
   }
   Vector<BilinearFaceDeformation> deformations;

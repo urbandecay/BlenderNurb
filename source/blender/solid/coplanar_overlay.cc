@@ -195,6 +195,138 @@ bool projected_line_endpoint(const Surface &plane,
          at_vertex(q, *end == b.vertices[0] ? b.start : b.end, p.u);
 }
 
+/** A saved cut can have two independently clamped spline segments.
+ * Prove their projected interiors disjoint without converting either to a
+ * rounded origin/direction pair. Only an already identified vertex qualifies. */
+template<typename Visit>
+static bool separated_clamped_trims(const Surface &plane,
+                                   const Edge &a,
+                                   const Curve &p,
+                                   const Edge &b,
+                                   const Curve &q,
+                                   const IdIndex<Vertex> &vertices,
+                                   const double tolerance,
+                                   const Visit &visit)
+{
+  const auto projection = detail::planar_projection(plane);
+  if (!projection) {
+    return false;
+  }
+  for (const int i : {0, 1}) {
+    for (const int j : {0, 1}) {
+      if (a.vertices[i] != b.vertices[j]) {
+        continue;
+      }
+      const Vec3 position = vertices.at(a.vertices[i])->position;
+      const auto segment = [&](const Edge &edge, const Curve &curve, int end)
+          -> std::optional<std::array<Vec3, 2>> {
+        if (curve.kind == CurveKind::Line) {
+          const double t = end ? edge.end : edge.start, other = end ? edge.start : edge.end;
+          const Vec3 far = evaluate(curve, other);
+          for (int axis = 0; axis < 3; ++axis) {
+            if (detail::exact::product_sum_sign(
+                    {{curve.origin[axis]}, {curve.u[axis], t}, {-position[axis]}}) != 0 ||
+                detail::exact::product_sum_sign(
+                    {{curve.origin[axis]}, {curve.u[axis], other}, {-far[axis]}}) != 0)
+            {
+              return {};
+            }
+          }
+          return std::array{position, far};
+        }
+        if (!curve.spline) {
+          return {};
+        }
+        const auto &spline = *curve.spline;
+        const double t = end ? edge.end : edge.start;
+        const bool first = t == spline.knots.front() && t == spline.knots[spline.degree];
+        if (!first && !(t == spline.knots.back() && t == spline.knots[spline.poles.size()])) {
+          return {};
+        }
+        const size_t k = first ? 0 : spline.poles.size() - 1;
+        const Vec3 pole = spline.poles[k];
+        const double roundoff = 64 * std::numeric_limits<double>::epsilon() *
+                                std::max({1., length(pole), length(position)});
+        if (!(length(pole - position) <= std::min(roundoff, tolerance / 16))) {
+          return {};
+        }
+        /* A positive-weight spline stays strictly to one side of its
+         * clamped tip if every other pole is strictly on that side. */
+        Vec3 side = first ? spline.poles.back() : spline.poles.front();
+        visit(spline.poles.size());
+        for (size_t n = 0; n < spline.poles.size(); ++n) {
+          if (!(spline.weights[n] > 0)) {
+            return {};
+          }
+          if (n != k) {
+            for (int axis = 0; axis < 3; ++axis) {
+              const double value = spline.poles[n][axis];
+              if (!((value < pole[axis] && side[axis] < pole[axis]) ||
+                    (value > pole[axis] && side[axis] > pole[axis])))
+              {
+                side[axis] = pole[axis];
+              }
+            }
+          }
+        }
+        return std::array{pole, side};
+      };
+      const auto u = segment(a, p, i), v = segment(b, q, j);
+      if (!u || !v) {
+        return false;
+      }
+      const auto [x, y] = *projection;
+      for (const int axis : {x, y}) {
+        const double start = (*u)[0][axis], stop = (*v)[0][axis];
+        const double left = (*u)[1][axis], right = (*v)[1][axis];
+        if ((left < start && start <= stop && stop < right) ||
+            (left > start && start >= stop && stop > right))
+        {
+          return true;
+        }
+      }
+      /* One rim may be a fitted straight segment. A strict half-space for
+       * the other rim leaves only its tip on that segment. Require a unique
+       * point there, within one representable step of the shared endpoint. */
+      const auto endpoint_only = [&](const Curve &straight,
+                                     const std::array<Vec3, 2> &line,
+                                     const std::array<Vec3, 2> &other) {
+        if (!straight.spline) {
+          return false;
+        }
+        for (const int axis : {x, y}) {
+          const int along = axis == x ? y : x;
+          if (other[0][axis] != line[0][axis] || other[1][axis] == other[0][axis] ||
+              (line[0] != other[0] &&
+               std::nextafter(line[0][along], other[0][along]) != other[0][along]))
+          {
+            continue;
+          }
+          const auto &poles = straight.spline->poles;
+          visit(poles.size());
+          const bool increasing = poles.front()[along] < poles.back()[along];
+          bool ordered = true;
+          for (size_t n = 0; n < poles.size(); ++n) {
+            if (poles[n][axis] != line[0][axis] ||
+                (n && (increasing ? poles[n - 1][along] >= poles[n][along] :
+                                  poles[n - 1][along] <= poles[n][along])))
+            {
+              ordered = false;
+              break;
+            }
+          }
+          if (ordered) {
+            return true;
+          }
+        }
+        return false;
+      };
+      return endpoint_only(p, *u, *v) || endpoint_only(q, *v, *u);
+    }
+  }
+  return false;
+}
+
 CoplanarBorders discover_coplanar_borders(const Model &source,Id first,Id second,
     const PlanarCutCrossingOptions &policy,size_t max_edges)
 {
@@ -434,6 +566,12 @@ CoplanarBorders discover_coplanar_borders(const Model &source,Id first,Id second
         }
         return ends;
       };
+      if (separated_clamped_trims(*planes[0], *edges.at(aid), *curves.at(edges.at(aid)->curve),
+                                 *edges.at(bid), *curves.at(edges.at(bid)->curve), vertices,
+                                 policy.distance_tolerance, visit))
+      {
+        continue;
+      }
       const auto a_ends = linear_ends(aid), b_ends = linear_ends(bid);
       if (a_ends && b_ends) {
         bool resolved = false;
@@ -501,7 +639,11 @@ CoplanarBorders discover_coplanar_borders(const Model &source,Id first,Id second
     query.cuts.clear();
     for (Id id : {aid,bid}) {
       IntersectionCut cut{Id(query.cuts.size()+1),id,{}};
-      for (size_t i = 0; i < 2; ++i) cut.uses.push_back({ids[i],{id,false,maps.at(id)[i],policy.distance_tolerance}});
+      for (size_t i = 0; i < 2; ++i) {
+        const bool source_boundary = id == (i == 0 ? aid : bid);
+        cut.uses.push_back(
+            {ids[i], {id, false, maps.at(id)[i], policy.distance_tolerance}, source_boundary});
+      }
       query.cuts.push_back(std::move(cut));
     }
     if (result.junction_visits == policy.max_junction_visits) throw std::runtime_error("Coplanar crossing work exhausted");

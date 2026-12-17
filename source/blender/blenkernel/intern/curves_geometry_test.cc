@@ -586,6 +586,75 @@ TEST_F(CurvesGeometryTest, NURBSEvaluateZeroOrderClampedDeg3)
 /** \name NURBS: Basis Cache Calculation
  * \{ */
 
+TEST_F(CurvesGeometryTest, NURBSWeightedInterpolationWrapAndCancellation)
+{
+  /* The last span wraps to the start of a cyclic spline. Compare the accumulated
+   * float results with an explicit control point walk, including zero total weight. */
+  constexpr int points = 9;
+  constexpr int resolution = 7;
+  std::array<float3, points> values;
+  for (int i = 0; i < points; ++i) {
+    values[i] = float3(i * 0.1f, (i - 3) * 2.3f, (i % 2) * 0.5f);
+  }
+  const std::array<float, points> weights{1, -2, 0, 0, 0, 0, 1, 4, 0.2f};
+  for (const int order : {2, 3, 4, 5, 6}) {
+    for (const bool cyclic : {false, true}) {
+      const KnotsMode mode = cyclic ? NURBS_KNOT_MODE_NORMAL : NURBS_KNOT_MODE_ENDPOINT;
+      Vector<float> knots(curves::nurbs::knots_num(points, order, cyclic));
+      curves::nurbs::calculate_knots(points, mode, order, cyclic, knots);
+      const int count = curves::nurbs::calculate_evaluated_num(
+          points, order, cyclic, resolution, mode, knots);
+      curves::nurbs::BasisCache basis;
+      curves::nurbs::calculate_basis_cache(
+          points, count, order, resolution, cyclic, mode, knots, basis);
+      for (const bool rational : {false, true}) {
+        Array<float3> evaluated(count);
+        curves::nurbs::interpolate_to_evaluated(basis,
+                                                order,
+                                                rational ? Span<float>(weights) : Span<float>(),
+                                                Span<float3>(values),
+                                                evaluated.as_mutable_span());
+        for (const int i : IndexRange(count)) {
+          float3 expected(0.0f);
+          float total = 0;
+          for (int j = 0; j < order; ++j) {
+            const int index = (basis.start_indices[i] + j) % points;
+            const float w = basis.weights[i * order + j] * (rational ? weights[index] : 1.0f);
+            expected += values[index] * w;
+            total += w;
+          }
+          EXPECT_EQ(evaluated[i], total > 0 ? expected * (1.0f / total) : float3(0.0f));
+        }
+      }
+    }
+  }
+}
+
+TEST_F(CurvesGeometryTest, CubicBasisMatchesIndependentSpans)
+{
+  /* Identical knot inputs through the custom path force every span to be
+   * evaluated independently, including at the ends and exponent boundaries. */
+  for (const int points : {9, 67, 513, 4099}) {
+    for (const int resolution : {1, 3, 12, 17}) {
+      for (const bool cyclic : {false, true}) {
+        for (const KnotsMode mode : {NURBS_KNOT_MODE_NORMAL, NURBS_KNOT_MODE_ENDPOINT}) {
+          Vector<float> knots(curves::nurbs::knots_num(points, 4, cyclic));
+          curves::nurbs::calculate_knots(points, mode, 4, cyclic, knots);
+          const int count = curves::nurbs::calculate_evaluated_num(
+              points, 4, cyclic, resolution, mode, knots);
+          curves::nurbs::BasisCache generated, independent;
+          curves::nurbs::calculate_basis_cache(
+              points, count, 4, resolution, cyclic, mode, knots, generated);
+          curves::nurbs::calculate_basis_cache(
+              points, count, 4, resolution, cyclic, NURBS_KNOT_MODE_CUSTOM, knots, independent);
+          EXPECT_EQ_SPAN<int>(generated.start_indices, independent.start_indices);
+          EXPECT_EQ_SPAN<float>(generated.weights, independent.weights);
+        }
+      }
+    }
+  }
+}
+
 TEST_F(CurvesGeometryTest, BasisCacheBezierSegmentDeg2)
 {
   const int order = 3;

@@ -12,6 +12,7 @@
 #include "BKE_collection.hh"
 #include "BKE_idprop.hh"
 #include "BKE_nurbs_edit.hh"
+#include "BKE_scene.hh"
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
 
@@ -76,22 +77,7 @@ inline int budget_participant_count(const Depsgraph *graph, Scene *scene)
   if (serial != 0 && cached.serial == serial) {
     return cached.count;
   }
-  int participants = 0;
-  FOREACH_SCENE_OBJECT_BEGIN (scene, other) {
-    if (!other->data || !budget_flag(other->id, "tessellation_use_scene", true)) {
-      continue;
-    }
-    if (ELEM(other->type, OB_SURF, OB_CURVES_LEGACY)) {
-      const Curve &curve = *id_cast<const Curve *>(other->data);
-      if (curve.editnurb && curve.editnurb->nurbs_edit) {
-        const auto lease = curve.editnurb->nurbs_edit->read_snapshot();
-        participants += uses_triangle_budget(*other, &lease.geometry());
-        continue;
-      }
-    }
-    participants += uses_triangle_budget(*other);
-  }
-  FOREACH_SCENE_OBJECT_END;
+  const int participants = BKE_scene_geometry_budget_participants(scene);
   cached = {serial, participants};
   return participants;
 }

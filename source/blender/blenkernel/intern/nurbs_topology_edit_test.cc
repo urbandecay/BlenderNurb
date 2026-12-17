@@ -1330,6 +1330,11 @@ TEST_F(NurbsTopologyEditTest, BevelClampUsesFirstSourceCollisionAndReportsApplie
           }
           auto options = preview_options();
           options.boundary.evaluation_allowance = 0;
+          /* Match the 16-resolution edit viewport on the first open-corner drag. */
+          if (!closed && requested == 4.0) {
+            options.boundary.segments_per_span = 31;
+            options.interior_subdivisions = 31;
+          }
           ASSERT_TRUE(tessellate_surfaces(*result->geometry, options, &error)) << error;
           const auto index = TopologyIndex::build(*result->geometry, &error);
           ASSERT_TRUE(index) << error;
@@ -5148,7 +5153,7 @@ TEST_F(NurbsTopologyEditTest, SavedBevelSourcesRestoreExactlyAndMatchMeshWorkflo
     std::string error;
     const Vector<int64_t> edges(before->selection.edges.begin(), before->selection.edges.end());
     auto result = bevel_edges(
-        *before->geometry, edges, {.offset = 0.25, .segments = rounded ? 3 : 1}, &error);
+        *before->geometry, edges, {.offset = 0.25, .segments = rounded ? 3 : 0}, &error);
     ASSERT_TRUE(result) << error;
     auto expected = edit_snapshot_from_topology_result(
         std::move(*result), before->selection, before->selection.mode, &error);
@@ -5185,7 +5190,7 @@ TEST_F(NurbsTopologyEditTest, SavedBevelSourcesRestoreExactlyAndMatchMeshWorkflo
     std::string error;
     const Vector<int64_t> edges(before->selection.edges.begin(), before->selection.edges.end());
     auto result = bevel_edges(
-        *before->geometry, edges, {.offset = 0.25, .segments = rounded ? 3 : 1}, &error);
+        *before->geometry, edges, {.offset = 0.25, .segments = rounded ? 3 : 0}, &error);
     ASSERT_TRUE(result) << error;
     auto expected = edit_snapshot_from_topology_result(
         std::move(*result), before->selection, before->selection.mode, &error);
@@ -5381,7 +5386,7 @@ TEST_F(NurbsTopologyEditTest, SavedClampedBevelReplaysSourceAndSurvivesContinued
     BevelOffsetInfo info;
     auto result = bevel_edges(*before->geometry,
                               edges,
-                              {.offset = 100, .segments = std::strstr(name, "round") ? 3 : 1},
+                              {.offset = 100, .segments = std::strstr(name, "round") ? 3 : 0},
                               &error,
                               &info);
     ASSERT_TRUE(result) << error;

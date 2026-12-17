@@ -6,6 +6,9 @@
  * \ingroup edtransform
  */
 
+#include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <optional>
 
 #include "BLI_array.hh"
@@ -226,27 +229,34 @@ bool update_handle_types_for_transform(const eTfmMode mode,
   const IndexMask selected_right = IndexMask::from_difference(
       selection_per_attribute[2], selection_per_attribute[0], memory);
 
-  const IndexMask auto_left = handles_by_type(
-      bezier_points, curves.handle_types_left(), BEZIER_HANDLE_AUTO, memory);
-  const IndexMask auto_right = handles_by_type(
-      bezier_points, curves.handle_types_right(), BEZIER_HANDLE_AUTO, memory);
-
   bool changed = false;
 
   if (ELEM(mode, TFM_ROTATION, TFM_RESIZE) && selection_per_attribute[0].size() == 1 &&
       selected_left.is_empty() && selected_right.is_empty())
   {
     const int64_t selected_point = selection_per_attribute[0].first();
-    if (auto_left.contains(selected_point)) {
-      curves.handle_types_left_for_write()[selected_point] = BEZIER_HANDLE_ALIGN;
-      changed = true;
-    }
-    if (auto_right.contains(selected_point)) {
-      curves.handle_types_right_for_write()[selected_point] = BEZIER_HANDLE_ALIGN;
-      changed = true;
+    if (bezier_points.contains(selected_point)) {
+      const bool left_is_auto = curves.handle_types_left()[selected_point] == BEZIER_HANDLE_AUTO;
+      const bool right_is_auto = curves.handle_types_right()[selected_point] == BEZIER_HANDLE_AUTO;
+      if (left_is_auto) {
+        curves.handle_types_left_for_write()[selected_point] = BEZIER_HANDLE_ALIGN;
+        changed = true;
+      }
+      if (right_is_auto) {
+        curves.handle_types_right_for_write()[selected_point] = BEZIER_HANDLE_ALIGN;
+        changed = true;
+      }
     }
   }
   else {
+    /* The opposite side is also checked when only one handle is selected, so it is sufficient to
+     * inspect the union of explicitly selected handles rather than every Bezier point. */
+    const IndexMask affected_handles = IndexMask::from_union(selected_left, selected_right, memory);
+    const IndexMask auto_left = handles_by_type(
+        affected_handles, curves.handle_types_left(), BEZIER_HANDLE_AUTO, memory);
+    const IndexMask auto_right = handles_by_type(
+        affected_handles, curves.handle_types_right(), BEZIER_HANDLE_AUTO, memory);
+
     changed |= update_auto_handle_types(
         curves, auto_left, auto_right, selected_left, selected_right, "handle_type_left", memory);
     changed |= update_auto_handle_types(
@@ -584,14 +594,19 @@ void curve_populate_trans_data_structs(const TransInfo &t,
   const float3x3 smtx_base = math::pseudo_invert(mtx_base);
 
   const OffsetIndices<int> points_by_curve = curves.points_by_curve();
-  Array<float3> mean_center_point_per_curve(curves.curves_num(), float3(0));
-  if (use_individual_origin) {
+  /* Only non-Bezier individual origins use a curve mean. Compute the point
+   * selection once; scanning every point for each curve is quadratic. */
+  const bool need_means = use_individual_origin && !curves.is_single_type(CURVE_TYPE_BEZIER);
+  Array<float3> mean_center_point_per_curve(need_means ? curves.curves_num() : 0, float3(0));
+  if (need_means) {
+    IndexMaskMemory memory;
+    const IndexMask selected_points = IndexMask::from_bools(point_selection, memory);
     affected_curves.foreach_index(
         [&](const int64_t curve_i) {
-          const IndexRange points = points_by_curve[curve_i];
-          IndexMaskMemory memory;
-          const IndexMask selection =
-              IndexMask::from_bools(point_selection, memory).slice_content(points);
+          if (curve_types[curve_i] == CURVE_TYPE_BEZIER) {
+            return;
+          }
+          const IndexMask selection = selected_points.slice_content(points_by_curve[curve_i]);
           if (selection.is_empty()) {
             /* For proportional editing around individual origins, unselected points will not use
              * the TransData center (instead the closest point found is used, see logic in
@@ -607,7 +622,18 @@ void curve_populate_trans_data_structs(const TransInfo &t,
         exec_mode::grain_size(512));
   }
 
-  const Array<int> point_to_curve_map = curves.point_to_curve_map();
+  int64_t transform_points_num = 0;
+  for (const IndexMask &selection : points_to_transform_per_attr) {
+    transform_points_num += selection.size();
+  }
+  const int lookup_steps = std::max(1, int(std::bit_width(uint32_t(curves.curves_num()))));
+  const bool use_point_to_curve_map = need_means &&
+                                      transform_points_num * lookup_steps >= curves.points_num();
+  std::optional<Array<int>> point_to_curve_map;
+  if (use_point_to_curve_map) {
+    point_to_curve_map.emplace(curves.point_to_curve_map());
+  }
+  const Span<int> curve_offsets = points_by_curve.data();
   for (const int selection_i : position_offsets_in_td.index_range()) {
     if (position_offsets_in_td[selection_i].is_empty()) {
       continue;
@@ -619,7 +645,16 @@ void curve_populate_trans_data_structs(const TransInfo &t,
 
     points_to_transform.foreach_index(
         [&](const int64_t domain_i, const int64_t transform_i) {
-          const int curve_i = point_to_curve_map[domain_i];
+          /* Sparse individual origins only need the owning curve of the selected
+           * points. All other pivots can skip the reverse lookup entirely. */
+          int curve_i = 0;
+          if (need_means) {
+            curve_i = use_point_to_curve_map ?
+                          (*point_to_curve_map)[domain_i] :
+                          int(std::upper_bound(
+                                  curve_offsets.begin(), curve_offsets.end(), int(domain_i)) -
+                              curve_offsets.begin() - 1);
+          }
 
           TransData &td = tc_data[transform_i];
           float3 *elem = &positions[transform_i];
@@ -627,7 +662,7 @@ void curve_populate_trans_data_structs(const TransInfo &t,
           float3 center;
           const bool use_local_center = hide_handles || use_individual_origin ||
                                         point_selection[domain_i];
-          const bool use_mean_center = use_individual_origin &&
+          const bool use_mean_center = need_means &&
                                        !(curve_types[curve_i] == CURVE_TYPE_BEZIER);
           if (use_mean_center) {
             center = mean_center_point_per_curve[curve_i];

@@ -491,7 +491,8 @@ int foreach_libblock_remap_callback(LibraryIDLinkCallbackData *cb_data)
 
 void update_curve_edit_mode_pointers(const Depsgraph * /*depsgraph*/,
                                      const ID *id_orig,
-                                     ID *id_cow)
+                                     ID *id_cow,
+                                     const bke::nurbs::ReadSnapshot *previous)
 {
   const Curve *curve_orig = id_cast<const Curve *>(id_orig);
   Curve *curve_cow = id_cast<Curve *>(id_cow);
@@ -499,7 +500,7 @@ void update_curve_edit_mode_pointers(const Depsgraph * /*depsgraph*/,
   curve_cow->editfont = curve_orig->editfont;
   /* Capture while original ownership is valid, including the edit-mode update fast path.
    * Native evaluation must read this lease, never the borrowed mutable edit pointers above. */
-  auto source = bke::nurbs::curve_eval_source_capture(*curve_orig);
+  auto source = bke::nurbs::curve_eval_source_capture(*curve_orig, previous);
   delete curve_cow->nurbs_eval_source;
   curve_cow->nurbs_eval_source = source.release();
 }
@@ -525,7 +526,8 @@ void update_mesh_edit_mode_pointers(const ID *id_orig, ID *id_cow)
 
 /* Edit data is stored and owned by original datablocks, copied ones
  * are simply referencing to them. */
-void update_edit_mode_pointers(const Depsgraph *depsgraph, const ID *id_orig, ID *id_cow)
+void update_edit_mode_pointers(const Depsgraph *depsgraph, const ID *id_orig, ID *id_cow,
+                               const bke::nurbs::ReadSnapshot *previous = nullptr)
 {
   const ID_Type type = GS(id_orig->name);
   switch (type) {
@@ -533,7 +535,7 @@ void update_edit_mode_pointers(const Depsgraph *depsgraph, const ID *id_orig, ID
       update_mesh_edit_mode_pointers(id_orig, id_cow);
       break;
     case ID_CU_LEGACY:
-      update_curve_edit_mode_pointers(depsgraph, id_orig, id_cow);
+      update_curve_edit_mode_pointers(depsgraph, id_orig, id_cow, previous);
       break;
     case ID_LT:
       update_lattice_edit_mode_pointers(depsgraph, id_orig, id_cow);
@@ -652,7 +654,8 @@ void update_animation_data_after_copy(const ID *id_orig, ID *id_cow)
 void update_id_after_copy(const Depsgraph *depsgraph,
                           const IDNode *id_node,
                           const ID *id_orig,
-                          ID *id_cow)
+                          ID *id_cow,
+                          const bke::nurbs::ReadSnapshot *previous)
 {
   const ID_Type type = GS(id_orig->name);
   update_animation_data_after_copy(id_orig, id_cow);
@@ -678,7 +681,7 @@ void update_id_after_copy(const Depsgraph *depsgraph,
     default:
       break;
   }
-  update_edit_mode_pointers(depsgraph, id_orig, id_cow);
+  update_edit_mode_pointers(depsgraph, id_orig, id_cow, previous);
   BKE_animsys_update_driver_array(id_cow);
 }
 
@@ -702,7 +705,8 @@ int foreach_libblock_validate_callback(LibraryIDLinkCallbackData *cb_data)
  * yet copied-on-eval.
  *
  * NOTE: Expects that evaluated datablock is empty. */
-ID *deg_expand_eval_copy_datablock(const Depsgraph *depsgraph, const IDNode *id_node)
+ID *deg_expand_eval_copy_datablock(const Depsgraph *depsgraph, const IDNode *id_node,
+                                   const bke::nurbs::ReadSnapshot *previous)
 {
   const ID *id_orig = id_node->id_orig;
   ID *id_cow = id_node->id_cow;
@@ -792,7 +796,7 @@ ID *deg_expand_eval_copy_datablock(const Depsgraph *depsgraph, const IDNode *id_
                               IDWALK_IGNORE_EMBEDDED_ID | IDWALK_IGNORE_MISSING_OWNER_ID);
   /* Correct or tweak some pointers which are not taken care by foreach
    * from above. */
-  update_id_after_copy(depsgraph, id_node, id_orig, id_cow);
+  update_id_after_copy(depsgraph, id_node, id_orig, id_cow, previous);
   id_cow->recalc = id_cow_recalc;
   return id_cow;
 }
@@ -832,10 +836,19 @@ ID *deg_update_eval_copy_datablock(const Depsgraph *depsgraph, const IDNode *id_
     }
   }
 
+  /* Only retain an immutable source across destruction. The old evaluated Curve and
+   * borrowed edit pointers may no longer exist when the copy is expanded. */
+  std::optional<bke::nurbs::ReadSnapshot> previous;
+  if (GS(id_orig->name) == ID_CU_LEGACY && check_datablock_expanded(id_cow)) {
+    const Curve *curve = id_cast<Curve *>(id_cow);
+    if (curve->nurbs_eval_source) {
+      previous = curve->nurbs_eval_source->snapshot;
+    }
+  }
   RuntimeBackup backup(depsgraph);
   backup.init_from_id(id_cow);
   deg_free_eval_copy_datablock(id_cow);
-  deg_expand_eval_copy_datablock(depsgraph, id_node);
+  deg_expand_eval_copy_datablock(depsgraph, id_node, previous ? &*previous : nullptr);
   backup.restore_to_id(id_cow);
   return id_cow;
 }

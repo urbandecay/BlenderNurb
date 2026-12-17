@@ -123,6 +123,36 @@ bool BKE_displist_surfindex_get(
   return true;
 }
 
+/* Use the scalar forward-difference recurrence in BKE_curve_forward_diff_bezier
+ * for all three coordinates together. Each segment owns its start sample and
+ * the next segment (or the explicit final control) owns its endpoint. */
+static void sample_bezier_segment(const BezTriple &a,
+                                  const BezTriple &b,
+                                  const int resolution,
+                                  float *dst)
+{
+  if (resolution <= 0) {
+    return;
+  }
+  const float3 p0(a.vec[1]), p1(a.vec[2]), p2(b.vec[0]), p3(b.vec[1]);
+  float f = float(resolution);
+  const float3 t1 = 3.0f * (p1 - p0) / f;
+  f *= f;
+  const float3 t2 = 3.0f * (p0 - 2.0f * p1 + p2) / f;
+  f *= resolution;
+  const float3 t3 = (p3 - p0 + 3.0f * (p1 - p2)) / f;
+  float3 p = p0;
+  float3 d1 = t1 + t2 + t3;
+  float3 d2 = 2.0f * t2 + 6.0f * t3;
+  const float3 d3 = 6.0f * t3;
+  for (int i = 0; i < resolution; i++) {
+    copy_v3_v3(dst + i * 3, p);
+    p += d1;
+    d1 += d2;
+    d2 += d3;
+  }
+}
+
 #ifdef __INTEL_COMPILER
 /* ICC with the optimization -02 causes crashes. */
 #  pragma intel optimization_level 1
@@ -180,8 +210,7 @@ static void curve_to_displist(const Curve *cu,
       const bool use_cyclic_sample = is_cyclic && (samples_len != 2);
 
       DispList *dl = MEM_new_zeroed<DispList>(__func__);
-      /* Add one to the length because of #BKE_curve_forward_diff_bezier. */
-      dl->verts = MEM_new_array_uninitialized<float>(3 * size_t(samples_len + 1), __func__);
+      dl->verts = MEM_new_array_uninitialized<float>(3 * size_t(samples_len), __func__);
       BLI_addtail(r_dispbase, dl);
       dl->parts = 1;
       dl->nr = samples_len;
@@ -200,15 +229,7 @@ static void curve_to_displist(const Curve *cu,
           data += 3;
         }
         else {
-          for (int j = 0; j < 3; j++) {
-            BKE_curve_forward_diff_bezier(prevbezt->vec[1][j],
-                                          prevbezt->vec[2][j],
-                                          bezt->vec[0][j],
-                                          bezt->vec[1][j],
-                                          data + j,
-                                          resolution,
-                                          sizeof(float[3]));
-          }
+          sample_bezier_segment(*prevbezt, *bezt, resolution, data);
           data += 3 * resolution;
         }
       }
@@ -217,15 +238,7 @@ static void curve_to_displist(const Curve *cu,
           copy_v3_v3(data, bezt_last->vec[1]);
         }
         else {
-          for (int j = 0; j < 3; j++) {
-            BKE_curve_forward_diff_bezier(bezt_last->vec[1][j],
-                                          bezt_last->vec[2][j],
-                                          bezt_first->vec[0][j],
-                                          bezt_first->vec[1][j],
-                                          data + j,
-                                          resolution,
-                                          sizeof(float[3]));
-          }
+          sample_bezier_segment(*bezt_last, *bezt_first, resolution, data);
         }
       }
       else {
@@ -1536,16 +1549,21 @@ static bke::GeometrySet evaluate_curve_type_object(Depsgraph *depsgraph,
       }
     }
   }
-  BKE_curve_bevelList_make(ob, deformed_nurbs, for_render && !budget.triangles && !budget.detail_percent);
-
-  if ((cu->flag & CU_PATH) ||
-      DEG_get_eval_flags_for_id(depsgraph, &ob->id) & DAG_EVAL_NEED_CURVE_PATH)
-  {
-    BKE_anim_path_calc_data(ob);
-  }
-
-  /* If curve has no bevel will return nothing */
+  const bool need_path = (cu->flag & CU_PATH) ||
+                         (DEG_get_eval_flags_for_id(depsgraph, &ob->id) & DAG_EVAL_NEED_CURVE_PATH);
   ListBaseT<DispList> dlbev = BKE_curve_bevel_make(cu);
+  /* A plain wire is evaluated directly from deformed_nurbs below. Its bevel
+   * frames only serve the optional normal overlay. Keep path consumers,
+   * width, actual bevels and render evaluation on the eager path. */
+  if (need_path || !dlbev.is_empty() || cu->offset != 1.0f || for_render ||
+      ob->type != OB_CURVES_LEGACY)
+  {
+    BKE_curve_bevelList_make(
+        ob, deformed_nurbs, for_render && !budget.triangles && !budget.detail_percent);
+    if (need_path) {
+      BKE_anim_path_calc_data(ob);
+    }
+  }
 
   /* no bevel or extrude, and no width correction? */
   if (dlbev.is_empty() && cu->offset == 1.0f) {
@@ -1821,10 +1839,55 @@ static bke::GeometrySet evaluate_native_nurbs_object(Object &object,
     evaluation->options.interior_subdivisions = budget.adaptive && linear ? std::min(2, density) :
                                                                           density;
   }
-  evaluation->result = bke::nurbs::evaluate_mesh(*curve.nurbs_eval_source->snapshot,
-                                                 evaluation->options,
-                                                 &evaluation->error,
-                                                 prepared ? prepared.get() : previous);
+  const auto &snapshot = *curve.nurbs_eval_source->snapshot;
+  const auto complete = [&](const bke::nurbs::ObjectEvaluation *frame) {
+    return frame && frame->options == evaluation->options && frame->result &&
+           frame->result->mesh && !frame->interactive_preview &&
+           !frame->result->is_transform_preview;
+  };
+  const auto matches = [&](const bke::nurbs::ObjectEvaluation *frame) {
+    return complete(frame) &&
+           (&snapshot.geometry() == &frame->result->source.geometry() ||
+            bke::nurbs::geometry_display_inputs_equal(snapshot.geometry(),
+                                                     frame->result->source.geometry()));
+  };
+  const bool edit_display = !for_render && object.mode == OB_MODE_EDIT && !interactive;
+  const bool same_display = !for_render && !interactive && matches(previous);
+  const auto *cached = prepared ? prepared.get() : previous;
+  bool restored = false;
+  if (edit_display && !prepared && !same_display && previous &&
+      matches(previous->alternate.get()))
+  {
+    cached = previous->alternate.get();
+    restored = true;
+  }
+  const bool share = !prepared && (same_display || restored);
+  evaluation->result = bke::nurbs::evaluate_mesh(
+      share ? cached->result->source : snapshot, evaluation->options, &evaluation->error, cached);
+  if (share && evaluation->result) {
+    /* Reuse only the display. Picking and editing must retain this revision's
+     * source lease, including the selection restored by the undo system. */
+    evaluation->result->source = snapshot;
+  }
+  if (edit_display && evaluation->result && !evaluation->result->is_transform_preview &&
+      complete(previous))
+  {
+    if (same_display) {
+      evaluation->alternate = previous->alternate;
+    }
+    else if (previous->result->mesh->faces_num <= 500000 &&
+             previous->result->mesh->verts_num <= 500000 &&
+             previous->result->mesh->edges_num <= 1000000)
+    {
+      /* Keep just one independent material-free view of the displaced frame.
+       * A direct pointer to previous would pin the whole editing history. */
+      auto alternate = std::make_shared<bke::nurbs::ObjectEvaluation>();
+      alternate->options = previous->options;
+      alternate->result = bke::nurbs::evaluate_mesh(
+          previous->result->source, previous->options, nullptr, previous);
+      evaluation->alternate = std::move(alternate);
+    }
+  }
   if (!evaluation->result && evaluation->options != defaults) {
     evaluation->options = defaults;
     evaluation->error.clear();
@@ -1840,7 +1903,7 @@ static bke::GeometrySet evaluate_native_nurbs_object(Object &object,
   }
   /* Keep a material-free display for the next edit evaluation. Mesh evaluation copies
    * share attribute storage until a writer requests a mutable span. */
-  const bool retain_display = !for_render && object.mode == OB_MODE_EDIT &&
+  const bool retain_display = !for_render && ELEM(object.mode, OB_MODE_EDIT, OB_MODE_OBJECT) &&
                               !evaluation->result->is_transform_preview;
   Mesh *mesh = retain_display ? BKE_mesh_copy_for_eval(*evaluation->result->mesh) :
                                 evaluation->result->mesh.release();

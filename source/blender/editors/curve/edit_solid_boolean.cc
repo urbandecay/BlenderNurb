@@ -2332,6 +2332,26 @@ static wmOperatorStatus solid_boolean_exec(bContext *C, wmOperator *op)
     return run_native("native_general");
   }
 
+  /* A mesh solver cannot reconstruct arbitrary curved supports. Reject before
+   * creating display meshes, keeping the requested solver and source intact. */
+  FaceSet curved_surfaces;
+  for (const solid::Surface &surface : model.surfaces) {
+    if (surface.kind != solid::SurfaceKind::Plane) {
+      curved_surfaces.insert(surface.id);
+    }
+  }
+  if (!curved_surfaces.empty()) {
+    for (const solid::Face &face : model.faces) {
+      if (consumed_faces.contains(face.id) && curved_surfaces.contains(face.surface)) {
+        BKE_report(op->reports,
+                   RPT_ERROR,
+                   "This mesh solver cannot preserve these curved faces. "
+                   "Choose the Solid solver. Source geometry was kept");
+        return OPERATOR_CANCELLED;
+      }
+    }
+  }
+
   const solid::DisplayMesh *display = source.display_samples.get();
   std::optional<solid::DisplayMesh> generated;
   if (!display) {
@@ -2362,29 +2382,7 @@ static wmOperatorStatus solid_boolean_exec(bContext *C, wmOperator *op)
   const bool merge_results = RNA_boolean_get(op->ptr, "merge_results");
   const bool dissolve = RNA_boolean_get(op->ptr, "limited_dissolve");
   const bool dissolve_per_iteration = RNA_boolean_get(op->ptr, "dissolve_per_iteration");
-  FaceSet curved_surfaces;
-  for (const solid::Surface &surface : model.surfaces) {
-    if (surface.kind != solid::SurfaceKind::Plane) {
-      curved_surfaces.insert(surface.id);
-    }
-  }
-  const bool has_curved_input = std::any_of(
-      selected_components.begin(), selected_components.end(), [&](const int component_index) {
-        return std::any_of(components[component_index].faces.begin(),
-                           components[component_index].faces.end(),
-                           [&](const Id face_id) {
-                             const solid::Face *face = solid::face(model, face_id);
-                             return face && curved_surfaces.contains(face->surface);
-                           });
-      });
-  if (has_curved_input) {
-    BKE_report(op->reports,
-               RPT_ERROR,
-               "This curved Boolean combination is not supported analytically yet; source "
-               "geometry was kept");
-    return OPERATOR_CANCELLED;
-  }
-  const bool use_limited_dissolve = dissolve && !has_curved_input;
+  const bool use_limited_dissolve = dissolve;
   const bool cutter_is_consumed = (mode == 1 && swap_subtract) ||
                                   (mode == 2 && !intersect_with_cutter);
   const OwnedMesh &cutter = body_meshes[cutter_component];
@@ -2595,15 +2593,7 @@ static wmOperatorStatus solid_boolean_exec(bContext *C, wmOperator *op)
     BKE_report(op->reports, RPT_ERROR, error.c_str());
     return OPERATOR_CANCELLED;
   }
-  if (dissolve && has_curved_input) {
-    BKE_report(op->reports,
-               RPT_WARNING,
-               "Limited Dissolve was skipped because curved inputs are tessellated");
-  }
-  BKE_report(op->reports,
-             RPT_INFO,
-             has_curved_input ? "Solid Boolean complete; curved inputs were tessellated" :
-                                "Solid Boolean complete");
+  BKE_report(op->reports, RPT_INFO, "Solid Boolean complete");
   return OPERATOR_FINISHED;
 }
 

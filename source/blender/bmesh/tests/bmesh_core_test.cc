@@ -49,4 +49,42 @@ TEST_F(BMeshCoreTest, BMVertCreate)
   BM_mesh_free(bm);
 }
 
+TEST_F(BMeshCoreTest, RemapConnectedDomains)
+{
+  BMeshCreateParams params{};
+  BMesh *bm = BM_mesh_create(&bm_mesh_allocsize_default, &params);
+  BMVert *verts[4];
+  const float coords[4][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}};
+  for (int i = 0; i < 4; ++i) {
+    verts[i] = BM_vert_create(bm, coords[i], nullptr, BM_CREATE_NOP);
+    BM_elem_index_set(verts[i], i + 10);
+  }
+  BMFace *first = BM_face_create_verts(bm, verts, 3, nullptr, BM_CREATE_NOP, true);
+  BMVert *other[3] = {verts[2], verts[1], verts[3]};
+  BM_face_create_verts(bm, other, 3, nullptr, BM_CREATE_NOP, true);
+  BM_mesh_active_face_set(bm, first);
+  BMEdge *shared = BM_edge_exists(verts[1], verts[2]);
+  BM_edge_select_set(bm, shared, true);
+  BM_select_history_store(bm, shared);
+  const uint v_map[] = {2, 0, 3, 1}, e_map[] = {4, 3, 1, 0, 2}, f_map[] = {1, 0};
+  BM_mesh_elem_index_ensure(bm, BM_EDGE);
+  const int target = e_map[BM_elem_index_get(shared)];
+  BM_mesh_remap(bm, v_map, e_map, f_map);
+  BM_mesh_elem_table_ensure(bm, BM_VERT | BM_EDGE | BM_FACE);
+  EXPECT_EQ(bm->act_face, BM_face_at_index(bm, 1));
+  BMEdge *remapped = BM_edge_at_index(bm, target);
+  EXPECT_TRUE(BM_edge_is_manifold(remapped));
+  EXPECT_EQ(remapped, BM_edge_exists(BM_vert_at_index(bm, 0), BM_vert_at_index(bm, 3)));
+  EXPECT_EQ(static_cast<BMEditSelection *>(bm->selected.last)->ele, reinterpret_cast<BMElem *>(remapped));
+  BMLoop *loop = BM_FACE_FIRST_LOOP(bm->act_face);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_EQ(loop->v, BM_vert_at_index(bm, v_map[i]));
+    EXPECT_EQ(BM_elem_index_get(loop->v), i + 10);
+    EXPECT_EQ(loop->f, bm->act_face);
+    EXPECT_TRUE(BM_edge_in_face(loop->e, loop->f));
+    loop = loop->next;
+  }
+  BM_mesh_free(bm);
+}
+
 }  // namespace blender

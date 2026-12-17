@@ -328,8 +328,12 @@ std::optional<RationalBSplineCurve> recover_authored_trim(const Coedge &inherite
     std::reverse(result_trim.poles.begin(), result_trim.poles.end());
     std::reverse(result_trim.weights.begin(), result_trim.weights.end());
   }
-  for (double &knot : result_trim.knots) {
-    knot = std::lerp(rim.start, rim.end, (knot - lo) / (hi - lo));
+  // Preserve an unchanged chart exactly. A redundant normalize/denormalize
+  // can split one knot into neighboring doubles on the 3D and UV curves.
+  if (lo != rim.start || hi != rim.end) {
+    for (double &knot : result_trim.knots) {
+      knot = std::lerp(rim.start, rim.end, (knot - lo) / (hi - lo));
+    }
   }
   return result_trim;
 }

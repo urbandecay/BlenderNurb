@@ -101,6 +101,7 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
     int a;
     int count = 0, countsel = 0;
     int count_pt = 0, countsel_pt = 0;
+    int handle_data_len = 0;
 
     /* Avoid editing locked shapes. */
     if (t->mode != TFM_DUMMY && object::shape_key_report_if_locked(tc->obedit, t->reports)) {
@@ -115,6 +116,9 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
         for (a = 0, bezt = nu.bezt; a < nu.pntsu; a++, bezt++) {
           if (bezt->hide == 0) {
             const int bezt_tx = bezt_select_to_transform_triple_flag(bezt, handle_mode);
+            if (is_prop_edit || bezt_tx != 0) {
+              handle_data_len++;
+            }
             if (bezt_tx & (SEL_F1 | SEL_F2 | SEL_F3)) {
               if (bezt_tx & SEL_F1) {
                 countsel++;
@@ -168,6 +172,12 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
       data_len_pt = countsel_pt;
     }
     tc->data = MEM_new_array_zeroed<TransData>(tc->data_len, "TransObData(Curve EditMode)");
+    if (handle_data_len > 0) {
+      BLI_assert(tc->custom.type.data == nullptr);
+      tc->custom.type.data = MEM_new_array_uninitialized<TransDataCurveHandleFlags>(
+          handle_data_len, "TransDataCurveHandleFlags");
+      tc->custom.type.use_free = true;
+    }
 
     t->data_len_all += tc->data_len;
     data_len_all_pt += data_len_pt;
@@ -193,7 +203,10 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
     copy_m3_m4(mtx, tc->obedit->object_to_world().ptr());
     pseudoinverse_m3_m3(smtx, mtx, PSEUDOINVERSE_EPSILON);
 
+    bool has_unselected = false;
     TransData *td = tc->data;
+    TransDataCurveHandleFlags *handle_data = static_cast<TransDataCurveHandleFlags *>(
+        tc->custom.type.data);
     ListBaseT<Nurb> *nurbs = BKE_curve_editNurbs_get(cu);
     for (Nurb &nu : *nurbs) {
       TransData *head, *tail;
@@ -232,6 +245,7 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
                 }
                 else {
                   td->flag = 0;
+                  has_unselected = true;
                 }
               }
               else {
@@ -240,11 +254,12 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
                 }
                 else {
                   td->flag = 0;
+                  has_unselected = true;
                 }
               }
               td->val = nullptr;
 
-              hdata = initTransDataCurveHandles(td, bezt);
+              hdata = initTransDataCurveHandles(td, bezt, handle_data++);
 
               copy_m3_m3(td->smtx, smtx);
               copy_m3_m3(td->mtx, mtx);
@@ -266,6 +281,7 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
               }
               else {
                 td->flag = 0;
+                has_unselected = true;
               }
 
               /* TODO: make points scale. */
@@ -291,7 +307,7 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
                 /* If the middle is selected but the sides aren't, this is needed. */
                 if (hdata == nullptr) {
                   /* If the handle was not saved by the previous handle. */
-                  hdata = initTransDataCurveHandles(td, bezt);
+                  hdata = initTransDataCurveHandles(td, bezt, handle_data++);
                 }
               }
 
@@ -312,6 +328,7 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
                 }
                 else {
                   td->flag = 0;
+                  has_unselected = true;
                 }
               }
               else {
@@ -320,13 +337,14 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
                 }
                 else {
                   td->flag = 0;
+                  has_unselected = true;
                 }
               }
               td->val = nullptr;
 
               if (hdata == nullptr) {
                 /* If the handle was not saved by the previous handle. */
-                hdata = initTransDataCurveHandles(td, bezt);
+                hdata = initTransDataCurveHandles(td, bezt, handle_data++);
               }
 
               copy_m3_m3(td->smtx, smtx);
@@ -356,6 +374,7 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
               }
               else {
                 td->flag = 0;
+                has_unselected = true;
               }
 
               if (ELEM(t->mode, TFM_CURVE_SHRINKFATTEN, TFM_RESIZE)) {
@@ -409,6 +428,17 @@ static void createTransCurveVerts(bContext * /*C*/, TransInfo *t)
          * do this after the data is copied to the #TransData. */
         BKE_nurb_handles_test(&nu, handle_mode, use_around_origins_for_handles_test);
       }
+    }
+    /* A selected knot may bring along unselected handles. Only then do we
+     * need a separate selected-first order outside proportional editing. */
+    if (!is_prop_edit && has_unselected) {
+      sort_trans_data_selected_first_container(tc);
+    }
+    if (handle_data != nullptr) {
+      BLI_assert(size_t(handle_data - static_cast<TransDataCurveHandleFlags *>(
+                                          tc->custom.type.data)) *
+                     sizeof(TransDataCurveHandleFlags) ==
+                 MEM_allocN_len(tc->custom.type.data));
     }
   }
 #undef SEL_F1

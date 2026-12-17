@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace blender::solid {
 namespace {
@@ -31,18 +33,46 @@ struct Writer {
   {
     if (data.size() > max_bytes - 8)
       throw std::runtime_error("Analytic source byte budget exceeded");
-    for (int i = 0; i < 8; i++)
-      data.push_back(uint8_t(value >> (i * 8)));
+    const size_t offset = data.size();
+    data.resize(offset + sizeof(value));
+    if constexpr (std::endian::native == std::endian::little) {
+      std::memcpy(data.data() + offset, &value, sizeof(value));
+    }
+    else {
+      for (int i = 0; i < 8; ++i) {
+        data[offset + i] = uint8_t(value >> (i * 8));
+      }
+    }
   }
   void scalar(double value)
   {
     integer(std::bit_cast<uint64_t>(value));
   }
-  void point(Vec3 v)
+  template<typename T> void packed(const T *values, size_t count)
   {
-    scalar(v.x);
-    scalar(v.y);
-    scalar(v.z);
+    static_assert(std::is_trivially_copyable_v<T>);
+    static_assert(std::is_same_v<T, double> || std::is_same_v<T, Vec3>);
+    static_assert(sizeof(Vec3) == 3 * sizeof(double));
+    if (count == 0) {
+      return;
+    }
+    if (count > (max_bytes - data.size()) / sizeof(T)) {
+      throw std::runtime_error("Analytic source byte budget exceeded");
+    }
+    const size_t offset = data.size();
+    data.resize(offset + count * sizeof(T));
+    std::memcpy(data.data() + offset, values, count * sizeof(T));
+  }
+  void point(const Vec3 &v)
+  {
+    if constexpr (std::endian::native == std::endian::little) {
+      packed(&v, 1);
+    }
+    else {
+      scalar(v.x);
+      scalar(v.y);
+      scalar(v.z);
+    }
   }
   template<typename T, typename Fn> void sequence(const std::vector<T> &items, Fn write)
   {
@@ -52,12 +82,28 @@ struct Writer {
     for (const auto &item : items)
       write(item);
   }
+  template<typename T> void coordinates(const std::vector<T> &items)
+  {
+    if constexpr (std::endian::native == std::endian::little) {
+      if (items.size() > max_records) {
+        throw std::runtime_error("Analytic source record budget exceeded");
+      }
+      integer(items.size());
+      packed(items.data(), items.size());
+    }
+    else if constexpr (std::is_same_v<T, Vec3>) {
+      sequence(items, [&](const Vec3 &p) { point(p); });
+    }
+    else {
+      sequence(items, [&](double value) { scalar(value); });
+    }
+  }
   void spline(const RationalBSplineCurve &s)
   {
     integer(uint64_t(s.degree));
-    sequence(s.knots, [&](double t) { scalar(t); });
-    sequence(s.poles, [&](Vec3 p) { point(p); });
-    sequence(s.weights, [&](double w) { scalar(w); });
+    coordinates(s.knots);
+    coordinates(s.poles);
+    coordinates(s.weights);
   }
   void spline(const RationalBSplineSurface &s)
   {
@@ -65,10 +111,10 @@ struct Writer {
     integer(s.v_degree);
     integer(s.u_count);
     integer(s.v_count);
-    sequence(s.u_knots, [&](double t) { scalar(t); });
-    sequence(s.v_knots, [&](double t) { scalar(t); });
-    sequence(s.poles, [&](Vec3 p) { point(p); });
-    sequence(s.weights, [&](double w) { scalar(w); });
+    coordinates(s.u_knots);
+    coordinates(s.v_knots);
+    coordinates(s.poles);
+    coordinates(s.weights);
   }
   void parameter_curve(const Curve &c)
   {
@@ -158,7 +204,11 @@ struct Reader {
 };
 }  // namespace
 
-std::vector<uint8_t> encode(const Model &m, const Selection &input_selection) try
+static std::vector<uint8_t> encode_impl(const Model &m,
+                                        const Selection &input_selection,
+                                        const bool include_frame,
+                                        const bool history_key = false,
+                                        const size_t expected_bytes = 0) try
 {
   detail::ScopedParameterCurveProofs proofs;
   if (!validate_source(m))
@@ -169,7 +219,7 @@ std::vector<uint8_t> encode(const Model &m, const Selection &input_selection) tr
   });
   // Construction references are optional. Keep flat source layouts unchanged,
   // and omit stale/oversized records rather than changing stored geometry.
-  const auto frame = recover_affine_source(m);
+  const auto frame = include_frame ? recover_affine_source(m) : std::nullopt;
   const bool framed = frame && m.affine_source->original.size()+
       2*detail::encode_flat_source(m).size()+frame->transforms.size()*96+128 < max_bytes;
   bool general = framed || spline_surfaces;
@@ -183,6 +233,9 @@ std::vector<uint8_t> encode(const Model &m, const Selection &input_selection) tr
         general |= bool(use.parameter_curve);
   }
   Writer out;
+  if (history_key && expected_bytes <= detail::max_affine_source_bytes) {
+    out.data.reserve(expected_bytes);
+  }
   out.integer(magic);
   // Version 12 combines the full native source layout with a verified frame.
   // Keep earlier layouts for unframed data and frames over legacy geometry.
@@ -268,11 +321,38 @@ std::vector<uint8_t> encode(const Model &m, const Selection &input_selection) tr
       out.point(matrix.translation);
     }
   }
-  out.integer(checksum(out.data.data(), out.data.size()));
+  if (history_key) {
+    /* Only compare freshly generated, validated in-memory payloads byte for byte.
+     * A checksum of those same bytes cannot distinguish any additional cases.
+     * Keep the same size limit including the checksum on the stored record. */
+    if (out.data.size() > detail::max_affine_source_bytes - sizeof(uint64_t)) {
+      return {};
+    }
+  }
+  else {
+    out.integer(checksum(out.data.data(), out.data.size()));
+  }
   return std::move(out.data);
 }
 catch (const std::exception &) {
   return {};
+}
+
+std::vector<uint8_t> encode(const Model &m, const Selection &input_selection)
+{
+  return encode_impl(m, input_selection, true);
+}
+
+std::vector<uint8_t> detail::encode_flat_source(const Model &model)
+{
+  /* The frame is optional metadata. Omit it directly without copying the whole model
+   * or losing the identity of an already validated, immutable source. */
+  return encode_impl(model, {}, false);
+}
+
+std::vector<uint8_t> detail::affine_history_key(const Model &model, const size_t expected_bytes)
+{
+  return encode_impl(model, {}, false, true, expected_bytes);
 }
 
 static std::optional<EditResult> decode_impl(const uint8_t *data,

@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 Blender Authors
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "SOL_intersections.hh"
+#include "affine_source_internal.hh"
 #include "SOL_clip.hh"
 #include "spline_plane_face.hh"
 #include "spline_plane_internal.hh"
@@ -1928,6 +1929,35 @@ void check_certified_spline_copy_translation()
     const auto encoded = encode(moved->model, moved->selection);
     require(!encoded.empty() && encoded == encode(ordinary->model, ordinary->selection),
             "Transported spline proofs changed the stored shape");
+    auto committed_selection = selection;
+    const auto committed = current->transform_spline_components(committed_selection, motion, &error);
+    require(committed && encode(committed->model(), committed_selection) == encoded,
+            "Immutable affine commit changed the shape or selection");
+    const auto &frame = committed->model().affine_source;
+    require(frame && !frame->last_output.empty() &&
+                frame->last_output == detail::affine_history_key(committed->model()) &&
+                moved->model.affine_source &&
+                frame->last_output == moved->model.affine_source->last_output,
+            "Affine history key differed from a cold source check or the original editor path");
+    /* Compare both verification policies independently. The editor carries conservative
+     * error bounds through a transform. A cold validation recomputes them from scratch. */
+    const auto prior_commit = [&]() -> std::optional<ValidatedModel> {
+      detail::ScopedParameterCurveProofs proofs;
+      auto prior = transform_validated_spline_components(*current, selection, motion, &error);
+      if (!prior) {
+        return {};
+      }
+      return ValidatedModel::create(std::make_shared<const Model>(std::move(prior->model)), &error);
+    }();
+    require(prior_commit && !prior_commit->spline_trim_bounds().empty() &&
+                std::ranges::equal(prior_commit->spline_trim_bounds(),
+                                   committed->spline_trim_bounds()),
+            "Affine commit changed the editor's validated spline bounds");
+    const auto checked_again = ValidatedModel::create(committed->shared_model(), &error);
+    const auto cold = ValidatedModel::create(std::make_shared<const Model>(ordinary->model), &error);
+    require(checked_again && cold && !cold->spline_trim_bounds().empty() &&
+                std::ranges::equal(checked_again->spline_trim_bounds(), cold->spline_trim_bounds()),
+            "Affine commit changed independent validation of the spline bounds");
     current = ValidatedModel::decode(encoded.data(), encoded.size(), selection, &error);
     require(current && recover_affine_source(current->model()).has_value(),
             "Could not replay transformed spline source: " + error);

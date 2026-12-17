@@ -91,6 +91,7 @@ void check_extruded_duplicate()
 void check_preview_display(const Model &model)
 {
   std::shared_ptr<const SplineDisplayCache> cache;
+  BudgetDisplayCache budget, low_budget;
   const auto check_samples = [&](const Model &source, bool normals) {
     const auto checked = ValidatedModel::create(std::make_shared<const Model>(source));
     require(bool(checked), "Spline preview fixture is invalid");
@@ -106,6 +107,35 @@ void check_preview_display(const Model &model)
                 expected->corner_parameters == actual->corner_parameters &&
                 actual->has_analytic_normals == normals,
             "Spline preview differs from full tessellation");
+    const auto low = tessellate_detail(*checked, 25, normals);
+    const auto low_cached = tessellate_budget_preview(
+        *checked, 25, 0, true, normals, 0, low_budget);
+    require(low && low_cached && low->positions == low_cached->positions &&
+                low->polygons == low_cached->polygons && low->edges == low_cached->edges &&
+                low->vertex_source == low_cached->vertex_source &&
+                low->edge_source == low_cached->edge_source &&
+                low->face_source == low_cached->face_source &&
+                low->face_patch == low_cached->face_patch &&
+                low->corner_normals == low_cached->corner_normals &&
+                low->corner_parameters == low_cached->corner_parameters,
+            "Minimum-detail cached patches changed connectivity or appearance");
+    for (const bool adaptive : {false, true}) {
+      for (const int target : {97, 103, 819, 97}) {
+        const int reference = int(expected->polygons.size()) * 2;
+        const auto fresh = tessellate_budget(*checked, target, adaptive, normals, reference);
+        const auto cached = tessellate_budget_preview(
+            *checked, 0, target, adaptive, normals, reference, budget);
+        require(fresh && cached && fresh->positions == cached->positions &&
+                    fresh->vertex_source == cached->vertex_source &&
+                    fresh->edges == cached->edges && fresh->edge_source == cached->edge_source &&
+                    fresh->polygons == cached->polygons && fresh->face_patch == cached->face_patch &&
+                    fresh->face_source == cached->face_source &&
+                    fresh->corner_normals == cached->corner_normals &&
+                    fresh->corner_parameters == cached->corner_parameters &&
+                    cached->has_analytic_normals == normals,
+                "Reusing a budget pass changed the display or surface parameters");
+      }
+    }
   };
   check_samples(model, true);
 

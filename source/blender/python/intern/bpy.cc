@@ -23,6 +23,7 @@
 #include "BKE_appdir.hh"
 #include "BKE_blender_version.h"
 #include "BKE_bpath.hh"
+#include "BKE_scene.hh"
 #include "BKE_global.hh" /* XXX, G_MAIN only */
 
 #include "RNA_access.hh"
@@ -675,7 +676,19 @@ static PyObject *bpy_wm_capabilities(PyObject *self)
 #  endif
 #endif
 
+/* Keep the viewport membership handler in sync with native evaluation, including
+ * the first and last face of an unflushed edit. Avoid Python RNA per scene object. */
+static PyObject *bpy_geometry_budget_participants(PyObject * /*self*/, PyObject *arg)
+{
+  const PointerRNA *ptr = pyrna_struct_as_ptr(arg, RNA_Scene);
+  if (!ptr) {
+    return nullptr;
+  }
+  return PyLong_FromLong(BKE_scene_geometry_budget_participants(static_cast<Scene *>(ptr->data)));
+}
+
 static PyMethodDef bpy_methods[] = {
+    {"_geometry_budget_participants", bpy_geometry_budget_participants, METH_O, nullptr},
     {"script_paths",
      reinterpret_cast<PyCFunction>(bpy_script_paths),
      METH_NOARGS,

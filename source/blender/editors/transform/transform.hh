@@ -352,10 +352,7 @@ enum {
   TD_NO_EXT = 1 << 6,
   /** Don't transform this data. */
   TD_SKIP = 1 << 7,
-  /**
-   * If this is a bezier triple, we need to restore the handles,
-   * if this is set #TransData.hdata needs freeing.
-   */
+  /** If this is a Bezier triple, #TransData.hdata stores the handle restore data. */
   TD_BEZTRIPLE = 1 << 8,
   /** When this is set, don't apply translation changes to this element. */
   TD_NO_LOC = 1 << 9,

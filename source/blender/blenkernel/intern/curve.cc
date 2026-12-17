@@ -10,10 +10,12 @@
 #include <cmath> /* floor */
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <optional>
 
 #include "MEM_guardedalloc.h"
 
+#include "BLI_array.hh"
 #include "BLI_ghash.h"
 #include "BLI_index_range.hh"
 #include "BLI_listbase.h"
@@ -26,6 +28,7 @@
 #include "BLI_math_vector_types.hh"
 #include "BLI_string.h"
 #include "BLI_string_utf8.h"
+#include "BLI_threads.h"
 #include "BLI_utildefines.h"
 #include "BLT_translation.hh"
 
@@ -90,7 +93,22 @@ static void curve_copy_data(Main *bmain,
 
   curve_dst->nurb.clear_no_delete();
   BKE_nurbList_duplicate(&(curve_dst->nurb), &(curve_src->nurb));
-  curve_dst->nurbs_geometry = bke::nurbs::geometry_copy(curve_src->nurbs_geometry);
+  /* A depsgraph expansion captures its own immutable NURBS source after ID remapping.
+   * A second deep copy of the persistent source would be stale in Edit Mode. Ordinary
+   * copies (including undo and independent objects) still own their full source. */
+  const bool graph_copy = (flag & LIB_ID_COPY_SET_COPIED_ON_WRITE) &&
+                          (flag & LIB_ID_CREATE_NO_ALLOCATE);
+  curve_dst->nurbs_geometry = graph_copy ? nullptr :
+                                          bke::nurbs::geometry_copy(curve_src->nurbs_geometry);
+  if (!graph_copy && !curve_dst->nurbs_geometry && curve_src->nurbs_eval_source &&
+      curve_src->nurbs_eval_source->snapshot)
+  {
+    /* Copying an evaluated ID out of the graph needs independent serializable data.
+     * Keep its read-only evaluation lease as well. */
+    const auto &snapshot = *curve_src->nurbs_eval_source->snapshot;
+    curve_dst->nurbs_geometry = bke::nurbs::geometry_from_edit_snapshot(snapshot.copy_for_edit())
+                                    .release();
+  }
   curve_dst->nurbs_eval_source = curve_src->nurbs_eval_source == nullptr ?
                                      nullptr :
                                      new bke::nurbs::EvaluationSource(*curve_src->nurbs_eval_source);
@@ -1243,11 +1261,17 @@ void BKE_nurb_knot_calc_v(Nurb *nu)
   makeknots(nu, 2);
 }
 
-static void basisNurb(
-    float t, short order, int pnts, const float *knots, float *basis, int *start, int *end)
+static void basisNurb(float t,
+                      short order,
+                      int pnts,
+                      const float *knots,
+                      float *basis,
+                      int *start,
+                      int *end,
+                      int *span_cursor)
 {
   float d, e;
-  int i, i1 = 0, i2 = 0, j, orderpluspnts, opp2;
+  int i, i1 = 0, i2, j, orderpluspnts, opp2;
 
   orderpluspnts = order + pnts;
   opp2 = orderpluspnts - 1;
@@ -1260,44 +1284,89 @@ static void basisNurb(
     t = knots[opp2];
   }
 
-  /* Only the active span and its left-hand neighbors can contribute. At an exact
-   * knot keep the original left span, skipping initial zero-width spans. */
-  const float *right = t == knots[0] ? std::upper_bound(knots, knots + orderpluspnts, t) :
-                                       std::lower_bound(knots + 1, knots + orderpluspnts, t);
-  if (right == knots + orderpluspnts || !std::isfinite(t)) {
+  if (!std::isfinite(t)) {
     *start = 0;
     *end = -1;
+    *span_cursor = -1;
     return;
   }
-  i2 = int(right - knots) - 1;
-  i1 = std::max(0, i2 - order + 1);
-  std::fill(basis + i1, basis + i2, 0.0f);
-  basis[i2] = 1.0f;
-  basis[i2 + 1] = 0.0f;
 
-  /* this is order 2, 3, ... */
-  for (j = 2; j <= order; j++) {
-
-    if (i2 + j >= orderpluspnts) {
-      i2 = opp2 - j;
+  int span_index;
+  if (*span_cursor >= 0 && *span_cursor < orderpluspnts && knots[*span_cursor] <= t) {
+    /* The sample parameters in the evaluation loops advance monotonically. Keep the current
+     * interval at exact knots, matching lower_bound's left-span choice (and its initial endpoint
+     * special case from the first sample). */
+    span_index = *span_cursor;
+    while (span_index + 1 < orderpluspnts && knots[span_index + 1] < t) {
+      span_index++;
     }
+  }
+  else {
+    /* Only the active span and its left-hand neighbors can contribute. At the first endpoint,
+     * skip initial zero-width spans as before. */
+    const float *right = t == knots[0] ? std::upper_bound(knots, knots + orderpluspnts, t) :
+                                         std::lower_bound(knots + 1, knots + orderpluspnts, t);
+    if (right == knots + orderpluspnts) {
+      *start = 0;
+      *end = -1;
+      *span_cursor = -1;
+      return;
+    }
+    span_index = int(right - knots) - 1;
+  }
+  *span_cursor = span_index;
+  i2 = span_index;
+  i1 = std::max(0, i2 - order + 1);
+  /* The common cubic span has two, then three, then four active weights.
+   * Keep the original arithmetic and skip the identically zero part of each row. */
+  if (order == 4 && i2 >= 3 && i2 + 4 < orderpluspnts) {
+    const float *k = knots + i1;
+    const auto left = [&](const int i, const int j, const float x) {
+      return x != 0.0f ? ((t - k[i]) * x) / (k[i + j - 1] - k[i]) : 0.0f;
+    };
+    const auto right = [&](const int i, const int j, const float x) {
+      return x != 0.0f ? ((k[i + j] - t) * x) / (k[i + j] - k[i + 1]) : 0.0f;
+    };
+    const float a = 0.0f + right(2, 2, 1.0f);
+    const float b = left(3, 2, 1.0f) + 0.0f;
+    const float c = 0.0f + right(1, 3, a);
+    const float d2 = left(2, 3, a) + right(2, 3, b);
+    const float e2 = left(3, 3, b) + 0.0f;
+    basis[i1] = 0.0f + right(0, 4, c);
+    basis[i1 + 1] = left(1, 4, c) + right(1, 4, d2);
+    basis[i1 + 2] = left(2, 4, d2) + right(2, 4, e2);
+    basis[i1 + 3] = left(3, 4, e2) + 0.0f;
+    basis[i1 + 4] = 0.0f;
+  }
+  else {
+    std::fill(basis + i1, basis + i2, 0.0f);
+    basis[i2] = 1.0f;
+    basis[i2 + 1] = 0.0f;
 
-    for (i = i1; i <= i2; i++) {
-      if (basis[i] != 0.0f) {
-        d = ((t - knots[i]) * basis[i]) / (knots[i + j - 1] - knots[i]);
-      }
-      else {
-        d = 0.0f;
+    /* this is order 2, 3, ... */
+    for (j = 2; j <= order; j++) {
+
+      if (i2 + j >= orderpluspnts) {
+        i2 = opp2 - j;
       }
 
-      if (basis[i + 1] != 0.0f) {
-        e = ((knots[i + j] - t) * basis[i + 1]) / (knots[i + j] - knots[i + 1]);
-      }
-      else {
-        e = 0.0;
-      }
+      for (i = i1; i <= i2; i++) {
+        if (basis[i] != 0.0f) {
+          d = ((t - knots[i]) * basis[i]) / (knots[i + j - 1] - knots[i]);
+        }
+        else {
+          d = 0.0f;
+        }
 
-      basis[i] = d + e;
+        if (basis[i + 1] != 0.0f) {
+          e = ((knots[i + j] - t) * basis[i + 1]) / (knots[i + j] - knots[i + 1]);
+        }
+        else {
+          e = 0.0;
+        }
+
+        basis[i] = d + e;
+      }
     }
   }
 
@@ -1394,8 +1463,16 @@ void BKE_nurb_makeFaces(const Nurb *nu, float *coord_array, int rowstride, int r
   v = vstart;
   basis = basisv;
   curv = totv;
+  int v_span_cursor = -1;
   while (curv--) {
-    basisNurb(v, nu->orderv, nu->pntsv + cycl, nu->knotsv, basis, jstart + curv, jend + curv);
+    basisNurb(v,
+              nu->orderv,
+              nu->pntsv + cycl,
+              nu->knotsv,
+              basis,
+              jstart + curv,
+              jend + curv,
+              &v_span_cursor);
     basis += KNOTSV(nu);
     v += vstep;
   }
@@ -1409,8 +1486,10 @@ void BKE_nurb_makeFaces(const Nurb *nu, float *coord_array, int rowstride, int r
   in = coord_array;
   u = ustart;
   curu = totu;
+  int u_span_cursor = -1;
   while (curu--) {
-    basisNurb(u, nu->orderu, nu->pntsu + cycl, nu->knotsu, basisu, &istart, &iend);
+    basisNurb(
+        u, nu->orderu, nu->pntsu + cycl, nu->knotsu, basisu, &istart, &iend, &u_span_cursor);
 
     basis = basisv;
     curv = totv;
@@ -1507,6 +1586,27 @@ void BKE_nurb_makeFaces(const Nurb *nu, float *coord_array, int rowstride, int r
   MEM_delete(jend);
 }
 
+/* Only the basis is independent of control points, weights, tilt and radius. Keep
+ * one bounded main-thread entry for repeated edits of a long cubic spline. The
+ * entry owns its knot bytes and contains no object or edit-mode pointers. */
+struct CubicSamples {
+  struct SpanWeights {
+    int first, last;
+    float values[4];
+  };
+  int points = 0;
+  int samples = 0;
+  int cyclic = 0;
+  std::unique_ptr<float[]> knots;
+  std::unique_ptr<SpanWeights[]> spans;
+
+  bool matches(const Nurb &nu, const int count, const int wrap) const
+  {
+    return points == nu.pntsu && samples == count && cyclic == wrap &&
+           std::memcmp(knots.get(), nu.knotsu, sizeof(float) * KNOTSU(&nu)) == 0;
+  }
+};
+
 void BKE_nurb_makeCurve(const Nurb *nu,
                         float *coord_array,
                         float *tilt_array,
@@ -1538,12 +1638,13 @@ void BKE_nurb_makeCurve(const Nurb *nu,
   if (len == 0) {
     return;
   }
-  sum = MEM_new_array_zeroed<float>(len, "makeNurbcurve1");
+  /* At most orderu consecutive basis entries can be active. */
+  Array<float, 12> active_weights(nu->orderu);
+  sum = active_weights.data();
 
   resolu = (resolu * SEGMENTSU(nu));
 
   if (resolu == 0) {
-    MEM_delete(sum);
     return;
   }
 
@@ -1557,7 +1658,6 @@ void BKE_nurb_makeCurve(const Nurb *nu,
   }
   ustep = (uend - ustart) / (resolu - ((nu->flagu & CU_NURB_CYCLIC) ? 0 : 1));
 
-  basisu = MEM_new_array_uninitialized<float>(size_t(KNOTSU(nu)), "makeNurbcurve3");
 
   if (nu->flagu & CU_NURB_CYCLIC) {
     cycl = nu->orderu - 1;
@@ -1566,23 +1666,82 @@ void BKE_nurb_makeCurve(const Nurb *nu,
     cycl = 0;
   }
 
+  CubicSamples *cache = nullptr;
+  bool reuse = false;
+  if (nu->orderu == 4 && resolu >= 1024 && resolu <= 131072 && nu->pntsu <= 65536 &&
+      BLI_thread_is_main())
+  {
+    static CubicSamples recent;
+    cache = &recent;
+    reuse = cache->matches(*nu, resolu, cycl);
+    if (!reuse) {
+      cache->samples = 0;
+      cache->knots = std::make_unique_for_overwrite<float[]>(KNOTSU(nu));
+      std::memcpy(cache->knots.get(), nu->knotsu, sizeof(float) * KNOTSU(nu));
+      cache->spans = std::make_unique_for_overwrite<CubicSamples::SpanWeights[]>(resolu);
+      cache->points = nu->pntsu;
+      cache->cyclic = cycl;
+    }
+  }
+
+  basisu = reuse ? nullptr : MEM_new_array_uninitialized<float>(size_t(KNOTSU(nu)), "makeNurbcurve3");
   u = ustart;
-  while (resolu--) {
-    basisNurb(u, nu->orderu, nu->pntsu + cycl, nu->knotsu, basisu, &istart, &iend);
+  int span_cursor = -1;
+  for (int sample = 0; sample < resolu; ++sample) {
+    const float *basis;
+    if (reuse) {
+      const auto &span = cache->spans[sample];
+      istart = span.first;
+      iend = span.last;
+      basis = span.values;
+    }
+    else {
+      basisNurb(u, nu->orderu, nu->pntsu + cycl, nu->knotsu, basisu, &istart, &iend, &span_cursor);
+      basis = basisu + istart;
+      if (cache) {
+        auto &span = cache->spans[sample];
+        span.first = istart;
+        span.last = iend;
+        BLI_assert(iend - istart < 4);
+        std::copy_n(basis, iend - istart + 1, span.values);
+      }
+    }
+
+    /* Wire display usually needs just the position. Keep the same product
+     * and accumulation order, normalization threshold and zero-weight rules.
+     * End spans and cyclic wraps still use the general indexing below. */
+    if (!tilt_fp && !radius_fp && !weight_fp && iend - istart == 3 && iend < len) {
+      const BPoint *points = nu->bp + istart;
+      float weights[4];
+      float total = 0.0f;
+      for (const int j : IndexRange(4)) {
+        weights[j] = basis[j] * points[j].vec[3];
+        total += weights[j];
+      }
+      if (total != 0.0f && (total < 1.0f - eps || total > 1.0f + eps)) {
+        for (float &weight : weights) {
+          weight /= total;
+        }
+      }
+      float position[3] = {};
+      for (const int j : IndexRange(4)) {
+        if (weights[j] != 0.0f) {
+          madd_v3_v3fl(position, points[j].vec, weights[j]);
+        }
+      }
+      copy_v3_v3(coord_fp, position);
+      coord_fp = static_cast<float *> POINTER_OFFSET(coord_fp, stride);
+      u += ustep;
+      continue;
+    }
 
     /* calc sum */
     sumdiv = 0.0;
     fp = sum;
-    bp = nu->bp + istart - 1;
     for (i = istart; i <= iend; i++, fp++) {
-      if (i >= nu->pntsu) {
-        bp = nu->bp + (i - nu->pntsu);
-      }
-      else {
-        bp++;
-      }
+      bp = nu->bp + (i >= nu->pntsu ? i - nu->pntsu : i);
 
-      *fp = basisu[i] * bp->vec[3];
+      *fp = basis[i - istart] * bp->vec[3];
       sumdiv += *fp;
     }
     if ((sumdiv != 0.0f) && (sumdiv < 1.0f - eps || sumdiv > 1.0f + eps)) {
@@ -1597,14 +1756,8 @@ void BKE_nurb_makeCurve(const Nurb *nu,
 
     /* one! (1.0) real point */
     fp = sum;
-    bp = nu->bp + istart - 1;
     for (i = istart; i <= iend; i++, fp++) {
-      if (i >= nu->pntsu) {
-        bp = nu->bp + (i - nu->pntsu);
-      }
-      else {
-        bp++;
-      }
+      bp = nu->bp + (i >= nu->pntsu ? i - nu->pntsu : i);
 
       if (*fp != 0.0f) {
         madd_v3_v3fl(coord_fp, bp->vec, *fp);
@@ -1638,9 +1791,12 @@ void BKE_nurb_makeCurve(const Nurb *nu,
     u += ustep;
   }
 
-  /* free */
-  MEM_delete(sum);
-  MEM_delete(basisu);
+  if (!reuse) {
+    MEM_delete(basisu);
+    if (cache) {
+      cache->samples = resolu;
+    }
+  }
 }
 
 uint BKE_curve_calc_coords_axis_len(const uint bezt_array_len,

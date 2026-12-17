@@ -1566,6 +1566,9 @@ try {
     model.faces[i].orientation = orientation[i];
   }
   const std::vector<solid::Id> ids(shell.begin(), shell.end());
+  /* Assembly validates both the input and the shell. Orientation testing also
+   * assembles the shell. Keep completed checks for identical trims local to this edit. */
+  const solid::detail::ScopedParameterCurveProofs parameter_proofs;
   if (!solid::assemble_native_faces(model, ids, true, r_error)) {
     return {};
   }
