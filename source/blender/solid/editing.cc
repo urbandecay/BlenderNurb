@@ -1879,6 +1879,100 @@ std::optional<PreparedFaceRegionExtrusion::Preview> PreparedFaceRegionExtrusion:
                  std::move(face_sources)};
 }
 
+std::optional<EditResult> repeat_planar_cap(const Model &model,
+                                             Selection selection,
+                                             Vec3 offset,
+                                             int steps)
+{
+  if (steps < 2 || selection.mode != 4 || selection.faces.size() != 1 || model.affine_source ||
+      !finite(offset) || !(length(offset) > 0))
+  {
+    return {};
+  }
+  const Id first = selection.faces.front();
+  if (!validate_source_body(model, first)) {
+    return {};
+  }
+  const Face &original = *face(model, first);
+  if (original.group || !linear_face(model, original)) {
+    return {};
+  }
+
+  /* Only the cap participates in the next step. Keep it as a small independent sheet
+   * so the normal sweep checks run on each new ring without copying the entire body.
+   * Append each wall once and validate the assembled closed body before publication. */
+  auto cap_sheet = [](const Model &source, const Face &cap) {
+    Model sheet;
+    sheet.next_id = source.next_id;
+    sheet.faces.push_back(cap);
+    sheet.surfaces.push_back(*surface(source, cap.surface));
+    Set rims, corners, lines;
+    for (const Coedge &use : cap.outer) {
+      rims.insert(use.edge);
+    }
+    for (const Edge &e : source.edges) {
+      if (rims.contains(e.id)) {
+        sheet.edges.push_back(e);
+        corners.insert(e.vertices.begin(), e.vertices.end());
+        lines.insert(e.curve);
+      }
+    }
+    for (const Vertex &v : source.vertices) {
+      if (corners.contains(v.id)) {
+        sheet.vertices.push_back(v);
+      }
+    }
+    for (const Curve &c : source.curves) {
+      if (lines.contains(c.id)) {
+        sheet.curves.push_back(c);
+      }
+    }
+    return sheet;
+  };
+  Model sheet = cap_sheet(model, original);
+  EditResult result{model, {}};
+  Model &out = result.model;
+  std::erase_if(out.faces, [&](const Face &f) { return f.id == first; });
+  Affine placement;
+  for (int i = 0; i < steps; ++i) {
+    auto ring = extrude_face_region(sheet, selection, offset, nullptr);
+    if (!ring || ring->selection.faces.size() != 1) {
+      return {};
+    }
+    const Id cap = ring->selection.faces.front();
+    const bool last = i + 1 == steps;
+    auto append_new = [&](auto &dst, const auto &src) {
+      for (const auto &item : src) {
+        if (item.id >= out.next_id) {
+          dst.push_back(item);
+        }
+      }
+    };
+    append_new(out.vertices, ring->model.vertices);
+    append_new(out.curves, ring->model.curves);
+    append_new(out.edges, ring->model.edges);
+    append_new(out.surfaces, ring->model.surfaces);
+    placement.translation = placement.translation + offset;
+    for (const Face &f : ring->model.faces) {
+      if (f.id == cap && !last) {
+        sheet = cap_sheet(ring->model, f);
+        continue;
+      }
+      out.faces.push_back(f);
+      result.face_sources.push_back({f.id, first, f.id == cap ? std::optional(placement) :
+                                                                 std::nullopt});
+    }
+    selection = std::move(ring->selection);
+    out.next_id = ring->model.next_id;
+  }
+  compact_supports(out);
+  if (!validate_source_body(out, selection.faces.front())) {
+    return {};
+  }
+  result.selection = normalize_selection(out, std::move(selection));
+  return result;
+}
+
 std::optional<EditResult> extrude_elements(const Model &model,
                                            Selection selection,
                                            Vec3 offset,
@@ -2172,12 +2266,116 @@ std::optional<EditResult> merge_vertices(const Model &model,
   return result;
 }
 
+std::optional<EditResult> split_elements(const Model &model, Selection selection, std::string *error)
+{
+  if (!validate_source(model, error)) {
+    return {};
+  }
+  selection = normalize_selection(model, std::move(selection));
+  const Set faces(selection.faces.begin(), selection.faces.end());
+  const Set edges(selection.edges.begin(), selection.edges.end());
+  const Set vertices(selection.vertices.begin(), selection.vertices.end());
+  Set shared_edges, shared_vertices;
+  // Keep the original boundary on the unselected side. Internal seams of the
+  // chosen region stay welded, including those between patches of one face.
+  for (const Face &face : model.faces) {
+    if (faces.contains(face.id)) {
+      continue;
+    }
+    const auto visit = [&](const auto &loop) {
+      for (const Coedge &use : loop) {
+        if (edges.contains(use.edge)) {
+          shared_edges.insert(use.edge);
+        }
+      }
+    };
+    visit(face.outer);
+    for (const auto &hole : face.holes) {
+      visit(hole);
+    }
+  }
+  for (const Edge &edge : model.edges) {
+    if (!edges.contains(edge.id) || shared_edges.contains(edge.id)) {
+      for (Id v : edge.vertices) {
+        if (vertices.contains(v)) {
+          shared_vertices.insert(v);
+        }
+      }
+    }
+  }
+  if (shared_vertices.empty()) {
+    fail(error, "Select geometry connected to an unselected part of the solid");
+    return {};
+  }
+  if (shared_vertices.size() + shared_edges.size() > std::numeric_limits<Id>::max() - model.next_id) {
+    fail(error, "Split source identities exhausted");
+    return {};
+  }
+  EditResult result{model, std::move(selection)};
+  Model &out = result.model;
+  out.affine_source.reset();
+  std::unordered_map<Id, Id> copies;
+  const auto remap = [&](Id &id) {
+    if (const auto it = copies.find(id); it != copies.end()) {
+      id = it->second;
+    }
+  };
+  for (Vertex v : model.vertices) {
+    if (shared_vertices.contains(v.id)) {
+      copies[v.id] = out.next_id++;
+      remap(v.id);
+      out.vertices.push_back(v);
+    }
+  }
+  for (size_t i = 0; i < model.edges.size(); ++i) {
+    Edge edge = model.edges[i];
+    if (!edges.contains(edge.id)) {
+      continue;
+    }
+    for (Id &v : edge.vertices) {
+      remap(v);
+    }
+    if (shared_edges.contains(edge.id)) {
+      copies[edge.id] = out.next_id++;
+      remap(edge.id);
+      out.edges.push_back(edge);
+    }
+    else {
+      out.edges[i] = edge;
+    }
+  }
+  for (Face &face : out.faces) {
+    if (faces.contains(face.id)) {
+      for (Coedge &use : face.outer) {
+        remap(use.edge);
+      }
+      for (auto &hole : face.holes) {
+        for (Coedge &use : hole) {
+          remap(use.edge);
+        }
+      }
+    }
+  }
+  for (Id &id : result.selection.vertices) {
+    remap(id);
+  }
+  for (Id &id : result.selection.edges) {
+    remap(id);
+  }
+  remap(result.selection.active);
+  result.selection = normalize_selection(out, std::move(result.selection));
+  if (!validate_source(out, error)) {
+    return {};
+  }
+  return result;
+}
+
 std::optional<EditResult> delete_elements(const Model &model,
                                           Selection selection,
                                           DeleteMode mode,
                                           std::string *error)
 {
-  if (!validate(model, error))
+  if (!validate_source(model, error))
     return {};
   selection = normalize_selection(model, std::move(selection));
   Set vertices, edges, faces(selection.faces.begin(), selection.faces.end());
@@ -2221,12 +2419,13 @@ std::optional<EditResult> delete_elements(const Model &model,
           vertices.erase(id);
   }
   EditResult result{model, {}};
+  result.model.affine_source.reset();
   erase_ids(result.model.faces, faces);
   erase_ids(result.model.edges, edges);
   erase_ids(result.model.vertices, vertices);
   compact_supports(result.model);
   result.selection.mode = selection.mode;
-  if (!validate(result.model, error))
+  if (!validate_source(result.model, error))
     return {};
   return result;
 }

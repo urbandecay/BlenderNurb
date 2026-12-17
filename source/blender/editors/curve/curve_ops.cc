@@ -32,8 +32,10 @@ void ED_operatortypes_curve()
   WM_operatortype_append(SOLID_OT_extrude_repeat);
   WM_operatortype_append(SOLID_OT_boolean);
   WM_operatortype_append(CURVE_OT_trim_sheet);
+  WM_operatortype_append(SOLID_OT_dissolve_limited);
   WM_operatortype_append(SOLID_OT_fill);
   WM_operatortype_append(SOLID_OT_duplicate);
+  WM_operatortype_append(SOLID_OT_split);
   WM_operatortype_append(SOLID_OT_translate_delta);
   WM_operatortype_append(SOLID_OT_merge);
   WM_operatortype_append(SOLID_OT_bevel);

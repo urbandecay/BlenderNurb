@@ -10,8 +10,12 @@ namespace blender::solid {
 struct AffineSource {
   std::vector<uint8_t> original;
   std::vector<Affine> transforms;
+  // Runtime-only flat output of a complete edit. Only used to extend a matching
+  // history. Consumers still independently replay and verify the reference.
+  std::vector<uint8_t> last_output;
 };
 namespace detail {
+double maximum_trim_stretch(const Affine &matrix);
 constexpr size_t max_affine_source_bytes = 16 << 20;
 constexpr size_t max_affine_steps = 64;
 constexpr size_t max_affine_work = 1048576;

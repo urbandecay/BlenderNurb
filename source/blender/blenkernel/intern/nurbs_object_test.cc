@@ -172,10 +172,13 @@ TEST_F(NurbsObjectEvaluationTest, DependencyGraphDisplaysLiveSheetAndRetainsPrev
   auto before = evaluated->runtime->nurbs_evaluation;
   ASSERT_NE(before, nullptr);
   ASSERT_TRUE(before->result.has_value()) << before->error;
-  EXPECT_EQ(before->result->mesh, nullptr);
+  ASSERT_NE(before->result->mesh, nullptr);
   ASSERT_NE(evaluated->runtime->geometry_set_eval, nullptr);
   const Mesh *mesh = evaluated->runtime->geometry_set_eval->get_mesh();
   ASSERT_NE(mesh, nullptr);
+  EXPECT_NE(before->result->mesh.get(), mesh);
+  EXPECT_EQ(before->result->mesh->totcol, 0);
+  EXPECT_EQ(before->result->mesh->faces_num, mesh->faces_num);
   EXPECT_GT(mesh->faces_num, 1);
   EXPECT_EQ(mesh->faces_num, before->result->preview->triangles.size());
   EXPECT_EQ(object->runtime->nurbs_evaluation, nullptr);
@@ -270,7 +273,10 @@ TEST_F(NurbsObjectEvaluationTest, DependencyGraphReusesPreparedPreviewAndInvalid
   EXPECT_TRUE(evaluated->result->reused_evaluation);
   EXPECT_EQ(evaluated->result->source, accepted);
   EXPECT_NE(prepared->result->mesh, nullptr);
-  EXPECT_EQ(evaluated->result->mesh, nullptr);
+  ASSERT_NE(evaluated->result->mesh, nullptr);
+  EXPECT_NE(evaluated->result->mesh.get(), prepared->result->mesh.get());
+  EXPECT_NE(evaluated->result->mesh.get(),
+            this->evaluated()->runtime->geometry_set_eval->get_mesh());
 
   auto changed = accepted.copy_for_edit();
   double4x4 matrix = double4x4::identity();

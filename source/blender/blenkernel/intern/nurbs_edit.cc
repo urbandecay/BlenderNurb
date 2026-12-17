@@ -24,15 +24,20 @@ namespace detail {
 struct EditStateStorage {
   MEM_CXX_CLASS_ALLOC_FUNCS("NURBS Edit State");
 
-  std::shared_ptr<const EditSnapshot> snapshot;
+  std::shared_ptr<const NurbsGeometry> geometry;
+  SelectionState selection;
   uint64_t revision;
 
   EditStateStorage(EditSnapshot snapshot, const uint64_t revision)
-      : snapshot(std::make_shared<EditSnapshot>(std::move(snapshot))), revision(revision)
+      : geometry(std::move(snapshot.geometry)),
+        selection(std::move(snapshot.selection)),
+        revision(revision)
   {
   }
-  EditStateStorage(std::shared_ptr<const EditSnapshot> snapshot, const uint64_t revision)
-      : snapshot(std::move(snapshot)), revision(revision)
+  EditStateStorage(std::shared_ptr<const NurbsGeometry> geometry,
+                   SelectionState selection,
+                   const uint64_t revision)
+      : geometry(std::move(geometry)), selection(std::move(selection)), revision(revision)
   {
   }
 };
@@ -230,12 +235,12 @@ ReadSnapshot::ReadSnapshot(std::shared_ptr<const detail::EditStateStorage> state
 
 const NurbsGeometry &ReadSnapshot::geometry() const
 {
-  return *state_->snapshot->geometry;
+  return *state_->geometry;
 }
 
 const SelectionState &ReadSnapshot::selection() const
 {
-  return state_->snapshot->selection;
+  return state_->selection;
 }
 
 uint64_t ReadSnapshot::revision() const
@@ -245,7 +250,7 @@ uint64_t ReadSnapshot::revision() const
 
 EditSnapshot ReadSnapshot::copy_for_edit() const
 {
-  return snapshot_copy(*state_->snapshot);
+  return {OwnedGeometry(geometry_copy(state_->geometry.get())), state_->selection};
 }
 
 EditData::EditData(EditSnapshot snapshot)
@@ -281,12 +286,12 @@ std::unique_ptr<EditData> EditData::create(EditSnapshot snapshot, std::string *r
 
 const NurbsGeometry &EditData::geometry() const
 {
-  return *current_->snapshot->geometry;
+  return *current_->geometry;
 }
 
 const SelectionState &EditData::selection() const
 {
-  return current_->snapshot->selection;
+  return current_->selection;
 }
 
 uint64_t EditData::revision() const
@@ -364,6 +369,29 @@ bool EditData::commit_impl(EditSnapshot candidate,
   return true;
 }
 
+bool EditData::commit_selection(SelectionState selection,
+                                const ReadSnapshot &expected_state,
+                                std::string *r_error)
+{
+  if (!source_validate(expected_state.geometry(), selection, r_error)) {
+    return false;
+  }
+  std::shared_ptr<const ObjectEvaluation> previous_evaluation;
+  std::scoped_lock lock(mutex_);
+  if (current_ != expected_state.state_ ||
+      current_->revision == std::numeric_limits<uint64_t>::max())
+  {
+    if (r_error) {
+      *r_error = "NURBS selection has a stale source state or exhausted revision";
+    }
+    return false;
+  }
+  current_ = std::make_shared<detail::EditStateStorage>(
+      current_->geometry, std::move(selection), current_->revision + 1);
+  previous_evaluation.swap(prepared_evaluation_);
+  return true;
+}
+
 bool EditData::commit_evaluated(std::shared_ptr<const ObjectEvaluation> candidate,
                                 const ReadSnapshot &expected_state,
                                 std::string *r_error)
@@ -389,7 +417,8 @@ bool EditData::commit_evaluated(std::shared_ptr<const ObjectEvaluation> candidat
     }
     return false;
   }
-  current_ = std::make_shared<detail::EditStateStorage>(source.state_->snapshot,
+  current_ = std::make_shared<detail::EditStateStorage>(source.state_->geometry,
+                                                        source.selection(),
                                                         current_->revision + 1);
   prepared_evaluation_.swap(candidate);
   return true;

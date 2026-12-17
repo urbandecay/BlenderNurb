@@ -4,6 +4,10 @@
 
 #pragma once
 
+struct UnmatchedSplineSupport : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 constexpr double smlib_transfer_tolerance = 1e-9;
 /* Limit the movement of imported spline endpoints before checking the complete
  * spatial/UV correspondence at smlib_transfer_tolerance. */
@@ -50,7 +54,18 @@ RationalBSplineCurve trim_spline(const SmBSplineCurve &source, double lo, double
   if (result.knots.front() != lo || result.knots.back() != hi) {
     const double eps = 32 * std::numeric_limits<double>::epsilon() *
                        std::max({1.0, std::abs(lo), std::abs(hi)});
-    if (std::abs(lo - result.knots.front()) > eps || std::abs(hi - result.knots.back()) > eps) {
+    // Trim can snap a UV endpoint to a nearby existing knot. For a single
+    // linear span, changing its two end knots is an affine reparameterization
+    // with the same image. Bound the parameter shift relative to the span.
+    // Imported trims still undergo the full spatial correspondence check.
+    const bool linear_uv = uv && result.degree == 1 && result.poles.size() == 2 &&
+                           result.weights.front() == result.weights.back() && hi > lo;
+    const double limit = linear_uv ?
+                             std::max(eps, 1024 * std::numeric_limits<double>::epsilon() * (hi - lo)) :
+                             eps;
+    if (std::abs(lo - result.knots.front()) > limit ||
+        std::abs(hi - result.knots.back()) > limit)
+    {
       throw std::runtime_error("Trim changed the edge parameter interval");
     }
     std::fill_n(result.knots.begin(), result.degree + 1, lo);
@@ -99,12 +114,20 @@ Curve read_edge_curve(const SmCurve &shape, double lo, double hi, Vec3 start, Ve
     Curve primitive{0, CurveKind::Line, blender_point(origin), blender_point(direction)};
     const double gap = std::max(length(evaluate(primitive, lo) - start),
                                 length(evaluate(primitive, hi) - end));
-    if (gap > smlib_transfer_tolerance) {
-      throw std::runtime_error("Line misses its vertices");
-    }
     const double roundoff = 8 * std::numeric_limits<double>::epsilon() *
                             std::max({1., length(start), length(end)});
-    if (gap > roundoff) {
+    if (!(gap <= roundoff)) {
+      // Edge intervals use NURBS parameters. A trimmed or reversed SmLine can
+      // have a different canonical STEP domain. Evaluate in the edge domain
+      // before judging the endpoint fit. Both parameterizations are affine.
+      SmPoint3d first, last;
+      check(line->EvaluatePoint(lo, first), "Read line start");
+      check(line->EvaluatePoint(hi, last), "Read line end");
+      if (!(lo < hi && length(blender_point(first) - start) <= smlib_transfer_tolerance &&
+            length(blender_point(last) - end) <= smlib_transfer_tolerance))
+      {
+        throw std::runtime_error("Line misses its vertices");
+      }
       // A corrected straight segment has an explicitly bounded UV trim. An
       // infinite analytic line would impose exact coplanarity on the support.
       return checked_spline({1, {lo, lo, hi, hi}, {start, end}, {1., 1.}});
@@ -123,6 +146,51 @@ Curve read_edge_curve(const SmCurve &shape, double lo, double hi, Vec3 start, Ve
   data.poles.front() = start;
   data.poles.back() = end;
   return checked_spline(std::move(data));
+}
+
+bool matches_spline_support(const SmBSplineSurface &spline, const RationalBSplineSurface &native)
+{
+  auto *raw = spline.GetGwNurbPointer();
+  if (!raw || !raw->knu || !raw->knv || raw->p != native.u_degree || raw->q != native.v_degree ||
+      size_t(raw->knu->m + 1) != native.u_knots.size() ||
+      size_t(raw->knv->m + 1) != native.v_knots.size() ||
+      !std::equal(native.u_knots.begin(), native.u_knots.end(), raw->knu->U) ||
+      !std::equal(native.v_knots.begin(), native.v_knots.end(), raw->knv->U))
+  {
+    return false;
+  }
+  gw_CPOINT **points;
+  gw_REAL *u, *v;
+  N_SrfGetCPtsAndKnots(raw, &points, &u, &v);
+  // Retain the authored control net. With the same positive basis functions,
+  // bound the displacement caused by rounding the poles and weights separately.
+  double weight_drift = 0.0, pole_drift = 0.0, radius = 0.0;
+  const Vec3 anchor = native.poles.front();
+  for (size_t j = 0; j < native.v_count; ++j) {
+    for (size_t i = 0; i < native.u_count; ++i) {
+      const gw_CPOINT &p = points[i][j];
+      const size_t index = j * native.u_count + i;
+      const double w = p.w == NL_NOW ? 1.0 : p.w;
+      const Vec3 pole = blender_point(p) / w;
+      const double shift = length(pole - native.poles[index]);
+      const double relative_weight = std::abs(w / native.weights[index] - 1.0);
+      if (!(w > 0.0) || !std::isfinite(shift) || !std::isfinite(relative_weight)) {
+        throw std::runtime_error("Invalid surviving spline control");
+      }
+      pole_drift = std::max(pole_drift, shift);
+      weight_drift = std::max(weight_drift, relative_weight);
+      radius = std::max(radius, length(native.poles[index] - anchor));
+    }
+  }
+  // Positive weights normalize the basis. Each normalized coefficient changes
+  // by at most twice the relative weight error divided by the minimum ratio.
+  if (weight_drift >= 1.0 ||
+      !(pole_drift + radius * (2.0 * weight_drift / (1.0 - weight_drift)) <=
+        smlib_transfer_tolerance / 64))
+  {
+    return false;
+  }
+  return true;
 }
 
 Surface read_face_surface(const SmSurface &shape, const Surface &original)
@@ -178,45 +246,7 @@ Surface read_face_surface(const SmSurface &shape, const Surface &original)
   }
   if (!spline || original.kind != SurfaceKind::BSpline)
     throw std::runtime_error("Unsupported output surface");
-  const auto &native = *original.spline;
-  auto *raw = spline->GetGwNurbPointer();
-  if (!raw || raw->p != native.u_degree || raw->q != native.v_degree ||
-      size_t(raw->knu->m + 1) != native.u_knots.size() ||
-      size_t(raw->knv->m + 1) != native.v_knots.size() ||
-      !std::equal(native.u_knots.begin(), native.u_knots.end(), raw->knu->U) ||
-      !std::equal(native.v_knots.begin(), native.v_knots.end(), raw->knv->U))
-  {
-    throw std::runtime_error("Surviving support has a different parameterization");
-  }
-  gw_CPOINT **points;
-  gw_REAL *u, *v;
-  N_SrfGetCPtsAndKnots(raw, &points, &u, &v);
-  // Retain the authored control net. With the same positive basis functions,
-  // bound the displacement caused by rounding the poles and weights separately.
-  double weight_drift = 0.0, pole_drift = 0.0, radius = 0.0;
-  const Vec3 anchor = native.poles.front();
-  for (size_t j = 0; j < native.v_count; ++j) {
-    for (size_t i = 0; i < native.u_count; ++i) {
-      const gw_CPOINT &p = points[i][j];
-      const size_t index = j * native.u_count + i;
-      const double w = p.w == NL_NOW ? 1.0 : p.w;
-      const Vec3 pole = blender_point(p) / w;
-      const double shift = length(pole - native.poles[index]);
-      const double relative_weight = std::abs(w / native.weights[index] - 1.0);
-      if (!(w > 0.0) || !std::isfinite(shift) || !std::isfinite(relative_weight)) {
-        throw std::runtime_error("Invalid surviving spline control");
-      }
-      pole_drift = std::max(pole_drift, shift);
-      weight_drift = std::max(weight_drift, relative_weight);
-      radius = std::max(radius, length(native.poles[index] - anchor));
-    }
-  }
-  // Positive weights normalize the basis. Each normalized coefficient changes
-  // by at most twice the relative weight error divided by the minimum ratio.
-  if (weight_drift >= 1.0 ||
-      !(pole_drift + radius * (2.0 * weight_drift / (1.0 - weight_drift)) <=
-        smlib_transfer_tolerance / 64))
-  {
+  if (!matches_spline_support(*spline, *original.spline)) {
     throw std::runtime_error("Surviving support differs from authored geometry");
   }
   return original;
@@ -407,14 +437,43 @@ Model convert_result(const SmBrepData &data,
   }
 
   std::map<Id, Id> groups;
+  std::vector<Id> spline_supports;
   for (ULONG i = 0; i < data.m_vFaces.GetSize(); ++i) {
     const auto &record = data.m_vFaces[i];
     if (!operand_faces.contains(record.m_lUserIndex1) || !orientations[i]) {
       throw std::runtime_error("Missing face ancestry or orientation");
     }
     const Face *source = indices.faces.at(record.m_lUserIndex1);
-    Surface support = read_face_surface(*data.m_vSurfaces[record.m_lSurface],
-                                        *indices.surfaces.at(source->surface));
+    const Surface &authored = *indices.surfaces.at(source->surface);
+    const SmSurface &shape = *data.m_vSurfaces[record.m_lSurface];
+    const auto *spline = dynamic_cast<const SmBSplineSurface *>(&shape);
+    Surface support;
+    // Coincident faces of translated copies can retain one face's ancestry
+    // but use the other operand's UV chart. Require a full control-net and
+    // knot match against an input support before accepting a different chart.
+    const bool switched_chart = spline && authored.kind == SurfaceKind::BSpline &&
+                                !matches_spline_support(*spline, *authored.spline);
+    if (switched_chart) {
+      if (spline_supports.empty()) {
+        for (const Id id : operand_faces) {
+          const Surface &candidate = *indices.surfaces.at(indices.faces.at(id)->surface);
+          if (candidate.kind == SurfaceKind::BSpline) {
+            spline_supports.push_back(candidate.id);
+          }
+        }
+        std::ranges::sort(spline_supports);
+      }
+      const auto found = std::ranges::find_if(spline_supports, [&](Id id) {
+        return matches_spline_support(*spline, *indices.surfaces.at(id)->spline);
+      });
+      if (found == spline_supports.end()) {
+        throw UnmatchedSplineSupport("Surviving support differs from all operand charts");
+      }
+      support = *indices.surfaces.at(*found);
+    }
+    else {
+      support = read_face_surface(shape, authored);
+    }
     support.id = model.next_id++;
     Face result;
     result.id = model.next_id++;
@@ -446,7 +505,10 @@ Model convert_result(const SmBrepData &data,
         }
         const auto &native = data.m_vEdges[use.m_lEdge];
         exact_trims.push_back(nullptr);
-        if (const Coedge *inherited = authored_trim(*source, native.m_lUserIndex1)) {
+        // An inherited UV curve is valid only on its original chart.
+        const Coedge *inherited = switched_chart ? nullptr :
+                                                  authored_trim(*source, native.m_lUserIndex1);
+        if (inherited) {
           auto source_trim = recover_authored_trim(*inherited, indices, edge, spatial);
           if (source_trim) {
             curved_trims.push_back(std::move(*source_trim));

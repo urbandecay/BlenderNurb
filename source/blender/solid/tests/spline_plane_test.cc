@@ -1913,6 +1913,32 @@ void check_certified_spline_copy_translation()
               "Reused trim bounds changed the geometry, selection or tolerance of the copy");
     }
   }
+
+  // Compare a chain of complete moves and rotations with independent validation.
+  // Replaying the stored frame must still reproduce every coefficient exactly.
+  auto current = source;
+  Affine turn;
+  turn.columns = {{{.8, .6, 0}, {-.6, .8, 0}, {0, 0, 1}}};
+  Affine shift;
+  shift.translation = {.1, -.25, .125};
+  for (const Affine &motion : {turn, shift, turn, shift}) {
+    const auto moved = transform_validated_spline_components(*current, selection, motion, &error);
+    const auto ordinary = transform_selected(current->model(), selection, motion, &error);
+    require(moved && ordinary, "Spline transform failed: " + error);
+    const auto encoded = encode(moved->model, moved->selection);
+    require(!encoded.empty() && encoded == encode(ordinary->model, ordinary->selection),
+            "Transported spline proofs changed the stored shape");
+    current = ValidatedModel::decode(encoded.data(), encoded.size(), selection, &error);
+    require(current && recover_affine_source(current->model()).has_value(),
+            "Could not replay transformed spline source: " + error);
+  }
+  const auto rotated = transform_validated_spline_components(
+      *checked, duplicated->selection, turn, &error);
+  const auto ordinary = transform_selected(checked->model(), duplicated->selection, turn, &error);
+  require(rotated && ordinary && encode(rotated->model, rotated->selection) ==
+                                     encode(ordinary->model, ordinary->selection),
+          "Rotation of a copied spline component changed the source: " + error);
+
 }
 
 void check_boolean_of_two_pretrimmed_spline_solids()

@@ -147,6 +147,10 @@ class EditData {
   bool commit(EditSnapshot candidate,
               const ReadSnapshot &expected_state,
               std::string *r_error = nullptr);
+  /** Change only the selection. Keep the immutable geometry identity for display reuse. */
+  bool commit_selection(SelectionState selection,
+                        const ReadSnapshot &expected_state,
+                        std::string *r_error = nullptr);
   bool restore(const EditSnapshot &snapshot, std::string *r_error = nullptr);
   /** Commit an already evaluated immutable candidate atomically. Share its owned source and
    * retain the completed preview; the live edit revision still advances independently. */

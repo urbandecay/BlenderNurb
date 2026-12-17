@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "BKE_solid_host.hh"
+#include "SOL_parameter_curves.hh"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -25,9 +27,22 @@
 
 #include "BLO_read_write.hh"
 
+#include "display_mesh_edges.hh"
+
 namespace blender::bke::solid_host {
 namespace {
+// Evaluated copies share immutable samples with their source. Never hold the
+// lock during tessellation or publish this preview as the editable cage.
+struct BudgetSamples {
+  std::mutex mutex;
+  solid::BudgetDisplayCache cache;
+  std::weak_ptr<const solid::Model> owner;
+  std::shared_ptr<const solid::DisplayMesh> selected;
+  int percent = 0, target = 0, reference = 0;
+  bool adaptive = false;
+};
 struct Runtime {
+  std::shared_ptr<BudgetSamples> budget = std::make_shared<BudgetSamples>();
   std::optional<solid::ValidatedModel> validation;
   std::shared_ptr<const solid::Model> model;
   std::shared_ptr<const solid::DisplayMesh> display_samples;
@@ -63,6 +78,95 @@ int2 split_id(solid::Id id)
   return {int32_t(uint32_t(id)), int32_t(uint32_t(id >> 32))};
 }
 }  // namespace
+
+std::shared_ptr<const solid::DisplayMesh> budget_samples(
+    const Mesh &mesh, const solid::ValidatedModel &model, int percent, int target,
+    bool adaptive, bool analytic, int reference)
+{
+  auto &shared = *ensure(*mesh.solid_storage).budget;
+  solid::BudgetDisplayCache cache;
+  {
+    std::lock_guard lock(shared.mutex);
+    if (shared.selected && shared.owner.lock() == model.shared_model() &&
+        shared.percent == percent && shared.target == target && shared.reference == reference &&
+        shared.adaptive == adaptive && shared.selected->has_analytic_normals == analytic)
+    {
+      return shared.selected;
+    }
+    cache = shared.cache;
+  }
+  auto result = solid::tessellate_budget_preview(
+      model, percent, target, adaptive, analytic, reference, cache);
+  if (result) {
+    std::lock_guard lock(shared.mutex);
+    std::swap(shared.cache, cache);
+    shared.owner = model.shared_model();
+    shared.percent = percent;
+    shared.target = target;
+    shared.reference = reference;
+    shared.adaptive = adaptive;
+    shared.selected = result->polygons.size() <= 200000 ? result : nullptr;
+  }
+  return result;
+}
+
+void transport_budget_samples(
+    const Mesh &mesh,
+    const std::shared_ptr<const solid::Model> &original,
+    FunctionRef<std::shared_ptr<const solid::DisplayMesh>(
+        const std::shared_ptr<const solid::DisplayMesh> &)> transport)
+{
+  const Runtime &runtime = ensure(*mesh.solid_storage);
+  BudgetSamples &shared = *runtime.budget;
+  std::shared_ptr<const solid::DisplayMesh> samples;
+  {
+    std::lock_guard lock(shared.mutex);
+    if (shared.owner.lock() != original || !shared.selected) {
+      return;
+    }
+    samples = shared.selected;
+  }
+  /* A dependency graph copy may have published another detail level in the meantime. */
+  auto moved = transport(samples);
+  if (moved) {
+    std::lock_guard lock(shared.mutex);
+    if (shared.owner.lock() == original && shared.selected == samples) {
+      shared.owner = runtime.model;
+      shared.selected = std::move(moved);
+    }
+  }
+}
+
+void append_budget_samples(const Mesh &mesh, const std::shared_ptr<const solid::Model> &original)
+{
+  const Runtime &runtime = ensure(*mesh.solid_storage);
+  BudgetSamples &shared = *runtime.budget;
+  std::shared_ptr<const solid::DisplayMesh> samples;
+  solid::BudgetDisplayCache cache;
+  int reference, target;
+  {
+    std::lock_guard lock(shared.mutex);
+    if (shared.owner.lock() != original || !shared.selected || !runtime.validation) {
+      return;
+    }
+    samples = shared.selected;
+    cache = shared.cache;
+    reference = shared.reference;
+    target = shared.target;
+  }
+  auto result = solid::append_budget_preview(
+      *original, *runtime.validation, *samples, target, reference, cache);
+  if (result) {
+    auto display = std::make_shared<const solid::DisplayMesh>(std::move(*result));
+    std::lock_guard lock(shared.mutex);
+    if (shared.owner.lock() == original && shared.selected == samples) {
+      shared.owner = runtime.model;
+      shared.reference = reference;
+      shared.cache = std::move(cache);
+      shared.selected = std::move(display);
+    }
+  }
+}
 
 SolidStorage *storage_create(solid::Model model, solid::Selection selection, std::string *error)
 {
@@ -106,6 +210,12 @@ void storage_free(SolidStorage *storage)
 void storage_write(BlendWriter *writer, const SolidStorage &storage)
 {
   const auto &runtime = ensure(storage);
+  // Undo and scheduled autosaves can run synchronously during a mode change.
+  // Reuse only proofs belonging to the exact immutable source being written.
+  solid::detail::ScopedParameterCurveProofs proofs;
+  if (runtime.validation && runtime.validation->matches(runtime.model)) {
+    proofs.reuse_verified_spline_trims(*runtime.validation);
+  }
   std::vector<uint8_t> encoded = runtime.model ? solid::encode(*runtime.model, runtime.selection) :
                                                  std::vector<uint8_t>();
   SolidStorage saved = storage;
@@ -497,8 +607,25 @@ OwnedMesh display_mesh(const Snapshot &source,
   int corners = 0;
   for (const auto &polygon : display->polygons)
     corners += int(polygon.size());
+  Vector<int2> edges;
+  edges.reserve(display->edges.size() + corners / 2);
+  for (const auto &edge : display->edges) {
+    edges.append({edge[0], edge[1]});
+  }
+  Array<int> corner_edges;
+  const bool built = build_display_edges(
+      display->positions.size(), corners, edges, corner_edges, [&](const auto &add) {
+        for (const auto &polygon : display->polygons) {
+          for (const int j : IndexRange(polygon.size())) {
+            if (!add(polygon[j], polygon[j + 1 == polygon.size() ? 0 : j + 1])) {
+              return false;
+            }
+          }
+        }
+        return true;
+      });
   OwnedMesh mesh(BKE_mesh_new_nomain(
-      display->positions.size(), display->edges.size(), display->polygons.size(), corners));
+      display->positions.size(), edges.size(), display->polygons.size(), corners));
   auto positions = mesh->vert_positions_for_write();
   for (const int i : positions.index_range()) {
     const auto &p = display->positions[i];
@@ -512,9 +639,10 @@ OwnedMesh display_mesh(const Snapshot &source,
     }
     positions[i] = float3(p.x, p.y, p.z);
   }
-  auto edges = mesh->edges_for_write();
-  for (const int i : edges.index_range())
-    edges[i] = int2(display->edges[i][0], display->edges[i][1]);
+  mesh->edges_for_write().copy_from(edges);
+  if (built) {
+    mesh->corner_edges_for_write().copy_from(corner_edges);
+  }
   auto offsets = mesh->face_offsets_for_write();
   auto corner_verts = mesh->corner_verts_for_write();
   int offset = 0;
@@ -555,7 +683,10 @@ OwnedMesh display_mesh(const Snapshot &source,
     v_select.span[i] = display->vertex_source[i] &&
                        selected_vertices.contains(display->vertex_source[i]);
   }
-  for (const int i : e_id.span.index_range()) {
+  /* Interior triangulation edges have no native ID or selection. */
+  e_id.span.drop_front(display->edge_source.size()).fill(int2(0));
+  e_select.span.drop_front(display->edge_source.size()).fill(false);
+  for (const int i : IndexRange(display->edge_source.size())) {
     e_id.span[i] = split_id(display->edge_source[i]);
     e_select.span[i] = display->edge_source[i] && selected_edges.contains(display->edge_source[i]);
   }
@@ -592,7 +723,9 @@ OwnedMesh display_mesh(const Snapshot &source,
   e_select.finish();
   f_select.finish();
   face_dot.finish();
-  mesh_calc_edges(*mesh, true, false);
+  if (!built) {
+    mesh_calc_edges(*mesh, true, false);
+  }
   if (!analytic_normals) {
     attributes.add<bool>(".solid_blender_normals", AttrDomain::Point, AttributeInitValue(true));
     return mesh;

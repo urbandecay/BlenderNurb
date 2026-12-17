@@ -121,10 +121,10 @@ class ScopedParameterCurveProofs {
   void copy_completed_proofs(ParameterCurveProofCache &destination) const;
   /** Seed this operation with the immutable model's completed spline trim proofs. */
   void reuse_verified_spline_trims(const ValidatedModel &source);
-  /** Carry proofs through a translation if the bounded pole roundoff fits the old tolerance. */
-  void reuse_translated_spline_trims(const ValidatedModel &source,
-                                     const Model &translated,
-                                     Vec3 offset);
+  /** Carry proofs only when stretch and pole roundoff fit the target tolerance. */
+  void reuse_transformed_spline_trims(const ValidatedModel &source,
+                                      const Model &transformed,
+                                      const Affine &matrix);
 
   /** Check independent trim maps on worker threads in the current operation. */
   void enable_parallel_spline_validation();

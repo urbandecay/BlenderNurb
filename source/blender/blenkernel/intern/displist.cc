@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <numeric>
 
@@ -51,6 +52,8 @@
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
+
+#include "geometry_budget.hh"
 
 namespace blender {
 
@@ -1158,13 +1161,50 @@ static bke::GeometrySet evaluate_surface_object(Depsgraph *depsgraph,
 
   BKE_curve_calc_modifiers_pre(depsgraph, scene, ob, deformed_nurbs, deformed_nurbs, for_render);
 
+  const auto budget = bke::geometry_budget(depsgraph, *ob, for_render);
+  int patches = 0;
+  if (budget.triangles) {
+    for (const Nurb &nu : *deformed_nurbs) {
+      patches += int(nu.pntsv > 1 && nu.type == CU_NURBS && BKE_nurb_check_valid_uv(&nu));
+    }
+  }
+
   for (const Nurb &nu : *deformed_nurbs) {
     if (!(for_render || nu.hide == 0) || !BKE_nurb_check_valid_uv(&nu)) {
       continue;
     }
 
-    const int resolu = (for_render && cu->resolu_ren) ? cu->resolu_ren : nu.resolu;
-    const int resolv = (for_render && cu->resolv_ren) ? cu->resolv_ren : nu.resolv;
+    int resolu = (for_render && cu->resolu_ren) ? cu->resolu_ren : nu.resolu;
+    int resolv = (for_render && cu->resolv_ren) ? cu->resolv_ren : nu.resolv;
+
+    if (budget.detail_percent && nu.type == CU_NURBS && nu.pntsv > 1) {
+      resolu = std::min(1024, budget.scaled(resolu));
+      resolv = std::min(1024, budget.scaled(resolv));
+    }
+    if (patches && nu.type == CU_NURBS && nu.pntsv > 1) {
+      const double cells = double(budget.triangles) / (2 * patches);
+      double ratio = double(nu.pntsu) / nu.pntsv;
+      if (budget.adaptive && nu.bp) {
+        double u = 0, v = 0;
+        for (int k = 0; k < nu.pntsu * nu.pntsv; ++k) {
+          if (k % nu.pntsu) {
+            u += len_v3v3(nu.bp[k].vec, nu.bp[k - 1].vec);
+          }
+          if (k >= nu.pntsu) {
+            v += len_v3v3(nu.bp[k].vec, nu.bp[k - nu.pntsu].vec);
+          }
+        }
+        if (u > 0 && v > 0) {
+          ratio = std::clamp(u * nu.pntsu / (v * nu.pntsv), 0.0625, 16.0);
+        }
+      }
+      const int open_u = !(nu.flagu & CU_NURB_CYCLIC);
+      const int open_v = !(nu.flagv & CU_NURB_CYCLIC);
+      const double width = std::min(std::sqrt(cells * ratio), cells / (nu.pntsv - open_v));
+      resolu = std::clamp(int(std::round((width + open_u) / nu.pntsu)), 1, 1024);
+      const double height = cells / std::max(1, nu.pntsu * resolu - open_u);
+      resolv = std::clamp(int(std::round((height + open_v) / nu.pntsv)), 1, 1024);
+    }
 
     if (nu.pntsv == 1) {
       const int len = SEGMENTSU(&nu) * resolu;
@@ -1467,7 +1507,36 @@ static bke::GeometrySet evaluate_curve_type_object(Depsgraph *depsgraph,
 
   BKE_curve_calc_modifiers_pre(depsgraph, scene, ob, deformed_nurbs, deformed_nurbs, for_render);
 
-  BKE_curve_bevelList_make(ob, deformed_nurbs, for_render);
+  const auto budget = bke::geometry_budget(depsgraph, *ob, for_render);
+  if (budget.detail_percent) {
+    for (Nurb &nu : *deformed_nurbs) {
+      if (for_render && cu->resolu_ren) {
+        nu.resolu = cu->resolu_ren;
+      }
+      if (nu.type == CU_NURBS) {
+        nu.resolu = std::min(1024, budget.scaled(nu.resolu));
+      }
+    }
+  }
+  else if (budget.triangles) {
+    int64_t spans = 0;
+    for (const Nurb &nu : *deformed_nurbs) {
+      if (nu.type == CU_NURBS) {
+        spans += SEGMENTSU(&nu);
+      }
+    }
+    const int profile = cu->bevel_radius ? 4 + 2 * cu->bevresol : (cu->extrude ? 1 : 0);
+    for (Nurb &nu : *deformed_nurbs) {
+      if (nu.type == CU_NURBS) {
+        nu.resolu = std::clamp<int64_t>(budget.triangles / std::max<int64_t>(1, spans *
+            std::max(1, 2 * profile)), 1, 1024);
+      }
+      else if (for_render && cu->resolu_ren) {
+        nu.resolu = cu->resolu_ren;
+      }
+    }
+  }
+  BKE_curve_bevelList_make(ob, deformed_nurbs, for_render && !budget.triangles && !budget.detail_percent);
 
   if ((cu->flag & CU_PATH) ||
       DEG_get_eval_flags_for_id(depsgraph, &ob->id) & DAG_EVAL_NEED_CURVE_PATH)
@@ -1480,7 +1549,7 @@ static bke::GeometrySet evaluate_curve_type_object(Depsgraph *depsgraph,
 
   /* no bevel or extrude, and no width correction? */
   if (dlbev.is_empty() && cu->offset == 1.0f) {
-    curve_to_displist(cu, deformed_nurbs, for_render, r_dispbase);
+    curve_to_displist(cu, deformed_nurbs, for_render && !budget.triangles && !budget.detail_percent, r_dispbase);
   }
   else {
     const float widfac = cu->offset - 1.0f;
@@ -1688,6 +1757,7 @@ static bke::GeometrySet evaluate_curve_type_object(Depsgraph *depsgraph,
 static bke::GeometrySet evaluate_native_nurbs_object(Object &object,
                                                      const Curve &curve,
                                                      const bool for_render,
+                                                     const bke::GeometryBudget budget,
                                                      const bke::nurbs::ObjectEvaluation *previous)
 {
   const double evaluation_start = BLI_time_now_seconds();
@@ -1719,10 +1789,48 @@ static bke::GeometrySet evaluate_native_nurbs_object(Object &object,
   evaluation->options = !for_render && prepared && prepared->interactive_preview ?
                             prepared->options :
                             bke::nurbs::curve_preview_options(curve, for_render);
+  const auto defaults = evaluation->options;
+  const bool interactive = !for_render && prepared && prepared->interactive_preview;
+  if (budget.detail_percent && !interactive) {
+    evaluation->options.boundary.segments_per_span = std::min(
+        1024, budget.scaled(defaults.boundary.segments_per_span));
+    evaluation->options.interior_subdivisions = std::min(
+        1024, budget.scaled(defaults.interior_subdivisions));
+  }
+  else if (budget.triangles && !interactive) {
+    double spans = 0;
+    bool linear = true;
+    for (const NurbsSurfaceGeometry &surface : curve.nurbs_eval_source->snapshot->geometry().surfaces) {
+      spans += double(std::max(1, surface.points_u - surface.order_u + 1)) *
+               std::max(1, surface.points_v - surface.order_v + 1);
+      /* A bilinear patch can be a saddle. Only skip interior samples on affine patches. */
+      if (surface.points_num != 4 || surface.points_u != 2 || surface.points_v != 2) {
+        linear = false;
+      }
+      else {
+        const auto *p = surface.points;
+        for (int k = 0; k < 3; ++k) {
+          linear &= p[k].weight == p[3].weight &&
+                    p[0].position[k] - p[1].position[k] == p[2].position[k] - p[3].position[k];
+        }
+      }
+    }
+    const int density = std::clamp(
+        int(std::round(std::sqrt(budget.triangles / (2 * std::max(1.0, spans))))), 1, 256);
+    evaluation->options.boundary.segments_per_span = density;
+    evaluation->options.interior_subdivisions = budget.adaptive && linear ? std::min(2, density) :
+                                                                          density;
+  }
   evaluation->result = bke::nurbs::evaluate_mesh(*curve.nurbs_eval_source->snapshot,
                                                  evaluation->options,
                                                  &evaluation->error,
                                                  prepared ? prepared.get() : previous);
+  if (!evaluation->result && evaluation->options != defaults) {
+    evaluation->options = defaults;
+    evaluation->error.clear();
+    evaluation->result = bke::nurbs::evaluate_mesh(
+        *curve.nurbs_eval_source->snapshot, defaults, &evaluation->error, previous);
+  }
   if (!evaluation->result) {
     NURBS_DEBUG_LOG("object '%s' NURBS evaluation failed after %.3f ms: %s",
                     object.id.name + 2,
@@ -1730,13 +1838,18 @@ static bke::GeometrySet evaluate_native_nurbs_object(Object &object,
                     evaluation->error.c_str());
     return fail(evaluation->error);
   }
-  Mesh *mesh = evaluation->result->mesh.get();
+  /* Keep a material-free display for the next edit evaluation. Mesh evaluation copies
+   * share attribute storage until a writer requests a mutable span. */
+  const bool retain_display = !for_render && object.mode == OB_MODE_EDIT &&
+                              !evaluation->result->is_transform_preview;
+  Mesh *mesh = retain_display ? BKE_mesh_copy_for_eval(*evaluation->result->mesh) :
+                                evaluation->result->mesh.release();
   mesh->mat = MEM_dupalloc(curve.mat);
   mesh->totcol = curve.totcol;
   STRNCPY(mesh->id.name, curve.id.name);
   *(reinterpret_cast<short *>(mesh->id.name)) = ID_ME;
   bke::GeometrySet geometry;
-  geometry.replace_mesh(evaluation->result->mesh.release());
+  geometry.replace_mesh(mesh);
   object.runtime->nurbs_evaluation = std::move(evaluation);
   NURBS_DEBUG_LOG(
       "object '%s' NURBS evaluation completed in %.3f ms; %s, render %d, %d vertices, "
@@ -1774,7 +1887,8 @@ void BKE_displist_make_curveTypes(Depsgraph *depsgraph,
       (original_curve.editnurb != nullptr && original_curve.editnurb->nurbs_edit != nullptr))
   {
     bke::GeometrySet geometry = evaluate_native_nurbs_object(
-        *ob, original_curve, for_render, previous_nurbs_evaluation.get());
+        *ob, original_curve, for_render, bke::geometry_budget(depsgraph, *ob, for_render),
+        previous_nurbs_evaluation.get());
     ob->runtime->geometry_set_eval = new bke::GeometrySet(std::move(geometry));
     return;
   }

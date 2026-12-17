@@ -112,6 +112,7 @@ set(SRC
   intern/fmodifier.cc
   intern/freestyle.cc
   intern/geometry_compare.cc
+  intern/geometry_budget.hh
   intern/geometry_component_curves.cc
   intern/geometry_component_edit_data.cc
   intern/geometry_component_instances.cc
@@ -478,6 +479,7 @@ set(SRC
   BKE_node_tree_zones.hh
   BKE_nurbs_curve_bevel.hh
   BKE_solid_host.hh
+  BKE_solid_preview.hh
   BKE_nurbs_boolean.hh
   BKE_nurbs_construct.hh
   BKE_nurbs_edit.hh

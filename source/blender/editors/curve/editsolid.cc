@@ -35,6 +35,7 @@
 
 #include "BKE_attribute.hh"
 #include "BKE_context.hh"
+#include "BKE_global.hh"
 #include "BKE_customdata.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_editmesh_cache.hh"
@@ -1603,6 +1604,7 @@ bool Session::apply(bContext *C,
       next.display_samples = std::move(samples);
     }
   }
+  const bool certified_append = try_append && source_.validation && next.validation;
   const bool partial = affine && !reuse_topology;
   if (!partial && partial_cache_) {
     BM_mesh_partial_destroy(partial_cache_);
@@ -1622,6 +1624,9 @@ bool Session::apply(bContext *C,
                          candidate.face_sources,
                          &appearance_backup_,
                          reuse_spline_display_ ? &spline_display_cache_ : nullptr);
+  if (applied && certified_append) {
+    bke::solid_host::append_budget_samples(*id_cast<Mesh *>(object_->data), source_.model);
+  }
   if (applied) {
     display_restored_ = false;
   }
@@ -1981,6 +1986,9 @@ static bool patch_extrusion_display(
   update.calc_normals = true;
   update.is_destructive = true;
   EDBM_update(&mesh, &update);
+  /* The edit cage shares the BMesh, but the evaluated Solid owns a snapshot. */
+  DEG_id_tag_update(&mesh.id, ID_RECALC_SYNC_TO_EVAL);
+  WM_event_add_notifier(C, NC_GEOM | ND_DATA, &mesh);
   WM_event_add_notifier(C, NC_GEOM | ND_SELECT, &mesh);
   if (std::getenv("BLENDER_SOLID_PROFILE")) {
     fprintf(stderr, "SOLID_EXTRUSION_PATCH faces=%zu\n", polygons.size());
@@ -2212,23 +2220,19 @@ bool Session::preview_affine(bContext *C, const solid::Affine &m, std::string *e
         } while ((loop = loop->next) != BM_FACE_FIRST_LOOP(f));
       }
     }
+    display_positions_.reserve(bm->totvert);
     for (int i = 0; i < bm->totvert; ++i) {
       const float *p = BM_vert_at_index(bm, i)->co;
       display_positions_.push_back({p[0], p[1], p[2]});
     }
   }
-  if (update_normals && normal_offset >= 0 && display_normals_.empty()) {
-    for (int i = 0; i < bm->totface; ++i) {
-      BMFace *f = BM_face_at_index(bm, i);
-      BMLoop *loop = BM_FACE_FIRST_LOOP(f);
-      do {
-        const float *n = BM_ELEM_CD_GET_FLOAT_P(loop, normal_offset);
-        display_normals_.push_back({n[0], n[1], n[2]});
-      } while ((loop = loop->next) != BM_FACE_FIRST_LOOP(f));
-    }
-  }
+  // A rigid motion preserves triangle indices and geometric normals up to rotation.
+  // Capture the original normals once, alongside positions, to avoid cumulative drift.
+  const bool whole = rigid_selection_ && display_position_mask_.empty();
+  const size_t corners = normal_offset >= 0 ? size_t(bm->totloop) : 0;
+  const size_t normal_count = corners + (whole ? size_t(bm->totvert) + bm->totface : 0);
   if (display_positions_.size() != bm->totvert ||
-      (update_normals && normal_offset >= 0 && display_normals_.size() != bm->totloop))
+      (update_normals && !display_normals_.empty() && display_normals_.size() != normal_count))
     return false;
   if (extrusion_cap_translation_) {
     const bool analytic = bke::solid_host::display_uses_analytic_normals(mesh);
@@ -2286,7 +2290,15 @@ bool Session::preview_affine(bContext *C, const solid::Affine &m, std::string *e
     return true;
   }
   const auto &a = m.columns[0], &b = m.columns[1], &c = m.columns[2];
-  auto position = [&](solid::Vec3 p) { return a * p.x + b * p.y + c * p.z + m.translation; };
+  const auto direction = [&](const solid::Vec3 &p) {
+    return solid::Vec3{a.x * p.x + b.x * p.y + c.x * p.z,
+                       a.y * p.x + b.y * p.y + c.y * p.z,
+                       a.z * p.x + b.z * p.y + c.z * p.z};
+  };
+  const auto position = [&](const solid::Vec3 &p) {
+    const auto q = direction(p);
+    return solid::Vec3{q.x + m.translation.x, q.y + m.translation.y, q.z + m.translation.z};
+  };
   /* Reject overflow before changing any displayed coordinate. */
   for (size_t i = 0; i < display_positions_.size(); ++i) {
     if (!display_position_mask_.empty() && !display_position_mask_[i])
@@ -2300,15 +2312,42 @@ bool Session::preview_affine(bContext *C, const solid::Affine &m, std::string *e
       return false;
     }
   }
+  const bool capture = update_normals && display_normals_.empty();
+  if (capture) {
+    display_normals_.reserve(normal_count);
+  }
+  // Packed in vertex order followed by each face and its corners. Capture and
+  // rotate in one pass, including on the first mouse event.
+  size_t index = 0;
+  const auto rotate_normal = [&](float *target, const bool moving) {
+    if (capture) {
+      display_normals_.push_back({target[0], target[1], target[2]});
+    }
+    const auto &original = display_normals_[index++];
+    if (!moving) {
+      return;
+    }
+    const auto n = direction(original);
+    copy_v3_v3(target, float3(n.x, n.y, n.z));
+  };
   for (int i = 0; i < bm->totvert; ++i) {
     if (!display_position_mask_.empty() && !display_position_mask_[i])
       continue;
     const auto p = position(display_positions_[i]);
-    copy_v3_v3(BM_vert_at_index(bm, i)->co, float3(p.x, p.y, p.z));
+    BMVert *v = BM_vert_at_index(bm, i);
+    copy_v3_v3(v->co, float3(p.x, p.y, p.z));
+    if (whole && update_normals) {
+      rotate_normal(v->no, true);
+    }
   }
-  size_t index = 0;
-  for (int i = 0; update_normals && normal_offset >= 0 && i < bm->totface; ++i) {
+  for (int i = 0; update_normals && (whole || normal_offset >= 0) && i < bm->totface; ++i) {
     BMFace *f = BM_face_at_index(bm, i);
+    if (whole) {
+      rotate_normal(f->no, true);
+      if (normal_offset < 0) {
+        continue;
+      }
+    }
     bool deformed = false;
     if (!rigid_selection_) {
       BMLoop *l = BM_FACE_FIRST_LOOP(f);
@@ -2321,24 +2360,17 @@ bool Session::preview_affine(bContext *C, const solid::Affine &m, std::string *e
     BMLoop *loop = BM_FACE_FIRST_LOOP(f);
     do {
       const bool moving = display_normal_mask_.empty() || display_normal_mask_[index];
-      const auto original = display_normals_[index++];
+      float *target = BM_ELEM_CD_GET_FLOAT_P(loop, normal_offset);
+      rotate_normal(target, moving && !deformed);
       if (deformed) {
-        copy_v3_v3(BM_ELEM_CD_GET_FLOAT_P(loop, normal_offset), f->no);
-        continue;
+        copy_v3_v3(target, f->no);
       }
-      if (!moving)
-        continue;
-      auto n = a * original.x + b * original.y + c * original.z;
-      const double size = solid::length(n);
-      if (size > 0)
-        n = n / size;
-      copy_v3_v3(BM_ELEM_CD_GET_FLOAT_P(loop, normal_offset), float3(n.x, n.y, n.z));
     } while ((loop = loop->next) != BM_FACE_FIRST_LOOP(f));
   }
   display_matrix_ = m;
   display_preview_ = true;
   display_restored_ = false;
-  affine_display_update(C, mesh, update_normals);
+  affine_display_update(C, mesh, update_normals && !whole);
   if (std::getenv("BLENDER_SOLID_PROFILE"))
     fprintf(stderr,
             "%s update_ms=%.3f\n",
@@ -2387,7 +2419,7 @@ static std::shared_ptr<const solid::DisplayMesh> rigid_display_samples(
       for (const int point : display->polygons[i]) {
         moved[point] = true;
       }
-      if (matrix.columns != solid::Affine{}.columns) {
+      if (display->has_analytic_normals && matrix.columns != solid::Affine{}.columns) {
         for (auto &normal : display->corner_normals[i]) {
           const auto n = na * normal.x + nb * normal.y + nc * normal.z;
           const double size = solid::length(n);
@@ -2416,22 +2448,20 @@ bool Session::commit_affine(bContext *C, std::string *error)
   if (!display_preview_)
     return true;
   solid::detail::ScopedParameterCurveProofs parameter_proofs;
-  if (rigid_selection_) {
-    parameter_proofs.enable_parallel_spline_validation();
-  }
-  if (source_.validation && source_.validation->matches(source_.model)) {
+  const auto start = std::chrono::steady_clock::now();
+  const bool validated_components = rigid_selection_ && source_.validation &&
+      source_.validation->matches(source_.model) &&
+      !source_.validation->spline_trim_bounds().empty() &&
+      (!source_.model->affine_source ||
+       source_.selection.vertices.size() == source_.model->vertices.size()) &&
+      (display_matrix_.columns != solid::Affine{}.columns ||
+       display_matrix_.translation != solid::Vec3{});
+  if (!validated_components && source_.validation && source_.validation->matches(source_.model)) {
     parameter_proofs.reuse_verified_spline_trims(*source_.validation);
   }
-  const auto start = std::chrono::steady_clock::now();
-  const bool translate_components = rigid_selection_ && source_.validation &&
-                                    !source_.validation->spline_trim_bounds().empty() &&
-                                    !source_.model->affine_source &&
-                                    source_.selection.vertices.size() < source_.model->vertices.size() &&
-                                    display_matrix_.columns == solid::Affine{}.columns &&
-                                    display_matrix_.translation != solid::Vec3{};
-  auto result = translate_components ?
-                    solid::translate_validated_spline_components(
-                        *source_.validation, source_.selection, display_matrix_.translation, error) :
+  auto result = validated_components ?
+                    solid::transform_validated_spline_components(
+                        *source_.validation, source_.selection, display_matrix_, error) :
                     solid::transform_selected(*source_.model, source_.selection, display_matrix_, error);
   if (!result)
     return false;
@@ -2452,8 +2482,13 @@ bool Session::commit_affine(bContext *C, std::string *error)
                                  revision_};
   next.display_samples = rigid_display_samples(source_, *next.model, display_matrix_);
   Mesh &mesh = *id_cast<Mesh *>(object_->data);
+  const auto committed_model = next.model;
   if (!bke::solid_host::publish(mesh, std::move(next), revision_, error))
     return false;
+  bke::solid_host::transport_budget_samples(mesh, source_.model, [&](const auto &samples) {
+    bke::solid_host::Snapshot sampled{source_.model, source_.selection, revision_, samples};
+    return rigid_display_samples(sampled, *committed_model, display_matrix_);
+  });
   ++revision_;
   display_preview_ = false;
   /* The same BMesh already occupies the confirmed position. Do not replace it. */
@@ -2478,7 +2513,7 @@ bool Session::restore(bContext *C, std::string *error)
       return false;
     /* Translations leave the normals in place. Restore the original floats only
      * when a preview captured them for a rotation or deformation. */
-    if (!display_normals_.empty()) {
+    if (!display_normals_.empty() && (!rigid_selection_ || !display_position_mask_.empty())) {
       Mesh &mesh = *id_cast<Mesh *>(object_->data);
       BMesh *bm = mesh.runtime->edit_mesh->bm;
       const int offset = CustomData_get_offset_named(&bm->ldata, CD_PROP_FLOAT3, "custom_normal");
@@ -3080,7 +3115,15 @@ static wmOperatorStatus extrude_repeat_exec(bContext *C, wmOperator *op)
     }
     if (!used_profile) {
       error.clear();
-      next = solid::extrude_elements(model, selection, delta, &error);
+      if (i == 1 && steps - i >= 2) {
+        next = solid::repeat_planar_cap(model, selection, delta, steps - i);
+      }
+      if (next) {
+        i = steps - 1;
+      }
+      else {
+        next = solid::extrude_elements(model, selection, delta, &error);
+      }
     }
     if (!next)
       break;
@@ -3131,6 +3174,7 @@ class ExtrusionDrag {
 
   BMesh *bmesh_;
   std::vector<Corner> corners_;
+  BMFace *edge_wall_ = nullptr;
   solid::Vec3 initial_offset_;
   solid::Vec3 offset_;
 
@@ -3140,6 +3184,50 @@ class ExtrusionDrag {
   }
 
  public:
+  // A single straight edge makes one quad. Its two new corners can follow
+  // an unconstrained mouse offset without rebuilding the rest of the cage.
+  static std::optional<ExtrusionDrag> create_edge(Mesh &mesh, solid::Vec3 offset)
+  {
+    BMesh &bm = *mesh.runtime->edit_mesh->bm;
+    if (bm.totedgesel != 1 || bm.totvertsel != 2 || bm.totfacesel) {
+      return {};
+    }
+    const auto current = bke::solid_host::read(mesh);
+    if (!current || current->selection.edges.size() != 1) {
+      return {};
+    }
+    const auto &model = *current->model;
+    const auto *edge = solid::edge(model, current->selection.edges.front());
+    if (!edge || solid::curve(model, edge->curve)->kind != solid::CurveKind::Line) {
+      return {};
+    }
+    const int layer = CustomData_get_offset_named(&bm.vdata, CD_PROP_INT32_2D, ".solid_vertex_id");
+    if (layer < 0) {
+      return {};
+    }
+    BMIter iter;
+    BMEdge *top;
+    BM_ITER_MESH (top, &iter, &bm, BM_EDGES_OF_MESH) {
+      if (!BM_elem_flag_test(top, BM_ELEM_SELECT)) {
+        continue;
+      }
+      if (!BM_edge_is_boundary(top) || top->l->f->len != 4) {
+        return {};
+      }
+      ExtrusionDrag drag(bm, offset);
+      drag.edge_wall_ = top->l->f;
+      for (BMVert *v : {top->v1, top->v2}) {
+        const auto id = ed::solid_editor::display_source_id(v, layer);
+        if (id != edge->vertices[0] && id != edge->vertices[1]) {
+          return {};
+        }
+        drag.corners_.push_back({v, solid::vertex(model, id)->position});
+      }
+      return drag;
+    }
+    return {};
+  }
+
   static std::optional<ExtrusionDrag> create(Mesh &mesh,
                                              const solid::DisplayMesh &display,
                                              solid::Vec3 offset,
@@ -3251,11 +3339,18 @@ class ExtrusionDrag {
   {
     const double scale = solid::length(initial_offset_) * solid::length(offset);
     if (!mesh.runtime->edit_mesh || mesh.runtime->edit_mesh->bm != bmesh_ ||
-        !std::isfinite(scale) || solid::dot(initial_offset_, offset) <= 0 ||
+        !std::isfinite(scale) || (!edge_wall_ && (solid::dot(initial_offset_, offset) <= 0 ||
         solid::length(solid::cross(initial_offset_, offset)) >
-            128 * std::numeric_limits<double>::epsilon() * scale)
+            128 * std::numeric_limits<double>::epsilon() * scale)))
     {
       return false;
+    }
+    if (edge_wall_) {
+      const auto span = corners_[1].position - corners_[0].position;
+      if (!(solid::length(solid::cross(span, offset)) >
+            256 * std::numeric_limits<double>::epsilon() * solid::length(span) * solid::length(offset))) {
+        return false;
+      }
     }
     if (offset == offset_) {
       return true;
@@ -3275,6 +3370,23 @@ class ExtrusionDrag {
       copy_v3_v3(corner.vertex->co, float3(position.x, position.y, position.z));
     }
     offset_ = offset;
+    if (edge_wall_) {
+      BM_face_normal_update(edge_wall_);
+      const int layer = CustomData_get_offset_named(&bmesh_->ldata, CD_PROP_FLOAT3, "custom_normal");
+      BMIter iter;
+      BMLoop *loop;
+      BM_ITER_ELEM (loop, &iter, edge_wall_, BM_LOOPS_OF_FACE) {
+        BM_vert_normal_update(loop->v);
+        if (layer >= 0) {
+          copy_v3_v3(BM_ELEM_CD_GET_FLOAT_P(loop, layer), edge_wall_->no);
+        }
+      }
+      ed::solid_editor::affine_display_update(C, mesh, false);
+      if (std::getenv("BLENDER_SOLID_PROFILE")) {
+        fprintf(stderr, "SOLID_EDGE_DRAG\n");
+      }
+      return true;
+    }
     ed::solid_editor::affine_display_update(C, mesh, false, BKE_MESH_BATCH_DIRTY_EXTRUSION_CAP);
     return true;
   }
@@ -3296,6 +3408,7 @@ struct ExtrudeModal {
   bool normal_mouse = false;
   bool per_face_extrude = false;
   bool viewport_navigating = false;
+  bool owns_edit_motion = false;
   bool even_offset_initial = false;
   int selection_mode = 1;
   int method = 0;
@@ -3328,6 +3441,10 @@ struct ExtrudeModal {
 static void cleanup(bContext *C, wmOperator *op)
 {
   auto *data = static_cast<ExtrudeModal *>(op->customdata);
+  if (data && data->owns_edit_motion) {
+    G.moving &= ~G_TRANSFORM_EDIT;
+    DEG_id_tag_update(&id_cast<Mesh *>(data->preview->object().data)->id, ID_RECALC_GEOMETRY);
+  }
   if (data && data->draw_handle_pixel && data->region) {
     ED_region_draw_cb_exit(data->region->runtime->type, data->draw_handle_pixel);
   }
@@ -3369,6 +3486,9 @@ static void update(bContext *C, wmOperator *op)
   Mesh &mesh = *id_cast<Mesh *>(data.preview->object().data);
   const solid::Vec3 sweep = data.profile ? data.profile->normal() * data.distance : data.offset;
   const bool moved_cap = data.extrusion_drag && data.extrusion_drag->update(C, mesh, sweep);
+  if (!moved_cap) {
+    data.extrusion_drag.reset();
+  }
   if (!moved_cap && data.profile) {
     extrusion = data.profile->preview(data.distance,
                                       bke::solid_host::display_uses_analytic_normals(mesh),
@@ -3479,6 +3599,9 @@ static void update(bContext *C, wmOperator *op)
                                               nullptr,
                                               nullptr,
                                               !data.bevel && source.selection.mode == 2);
+        if (candidate_valid && data.owns_edit_motion && source.selection.edges.size() == 1) {
+          data.extrusion_drag = ExtrusionDrag::create_edge(mesh, sweep);
+        }
         if (data.bevel && candidate_valid) {
           data.planar_bevel_preview.reset();
           data.pending_bevel.reset();
@@ -3710,6 +3833,14 @@ static wmOperatorStatus extrude_invoke(bContext *C, wmOperator *op, const wmEven
   data->num.unit_sys = CTX_data_scene(C)->unit.system;
   data->num.unit_type[0] = B_UNIT_LENGTH;
   data->num.val_inc[0] = 0.1f;
+  /* A moving cap is updated in the edit cage. Use that same cage for shading
+   * until cleanup restores the scene's tessellation budget on confirm or cancel. */
+  if (!G.moving && ((data->elements && data->selection_mode == SCE_SELECT_EDGE) ||
+                    data->selection_mode == SCE_SELECT_FACE || data->profile))
+  {
+    data->owns_edit_motion = true;
+    G.moving |= G_TRANSFORM_EDIT;
+  }
   op->customdata = data;
   ED_workspace_status_text(
       C, "Extrude Solid: Move mouse or type distance | LMB/Enter: Confirm | Esc: Cancel");
@@ -3747,6 +3878,20 @@ static wmOperatorStatus extrude_modal(bContext *C, wmOperator *op, const wmEvent
   {
     if (!data.valid) {
       return OPERATOR_RUNNING_MODAL;
+    }
+    if (data.owns_edit_motion && data.elements && data.selection_mode == SCE_SELECT_EDGE &&
+        data.extrusion_drag && data.extrusion_drag->moved())
+    {
+      const auto &source = data.preview->source();
+      std::string error;
+      const auto *validation = data.preview->validate_source(&error);
+      auto final = solid::extrude_elements(
+          *source.model, source.selection, data.offset, &error, validation);
+      if (!final || !data.preview->apply(
+                        C, std::move(*final), &error, true, nullptr, nullptr, nullptr, true)) {
+        BKE_report(op->reports, RPT_ERROR, error.c_str());
+        return OPERATOR_RUNNING_MODAL;
+      }
     }
     if (data.pending_bevel) {
       std::string error;
@@ -4347,20 +4492,203 @@ static wmOperatorStatus bevel_invoke(bContext *C, wmOperator *op, const wmEvent 
   WM_event_add_modal_handler(C, op);
   return OPERATOR_RUNNING_MODAL;
 }
-static wmOperatorStatus delete_exec(bContext *C, wmOperator *op)
+// A logical solid face can span several exact trimmed patches. Keep their
+// parameterizations and topology for subsequent cutting and tessellation.
+static wmOperatorStatus solid_dissolve_exec(bContext *C, wmOperator *op)
+{
+  using namespace solid;
+  std::string error;
+  auto session = ed::solid_editor::Session::begin(C, &error);
+  if (!session) {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  const Model &model = *session->source().model;
+  const Selection &sel = session->source().selection;
+  const bool all = RNA_boolean_get(op->ptr, "use_all") ||
+                   (sel.faces.empty() && sel.edges.empty() && sel.vertices.empty());
+  const bool curves = RNA_boolean_get(op->ptr, "use_curves");
+  const double limit = RNA_float_get(op->ptr, "angle_limit");
+  const std::unordered_set<Id> faces(sel.faces.begin(), sel.faces.end());
+  const std::unordered_set<Id> edges(sel.edges.begin(), sel.edges.end());
+  struct Side {
+    const Face *face;
+    const Coedge *use;
+    const Surface *surface;
+  };
+  std::unordered_map<Id, std::vector<Side>> uses;
+  std::unordered_map<Id, Id> parent;
+  std::unordered_map<Id, const Surface *> surfaces;
+  for (const Surface &s : model.surfaces) {
+    surfaces.emplace(s.id, &s);
+  }
+  for (const Face &f : model.faces) {
+    parent[f.id] = f.group ? f.group : f.id;
+    const auto add = [&](const std::vector<Coedge> &loop) {
+      for (const Coedge &u : loop) {
+        uses[u.edge].push_back({&f, &u, surfaces.at(f.surface)});
+      }
+    };
+    add(f.outer);
+    for (const auto &hole : f.holes) {
+      add(hole);
+    }
+  }
+  const auto root = [&](Id id) {
+    while (parent.at(id) != id) {
+      parent.at(id) = parent.at(parent.at(id));
+      id = parent.at(id);
+    }
+    return id;
+  };
+  const auto normal = [&](const Side &side, const Edge &e, double t) -> Vec3 {
+    const Surface &s = *side.surface;
+    Vec3 n{};
+    if (s.kind == SurfaceKind::Plane) {
+      n = cross(s.u, s.v);
+    }
+    else if (s.kind == SurfaceKind::BSpline && side.use->parameter_curve) {
+      const Vec3 uv = evaluate(*side.use->parameter_curve, t);
+      if (const auto sample = evaluate_spline(*s.spline, uv.x, uv.y)) {
+        n = cross(sample->u_derivative, sample->v_derivative);
+      }
+    }
+    else if (s.kind == SurfaceKind::Ruled && !side.use->parameter_curve) {
+      double x = (t - e.start) / (e.end - e.start);
+      if (side.use->reversed) {
+        x = 1 - x;
+      }
+      const auto i = side.use - side.face->outer.data();
+      const double u = i == 0 ? x : i == 1 ? 1 : i == 2 ? 1 - x : 0;
+      const double v = i == 0 ? 0 : i == 1 ? x : i == 2 ? 1 : 1 - x;
+      n = ruled_normal(s, *curve(model, s.curve), *curve(model, s.other_curve),
+                       std::lerp(s.start, s.end, u), v);
+    }
+    const double size = length(n);
+    return size > 0 ? n * (side.face->orientation / size) : Vec3{};
+  };
+  using Pair = std::pair<Id, Id>;
+  std::vector<Pair> candidates;
+  std::unordered_map<Id, std::unordered_set<Id>> blocked;
+  for (const Edge &e : model.edges) {
+    const auto &sides = uses[e.id];
+    if (sides.size() != 2) {
+      continue;
+    }
+    const Side &a = sides[0], &b = sides[1];
+    const Id p = root(a.face->id), q = root(b.face->id);
+    if (p == q) {
+      continue;
+    }
+    const bool plane = a.surface->kind == SurfaceKind::Plane;
+    bool join = (all || (sel.mode == SCE_SELECT_FACE ?
+                             faces.contains(a.face->id) && faces.contains(b.face->id) :
+                             edges.contains(e.id))) &&
+                plane == (b.surface->kind == SurfaceKind::Plane) && (plane || curves);
+    for (int i = 0; join && i < (plane ? 1 : 9); ++i) {
+      const double t = std::lerp(e.start, e.end, i / 8.0);
+      const Vec3 x = normal(a, e, t), y = normal(b, e, t);
+      join = dot(x, y) > 0 && std::atan2(length(cross(x, y)), dot(x, y)) <= limit + 1e-10;
+    }
+    if (join) {
+      candidates.emplace_back(p, q);
+    }
+    else {
+      blocked[p].insert(q);
+      blocked[q].insert(p);
+    }
+  }
+  // Never swallow a protected crease by walking around it through smooth neighbors.
+  for (const auto &[a, b] : candidates) {
+    Id p = root(a), q = root(b);
+    if (p == q || blocked[p].contains(q)) {
+      continue;
+    }
+    if (blocked[p].size() < blocked[q].size()) {
+      std::swap(p, q);
+    }
+    for (const Id id : blocked[q]) {
+      blocked[id].erase(q);
+      blocked[id].insert(p);
+      blocked[p].insert(id);
+    }
+    blocked.erase(q);
+    parent[q] = p;
+  }
+  Model result = model;
+  result.affine_source.reset();
+  std::unordered_set<Id> anchors;
+  for (const Face &f : result.faces) {
+    const Id anchor = root(f.id);
+    if (anchor != f.id) {
+      anchors.insert(anchor);
+    }
+  }
+  for (Face &f : result.faces) {
+    const Id anchor = root(f.id);
+    if (anchors.contains(anchor)) {
+      f.group = anchor;
+    }
+  }
+  Selection selection = sel;
+  dissolve_partitions(result, selection, all, curves);
+  const int removed_faces = int(model.faces.size() - result.faces.size());
+  const int removed_edges = int(model.edges.size() - result.edges.size());
+  const int removed_vertices = int(model.vertices.size() - result.vertices.size());
+  if (!removed_edges) {
+    BKE_report(op->reports, RPT_INFO, "No compatible solid divisions in selection");
+    return OPERATOR_CANCELLED;
+  }
+  selection = normalize_selection(result, std::move(selection));
+  session->reuse_spline_display();
+  if (!session->apply(C, {std::move(result), std::move(selection)}, &error)) {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  BKE_reportf(op->reports,
+              RPT_INFO,
+              "Removed %d vertices, %d edges and %d face divisions",
+              removed_vertices,
+              removed_edges,
+              removed_faces);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus edit_topology_exec(bContext *C, wmOperator *op, const bool split)
 {
   std::string error;
   auto session = ed::solid_editor::Session::begin(C, &error);
-  auto result = session ? solid::delete_elements(*session->source().model,
-                                                 session->source().selection,
-                                                 solid::DeleteMode(RNA_enum_get(op->ptr, "type")),
-                                                 &error) :
-                          std::nullopt;
+  const auto *validation = session ? session->validate_source(&error) : nullptr;
+  if (!validation) {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  // Splitting and deleting preserve the charts of surviving faces.
+  solid::detail::ScopedSourceValidation checked(*validation);
+  solid::detail::ScopedParameterCurveProofs proofs;
+  proofs.reuse_verified_spline_trims(*validation);
+  const auto &source = session->source();
+  session->reuse_spline_display();
+  auto result = split ? solid::split_elements(*source.model, source.selection, &error) :
+                        solid::delete_elements(*source.model,
+                                               source.selection,
+                                               solid::DeleteMode(RNA_enum_get(op->ptr, "type")),
+                                               &error);
   if (!result || !session->apply(C, std::move(*result), &error)) {
     BKE_report(op->reports, RPT_ERROR, error.c_str());
     return OPERATOR_CANCELLED;
   }
   return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus delete_exec(bContext *C, wmOperator *op)
+{
+  return edit_topology_exec(C, op, false);
+}
+
+static wmOperatorStatus split_exec(bContext *C, wmOperator *op)
+{
+  return edit_topology_exec(C, op, true);
 }
 
 }  // namespace
@@ -4390,6 +4718,22 @@ void SOLID_OT_sketch_add(wmOperatorType *ot)
                          0.01f,
                          100);
   ed::object::add_generic_props(ot, false);
+}
+
+void SOLID_OT_dissolve_limited(wmOperatorType *ot)
+{
+  ot->name = "Limited Dissolve";
+  ot->idname = "SOLID_OT_dissolve_limited";
+  ot->description = "Remove redundant solid edges and vertices on compatible surfaces. "
+                    "With no selection, clean the entire solid";
+  ot->exec = solid_dissolve_exec;
+  ot->poll = solid_edit_poll;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+  RNA_def_float_rotation(ot->srna, "angle_limit", 0, nullptr, 0, 1.569f,
+                         "Max Angle", "Maximum change in surface normal across a seam",
+                         0, 0.523599f);
+  RNA_def_boolean(ot->srna, "use_curves", true, "Curved Surfaces", "Join tangent curved patches");
+  RNA_def_boolean(ot->srna, "use_all", false, "Entire Solid", "Ignore the current selection");
 }
 
 void SOLID_OT_fill(wmOperatorType *ot)
@@ -4620,6 +4964,16 @@ void SOLID_OT_bevel(wmOperatorType *ot)
                "Corner Topology",
                "Odd segment counts require one triangle to keep the patch boundary matched");
 }
+void SOLID_OT_split(wmOperatorType *ot)
+{
+  ot->name = "Split Solid Selection";
+  ot->idname = "SOLID_OT_split";
+  ot->description = "Disconnect the selection in place so it can move independently in this object";
+  ot->poll = solid_edit_poll;
+  ot->exec = split_exec;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
 void SOLID_OT_delete(wmOperatorType *ot)
 {
   ot->name = "Delete Solid Elements";

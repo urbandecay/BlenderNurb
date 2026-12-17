@@ -943,8 +943,6 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
   Vector<uint32_t> points;
   Vector<uint32_t> face_points;
   Vector<uint2> lines;
-  Vector<float3> triangles;
-  Vector<uchar4> triangle_flags;
   const auto &object_evaluation = object.runtime->nurbs_evaluation;
   const Curve &curve_data = *id_cast<const Curve *>(object.data);
   const bool show_control_points = (curve_data.flag & CU_SHOW_NURBS_CONTROL_POINTS) != 0;
@@ -952,9 +950,31 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
   if (!evaluation && object_evaluation && object_evaluation->result) {
     evaluation = &*object_evaluation->result;
   }
-  if (evaluation != nullptr && cache.native_source != nullptr &&
-      evaluation->source == *cache.native_source)
-  {
+  const bool valid = evaluation && cache.native_source && evaluation->source == *cache.native_source;
+  const int64_t corners_num = valid ? 3 * evaluation->preview->triangles.size() : 0;
+  /* Both buffers have a single tightly packed attribute. Write the overlay straight
+   * into requested buffers instead of constructing and copying two temporary arrays. */
+  MutableSpan<float3> triangles;
+  MutableSpan<uchar4> triangle_flags;
+  if (DRW_vbo_requested(cache.edit.face_pos)) {
+    GPUVertFormat format{};
+    GPU_vertformat_attr_add(&format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+    GPU_vertbuf_init_with_format(*cache.edit.face_pos, format);
+    GPU_vertbuf_data_alloc(*cache.edit.face_pos, corners_num);
+    if (corners_num) {
+      triangles = cache.edit.face_pos->data<float3>();
+    }
+  }
+  if (DRW_vbo_requested(cache.edit.face_data)) {
+    GPUVertFormat format{};
+    GPU_vertformat_attr_add(&format, "data", gpu::VertAttrType::UINT_8_8_8_8);
+    GPU_vertbuf_init_with_format(*cache.edit.face_data, format);
+    GPU_vertbuf_data_alloc(*cache.edit.face_data, corners_num);
+    if (corners_num) {
+      triangle_flags = cache.edit.face_data->data<uchar4>();
+    }
+  }
+  if (valid) {
     const auto &boundary = evaluation->preview->boundary;
     const auto &preview = *evaluation->preview;
     const auto &selection = cache.native_source->selection();
@@ -997,22 +1017,35 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
     }
     Vector<double3> boundary_normals(boundary.positions.size(), double3(0));
     Map<int64_t, double3> face_normals;
+    int64_t last_face = 0;
+    double3 *face_normal = nullptr;
+    uchar face_flag = 0;
+    int64_t first_corner = 0;
     for (const auto &triangle : preview.triangles) {
-      const double3 normal = math::cross(
-          preview.position(triangle.points.y) - preview.position(triangle.points.x),
-          preview.position(triangle.points.z) - preview.position(triangle.points.x));
-      face_normals.lookup_or_add(triangle.face_id, double3(0)) += normal;
-      const uchar face_flag =
-          (selection.faces.contains(triangle.face_id) ? VFLAG_FACE_SELECTED : 0) |
-          (groups.face_id(triangle.face_id) == active_face ? VFLAG_FACE_ACTIVE : 0);
+      if (!face_normal || last_face != triangle.face_id) {
+        last_face = triangle.face_id;
+        face_normal = &face_normals.lookup_or_add(last_face, double3(0));
+        face_flag = (selection.faces.contains(last_face) ? VFLAG_FACE_SELECTED : 0) |
+                    (groups.face_id(last_face) == active_face ? VFLAG_FACE_ACTIVE : 0);
+      }
+      const double3 points[3] = {preview.position(triangle.points.x),
+                                 preview.position(triangle.points.y),
+                                 preview.position(triangle.points.z)};
+      const double3 normal = math::cross(points[1] - points[0], points[2] - points[0]);
+      *face_normal += normal;
       for (int corner = 0; corner < 3; corner++) {
         const int index = triangle.points[corner];
         if (index < boundary_normals.size()) {
           boundary_normals[index] += normal;
         }
-        triangles.append(float3(preview.position(index)));
-        triangle_flags.append(uchar4(face_flag, 0, 0, 0));
+        if (!triangles.is_empty()) {
+          triangles[first_corner + corner] = float3(points[corner]);
+        }
+        if (!triangle_flags.is_empty()) {
+          triangle_flags[first_corner + corner] = uchar4(face_flag, 0, 0, 0);
+        }
       }
+      first_corner += 3;
     }
     for (double3 &normal : boundary_normals) {
       normal = math::normalize(normal);
@@ -1126,22 +1159,6 @@ static void native_curve_create_edit_data(const Object &object, CurveBatchCache 
         lines.append({start + i, start + i + 1});
       }
     }
-  }
-  if (DRW_vbo_requested(cache.edit.face_pos)) {
-    GPUVertFormat format{};
-    const uint attr = GPU_vertformat_attr_add(&format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-    GPU_vertbuf_init_with_format(*cache.edit.face_pos, format);
-    GPU_vertbuf_data_alloc(*cache.edit.face_pos, triangles.size());
-    if (!triangles.is_empty()) {
-      GPU_vertbuf_attr_fill(cache.edit.face_pos, attr, triangles.data());
-    }
-  }
-  if (DRW_vbo_requested(cache.edit.face_data)) {
-    GPUVertFormat format{};
-    const uint attr = GPU_vertformat_attr_add(&format, "data", gpu::VertAttrType::UINT_8_8_8_8);
-    GPU_vertbuf_init_with_format(*cache.edit.face_data, format);
-    GPU_vertbuf_data_alloc(*cache.edit.face_data, triangle_flags.size());
-    GPU_vertbuf_attr_fill(cache.edit.face_data, attr, triangle_flags.data());
   }
   if (DRW_vbo_requested(cache.edit.native_normals)) {
     GPUVertFormat format{};

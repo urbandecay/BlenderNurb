@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 
+#include "BLI_function_ref.hh"
 #include "BLI_math_matrix_types.hh"
 #include "SOL_geometry.hh"
 
@@ -19,6 +20,20 @@ struct BlendDataReader;
 }  // namespace blender
 
 namespace blender::bke::solid_host {
+
+std::shared_ptr<const solid::DisplayMesh> budget_samples(
+    const Mesh &mesh, const solid::ValidatedModel &model, int percent, int target,
+    bool adaptive, bool analytic, int reference);
+
+/** Transfer the last viewport sampling layout only after a validated rigid component edit. */
+void transport_budget_samples(
+    const Mesh &mesh,
+    const std::shared_ptr<const solid::Model> &original,
+    FunctionRef<std::shared_ptr<const solid::DisplayMesh>(
+        const std::shared_ptr<const solid::DisplayMesh> &)> transport);
+
+/** Update the active budget display only for a certified append. */
+void append_budget_samples(const Mesh &mesh, const std::shared_ptr<const solid::Model> &original);
 
 struct Snapshot {
   std::shared_ptr<const solid::Model> model;

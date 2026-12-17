@@ -224,6 +224,12 @@ std::optional<EditResult> extrude_elements(const Model &model,
                                            Vec3 offset,
                                            std::string *error = nullptr,
                                            const ValidatedModel *validation = nullptr);
+/** Batch the remaining steps of a translated planar cap on a closed body.
+ * Returns no value when the caller should use ordinary per-step extrusion. */
+std::optional<EditResult> repeat_planar_cap(const Model &model,
+                                             Selection selection,
+                                             Vec3 offset,
+                                             int steps);
 enum class MergeMode { Center, First, Last, Cursor, Distance, Collapse };
 using DuplicateIds = std::vector<std::pair<Id, Id>>;
 /** Copy selected topology with independent identities and shared supports within the copy. */
@@ -268,6 +274,12 @@ std::optional<EditResult> chamfer(const Model &model,
                                   bool vertices_only = false,
                                   std::string *error = nullptr,
                                   BevelCornerStyle corner_style = BevelCornerStyle::Sharp);
+/** Disconnect selected elements in place, copying only shared boundary topology. */
+std::optional<EditResult> split_elements(const Model &model,
+                                         Selection selection,
+                                         std::string *error = nullptr);
+/** Remove selected partitions on common supports from an editable candidate. */
+void dissolve_partitions(Model &model, Selection &selection, bool all, bool curves);
 enum class DeleteMode { Vertices, Edges, Faces, OnlyFaces };
 std::optional<EditResult> delete_elements(const Model &model,
                                           Selection selection,
@@ -361,6 +373,8 @@ std::optional<EditResult> transform_selected(const Model &model,
                                              Selection selection,
                                              const Affine &transform,
                                              std::string *error = nullptr);
+std::optional<EditResult> transform_validated_spline_components(
+    const ValidatedModel &source, Selection selection, const Affine &matrix, std::string *error);
 std::optional<EditResult> translate_validated_spline_components(
     const ValidatedModel &source, Selection selection, Vec3 translation, std::string *error);
 
@@ -422,6 +436,40 @@ std::optional<DisplayMesh> tessellate(const ValidatedModel &model,
                                       bool calculate_normals = true);
 
 struct SplineDisplayCache;
+/** A custom target can refine the segment count in up to five passes. */
+struct BudgetDisplayCache {
+  static constexpr int max_passes = 5;
+  std::array<std::shared_ptr<const SplineDisplayCache>, max_passes> passes;
+  struct Measurement {
+    int segments = 0;
+    int triangles = 0;
+  };
+  std::array<Measurement, max_passes> measurements{};
+  int chosen = -1;
+};
+std::shared_ptr<const DisplayMesh> tessellate_budget_preview(
+    const ValidatedModel &model, int percent, int target, bool adaptive,
+    bool calculate_normals, int reference_triangles, BudgetDisplayCache &cache);
+
+/** Replay the density search for a verified append of straight wires or planar walls. */
+std::optional<DisplayMesh> append_budget_preview(const Model &source,
+                                                 const ValidatedModel &appended,
+                                                 const DisplayMesh &samples,
+                                                 int target,
+                                                 int &reference,
+                                                 BudgetDisplayCache &cache);
+
+/** Single-pass sampling relative to the default display density. */
+std::optional<DisplayMesh> tessellate_detail(const ValidatedModel &model,
+                                             int percent,
+                                             bool calculate_normals);
+
+/** Display-only target. Topology and shared trim requirements take precedence. */
+std::optional<DisplayMesh> tessellate_budget(const ValidatedModel &model,
+                                             int target,
+                                             bool adaptive,
+                                             bool calculate_normals,
+                                             int reference_triangles);
 /** Reuse spline face samples across successive previews with identical chart boundaries. */
 std::shared_ptr<const DisplayMesh> tessellate_preview(
     const ValidatedModel &model,

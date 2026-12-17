@@ -160,6 +160,7 @@ struct Reader {
 
 std::vector<uint8_t> encode(const Model &m, const Selection &input_selection) try
 {
+  detail::ScopedParameterCurveProofs proofs;
   if (!validate_source(m))
     return {};
   const Selection selection = normalize_selection(m, input_selection);
@@ -412,6 +413,7 @@ static std::optional<EditResult> decode_impl(const uint8_t *data,
       throw std::runtime_error("Invalid analytic selection mode");
     s.mode = int(mode);
     s.active = in.integer();
+    detail::ScopedParameterCurveProofs proofs;
     if (version == 10 || version == 12) {
       const uint64_t count = in.integer();
       if (count < 16 || count > detail::max_affine_source_bytes || count > in.size-in.cursor)

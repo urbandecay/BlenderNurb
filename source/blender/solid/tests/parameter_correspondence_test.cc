@@ -405,6 +405,23 @@ void check_piecewise_bezier_correspondence()
   const auto verify = [&](const Curve &candidate, size_t work) {
     return check_parameter_curve(*spatial, candidate, *support, edge, 1e-12, nullptr, nullptr, work);
   };
+  // One spatial parabola with a two-piece chart, as produced by rounded Booleans.
+  const auto parabola = bspline_curve(
+      {2, {0, 0, 0, 1, 1, 1}, {{0, 0, 0}, {.5, 0, 0}, {1, 1, 0}}, {1, 1, 1}});
+  RationalBSplineCurve pieces{2, {0, 0, 0, .5, .5, 1, 1, 1},
+                              {{0, 0, 0}, {.25, 0, 0}, {.5, .25, 0}, {.75, .5, 0}, {1, 1, 0}},
+                              {1, 1, 1, 1, 1}};
+  const auto split_map = bspline_curve(pieces);
+  require(parabola && split_map, "Could not construct the split chart");
+  const auto split_proof = check_parameter_curve(
+      *parabola, *split_map, *support, edge, 1e-12, nullptr, nullptr, 2);
+  require(split_proof.status == ParameterCurveStatus::Verified && split_proof.visited == 2,
+          "A single carrier should need one proof per chart span");
+  pieces.poles[3].y += .01;
+  const auto wrong_map = bspline_curve(pieces);
+  require(wrong_map && check_parameter_curve(*parabola, *wrong_map, *support, edge, 1e-12)
+                           .status != ParameterCurveStatus::Verified,
+          "The second chart span must agree with the carrier in its interior");
   const auto checked = verify(*map, 2);
   require(checked.status == ParameterCurveStatus::Verified && checked.visited == 2,
           "The correspondence proof did not certify both reversed Bézier spans");

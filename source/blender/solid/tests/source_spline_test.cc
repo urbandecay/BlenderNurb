@@ -174,6 +174,17 @@ void check_stored_surface()
               encode(loaded->model, loaded->selection) == bytes,
           "Trimmed rational surface or selection changed on reload");
 
+  const auto wire = delete_elements(loaded->model, loaded->selection, DeleteMode::OnlyFaces);
+  require(wire && wire->model.faces.empty() && wire->model.surfaces.empty() &&
+              wire->model.edges.size() == 4 && wire->model.vertices.size() == 4 &&
+              wire->model.curves.size() == 4 && validate_source(wire->model),
+          "Only Faces must retain the curved boundary of a stored spline patch");
+  const auto removed = delete_elements(loaded->model, loaded->selection, DeleteMode::Faces);
+  require(removed && removed->model.faces.empty() && removed->model.surfaces.empty() &&
+              removed->model.edges.empty() && removed->model.vertices.empty() &&
+              removed->model.curves.empty() && validate_source(removed->model),
+          "Faces must remove the unused boundary of a stored spline patch");
+
   Affine move;
   move.translation = {1024, -256, 80};
   const auto moved = transform_selected(loaded->model, loaded->selection, move);

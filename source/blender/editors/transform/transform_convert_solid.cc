@@ -11,6 +11,11 @@
 
 #include "BKE_context.hh"
 #include "BKE_report.hh"
+#include "BKE_solid_preview.hh"
+#include "DEG_depsgraph.hh"
+#include "DNA_view3d_types.h"
+#include "WM_api.hh"
+#include "WM_types.hh"
 #include "BLI_math_matrix.h"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.h"
@@ -30,6 +35,19 @@ struct SolidTransform {
   double3 offset = double3(0);
   double3x3 linear = double3x3::identity();
   bool changed = false;
+  std::optional<solid::Affine> pending;
+  void clear_preview()
+  {
+    if (pending) {
+      bke::solid_drag_preview = {};
+      pending.reset();
+      DEG_id_tag_update(&session->object().id, ID_RECALC_TRANSFORM);
+    }
+  }
+  ~SolidTransform()
+  {
+    clear_preview();
+  }
   std::chrono::steady_clock::time_point profile_last_face_update{};
   size_t profile_face_update_count = 0;
 };
@@ -188,6 +206,7 @@ void recalc_solid(TransInfo *t)
     };
     std::string error;
     if (t->state == TRANS_CANCEL) {
+      data->clear_preview();
       if (data->changed && !data->session->restore(t->context, &error))
         BKE_report(t->reports, RPT_ERROR, error.c_str());
       data->changed = false;
@@ -210,6 +229,26 @@ void recalc_solid(TransInfo *t)
     for (int i = 0; i < 3; ++i)
       matrix.columns[i] = {local[i].x, local[i].y, local[i].z};
     matrix.translation = {translation.x, translation.y, translation.z};
+    const View3D *view = CTX_wm_view3d(t->context);
+    if (view && (t->flag & T_MODAL) && !data->session->has_affine_preview() &&
+        ELEM(view->shading.type, OB_WIRE, OB_SOLID) && tc->obedit->modifiers.is_empty() &&
+        source.selection.vertices.size() == source.model->vertices.size() &&
+        data->session->can_preview_affine(matrix) && (!data->changed || data->pending))
+    {
+      float4x4 preview = float4x4::identity();
+      for (int i = 0; i < 3; ++i) {
+        preview[i].xyz() = float3(local[i]);
+      }
+      preview.location() = float3(translation);
+      bke::solid_drag_preview = {tc->obedit, CTX_data_depsgraph_pointer(t->context), preview};
+      data->pending = matrix;
+      data->changed = true;
+      DEG_id_tag_update(&tc->obedit->id, ID_RECALC_TRANSFORM);
+      WM_event_add_notifier(t->context, NC_OBJECT | ND_TRANSFORM, tc->obedit);
+      log_face_update("rigid_draw", &matrix);
+      continue;
+    }
+    data->clear_preview();
     if (data->session->can_preview_affine(matrix)) {
       if (data->session->preview_affine(t->context, matrix, &error)) {
         data->changed = true;
@@ -262,6 +301,15 @@ void finish_solid(bContext *C, TransInfo *t)
     if (!data || !data->changed)
       continue;
     std::string error;
+    if (data->pending) {
+      const auto final = *data->pending;
+      data->clear_preview();
+      if (!data->session->preview_affine(C, final, &error)) {
+        BKE_report(t->reports, RPT_ERROR, "Could not apply the solid preview");
+        t->state = TRANS_CANCEL;
+        continue;
+      }
+    }
     if (!data->session->commit_affine(C, &error)) {
       BKE_report(t->reports, RPT_ERROR, error.c_str());
       data->session->restore(C, nullptr);

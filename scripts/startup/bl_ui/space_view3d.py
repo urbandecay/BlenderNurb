@@ -1875,6 +1875,13 @@ class VIEW3D_MT_solid_draw(Menu):
                 layout.operator("wm.tool_set_by_id", text=label).name = "builtin.mesh_sketch_" + kind
 
 
+class VIEW3D_MT_solid_clean(Menu):
+    bl_label = "Clean Up"
+
+    def draw(self, _context):
+        self.layout.operator("solid.dissolve_limited", text="Limited Dissolve")
+
+
 class VIEW3D_MT_edit_solid(Menu):
     bl_label = "Solid"
 
@@ -1892,9 +1899,11 @@ class VIEW3D_MT_edit_solid(Menu):
         layout.operator("curve.trim_sheet")
         layout.operator("solid.fill", text="Fill Profile")
         layout.operator("solid.duplicate_move", text="Duplicate")
+        layout.operator("solid.split", text="Split Selection")
         layout.operator_menu_enum("solid.merge", "type", text="Merge")
         layout.operator("solid.bevel", text="Bevel Edges")
         layout.operator("solid.bevel", text="Bevel Vertices").vertices_only = True
+        layout.menu("VIEW3D_MT_solid_clean")
         layout.operator_menu_enum("solid.delete", "type", text="Delete")
         layout.separator()
         layout.menu("VIEW3D_MT_solid_draw")
@@ -6949,6 +6958,7 @@ classes = (
     VIEW3D_MT_lattice_add,
     VIEW3D_MT_solid_add,
     VIEW3D_MT_solid_draw,
+    VIEW3D_MT_solid_clean,
     VIEW3D_MT_edit_solid,
     VIEW3D_MT_add,
     VIEW3D_MT_image_add,

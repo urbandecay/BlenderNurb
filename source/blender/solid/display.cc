@@ -202,6 +202,105 @@ struct SplineDisplayRectangle {
   std::array<bool, 4> reversed{};
 };
 
+// Boolean cuts can leave many thin trims on the same quarter-cylinder.
+// Count angular samples over the trimmed interval of each patch.
+// Only reduce sampling for a single circular quadratic span with parallel rulings.
+struct TrimRange {
+  std::shared_ptr<const Curve> chart;
+  double start, end, low, high;
+};
+using TrimRanges = std::unordered_map<Id, TrimRange>;
+
+static int trimmed_round_segments(const Face &face,
+                                  const RationalBSplineSurface &s,
+                                  const IdIndex<Edge> &edges,
+                                  const double angle_step,
+                                  const int fallback,
+                                  const TrimRanges *previous,
+                                  TrimRanges *cache)
+{
+  if (s.u_degree != 2 || s.u_count != 3 || s.v_degree != 1 || s.v_count != 2 ||
+      s.u_knots.front() != s.u_knots[2] || s.u_knots.back() != s.u_knots[3] ||
+      s.v_knots.front() != s.v_knots[1] || s.v_knots.back() != s.v_knots[2] ||
+      !face.holes.empty() || s.weights[0] != 1 || s.weights[2] != 1 ||
+      std::abs(s.weights[1] - std::sqrt(.5)) > 1e-10)
+  {
+    return fallback;
+  }
+  const Vec3 rail = s.poles[3] - s.poles[0];
+  const double size = length(rail);
+  if (!(size > 0)) {
+    return fallback;
+  }
+  const Vec3 axis = rail / size;
+  const auto radial = [&](Vec3 v) { return v - axis * dot(axis, v); };
+  const Vec3 a = radial(s.poles[1] - s.poles[0]);
+  const Vec3 b = radial(s.poles[2] - s.poles[1]);
+  const double radius = length(a);
+  if (!(radius > 0) || std::abs(length(b) - radius) > 1e-8 * radius ||
+      std::abs(dot(a, b)) > 1e-8 * radius * radius)
+  {
+    return fallback;
+  }
+  for (int i = 0; i < 3; ++i) {
+    const Vec3 delta = s.poles[i + 3] - s.poles[i];
+    if (s.weights[i] != s.weights[i + 3] || dot(delta, axis) <= 0 ||
+        length(radial(delta)) > 1e-8 * radius)
+    {
+      return fallback;
+    }
+  }
+  double low = INFINITY, high = -INFINITY;
+  for (const Coedge &use : face.outer) {
+    const Edge &edge = *edges.at(use.edge);
+    if (!use.parameter_curve) {
+      return fallback;
+    }
+    // A full positive-weight spline lies inside its control hull. For the
+    // display density we only need a conservative U extent, not an interval
+    // evaluation of every knot span. Partial trims still use restricted bounds.
+    const Curve &chart = *use.parameter_curve;
+    if (chart.kind == CurveKind::BSpline && chart.spline &&
+        std::min(edge.start, edge.end) == chart.spline->knots.front() &&
+        std::max(edge.start, edge.end) == chart.spline->knots.back())
+    {
+      for (Vec3 pole : chart.spline->poles) {
+        low = std::min(low, pole.x);
+        high = std::max(high, pole.x);
+      }
+      continue;
+    }
+    // The chart is immutable. A split or deletion only changes a few edge uses.
+    if (previous) {
+      const auto it = previous->find(use.edge);
+      if (it != previous->end() && it->second.chart == use.parameter_curve &&
+          it->second.start == edge.start && it->second.end == edge.end)
+      {
+        low = std::min(low, it->second.low);
+        high = std::max(high, it->second.high);
+        if (cache) {
+          cache->insert_or_assign(use.edge, it->second);
+        }
+        continue;
+      }
+    }
+    const auto bounds = bound_curve(*use.parameter_curve, edge.start, edge.end);
+    if (!bounds) {
+      return fallback;
+    }
+    if (cache) {
+      cache->insert_or_assign(use.edge, TrimRange{use.parameter_curve, edge.start, edge.end,
+                                                 bounds->min.x, bounds->max.x});
+    }
+    low = std::min(low, bounds->min.x);
+    high = std::max(high, bounds->max.x);
+  }
+  // Peak angular speed of the rational quarter arc is 4 tan(pi/8).
+  const double span = (high - low) / (s.u_knots[3] - s.u_knots[2]);
+  const double count = span * (4 * (std::sqrt(2.) - 1)) / angle_step;
+  return count > 0 && count < fallback ? std::max(4, int(std::ceil(count))) : fallback;
+}
+
 static int spline_ruling_segments(const RationalBSplineSurface &surface, int axis)
 {
   const size_t stride = axis == 0 ? 1 : surface.u_count;
@@ -569,7 +668,8 @@ static bool tessellate_mapped_face(const Face &face,
                                    const auto &polygon,
                                    std::string *error,
                                    double cone_angle_step = 0,
-                                   bool prefer_grid = false)
+                                   bool prefer_grid = false,
+                                   const std::vector<std::vector<Id>> *owners = nullptr)
 {
   const Vec3 origin{domain.min[0], domain.min[1], 0};
   const Vec3 extent{domain.max[0] - origin.x, domain.max[1] - origin.y, 0};
@@ -715,6 +815,17 @@ static bool tessellate_mapped_face(const Face &face,
         // face-local vertex rather than sharing it with an adjacent face.
         const bool boundary_diagonal = size_t(a) < boundary_vertex_count &&
                                        size_t(b) < boundary_vertex_count;
+        /* At minimum density a diagonal can run across the whole patch. Only
+         * split it when another face could create the same edge. */
+        if (owners && boundary_diagonal) {
+          const auto &other = (*owners)[display_indices[b]];
+          const bool shared = std::ranges::any_of((*owners)[display_indices[a]], [&](Id id) {
+            return id != face.id && std::ranges::find(other, id) != other.end();
+          });
+          if (!shared) {
+            continue;
+          }
+        }
         if (length_ratio > priority && (boundary_diagonal || length_ratio > 1 + 1e-10)) {
           side = j;
           priority = length_ratio;
@@ -1078,6 +1189,11 @@ struct SplineDisplayCache {
     }
   };
   int resolution = 0;
+  // Exact repeat evaluations can also skip rebuilding the polygon arrays.
+  std::weak_ptr<const Model> budget_source;
+  int budget_segments = 0;
+  bool budget_adaptive = false;
+  TrimRanges ranges;
   std::unordered_map<Id, Patch> patches;
   std::shared_ptr<const DisplayMesh> samples;
 };
@@ -1155,16 +1271,18 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
                                                   bool refine_planar_rims,
                                                   bool &retry_planar_rims,
                                                   const SplineDisplayCache *previous,
-                                                  SplineDisplayCache *cache)
+                                                  SplineDisplayCache *cache,
+                                                  bool adaptive,
+                                                  bool budgeted)
 {
   const bool log_breakdown = std::getenv("BLENDER_BEVEL_PROFILE") != nullptr;
-  segments = std::clamp(segments, 8, 4096);
+  segments = std::clamp(segments, budgeted ? 6 : 8, 4096);
   /* Source bevel divisions describe editable faces. Display sampling must still follow
    * their exact curved supports, even when a corner has only a few source quads. */
   if (std::any_of(model.surfaces.begin(), model.surfaces.end(), [](const Surface &s) {
         return s.kind == SurfaceKind::Sphere;
       }))
-    segments = std::max(segments, 128);
+    segments = std::max(segments, budgeted ? 8 : 128);
   DisplayMesh mesh;
   mesh.has_analytic_normals = calculate_normals;
   std::unordered_map<Id, int> vertices;
@@ -1182,6 +1300,7 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
   std::unordered_map<Id, int> ruled_rails;
   std::unordered_map<Id, SplineDisplayRectangle> spline_rectangles;
   std::unordered_map<Id, int> spline_rails;
+  std::unordered_map<Id, int> round_segments;
   std::unordered_set<Id> full_spline_sampling;
   std::unordered_map<Id, int> minimum_segments;
   /* Build the index before inspecting faces: the generic ID helpers scan the model. */
@@ -1191,7 +1310,7 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
   ruled_rails.reserve(model.edges.size());
   std::array<size_t, size_t(SurfaceKind::BSpline) + 1> source_faces_by_kind{};
   std::array<size_t, size_t(SurfaceKind::BSpline) + 1> display_faces_by_kind{};
-  const int spline_resolution = std::clamp(segments / 4, 4, 32);
+  const int spline_resolution = std::clamp(segments / 4, budgeted ? 1 : 4, budgeted ? 64 : 32);
   if (cache) {
     cache->patches.clear();
     cache->resolution = spline_resolution;
@@ -1215,9 +1334,18 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
     if (log_breakdown) {
       source_faces_by_kind[size_t(face_surface.kind)]++;
     }
+    int round_count = spline_resolution;
     std::array<Id, 4> compact_rails{};
     if (face_surface.kind == SurfaceKind::BSpline) {
       const auto &spline = *face_surface.spline;
+      if (adaptive) {
+        round_count = trimmed_round_segments(f, spline, edges, cone_angle_step, spline_resolution,
+                                              previous ? &previous->ranges : nullptr,
+                                              cache ? &cache->ranges : nullptr);
+      }
+      if (round_count < spline_resolution) {
+        round_segments.emplace(f.id, round_count);
+      }
       const int ruling = spline.v_degree == 1 && spline.v_count == 2 ? 1 :
                          spline.u_degree == 1 && spline.u_count == 2 ? 0 : -1;
       const bool curved_section = spline.v_degree == 2 && spline.v_count == 3 &&
@@ -1274,7 +1402,19 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         if (has_spline && face_surface.kind != SurfaceKind::Plane &&
             std::ranges::find(compact_rails, use.edge) == compact_rails.end())
         {
-          full_spline_sampling.insert(use.edge);
+          // Both sides must agree on one shared path. Keep fitted and multi-span
+          // borders at full density, including all their existing knot samples.
+          const Curve &curve = *curves.at(edges.at(use.edge)->curve);
+          if (round_count < spline_resolution &&
+              (kind == CurveKind::Line ||
+               (curve.spline && curve.spline->degree <= 2 &&
+                curve.spline->poles.size() == size_t(curve.spline->degree + 1))))
+          {
+            spline_rails[use.edge] = std::max(spline_rails[use.edge], round_count);
+          }
+          else {
+            full_spline_sampling.insert(use.edge);
+          }
         }
         has_conic_border |= kind == CurveKind::Conic;
         if (face_surface.kind == SurfaceKind::Cone && kind == CurveKind::BSpline &&
@@ -1287,7 +1427,7 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
             minimum = std::max(minimum, int(std::ceil(angle / cone_angle_step)));
           }
         }
-        if (face_surface.kind == SurfaceKind::Plane && loop.size() < 3 &&
+        if ((face_surface.kind == SurfaceKind::Plane || segments < 8) && loop.size() < 3 &&
             kind != CurveKind::Line)
         {
           // Even a very short arc can bound real material against its chord.
@@ -1451,6 +1591,30 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
   }
   const size_t boundary_sample_count = mesh.positions.size();
   std::optional<std::vector<std::vector<Id>>> boundary_face_owners;
+  const auto ensure_boundary_owners = [&]() {
+    if (!boundary_face_owners) {
+      boundary_face_owners.emplace(boundary_sample_count);
+      for (const Face &face : model.faces) {
+        const auto collect = [&](const std::vector<Coedge> &loop) {
+          for (const Coedge &use : loop) {
+            for (int index : paths.at(use.edge)) {
+              auto &owners = (*boundary_face_owners)[index];
+              if (owners.empty() || owners.back() != face.id) {
+                owners.push_back(face.id);
+              }
+            }
+          }
+        };
+        collect(face.outer);
+        for (const auto &hole : face.holes) {
+          collect(hole);
+        }
+      }
+    }
+  };
+  if (spline_resolution == 1) {
+    ensure_boundary_owners();
+  }
   const auto append_polygon = [&](std::vector<int> points,
                                   std::vector<Vec3> normals,
                                   const Face &f,
@@ -1510,19 +1674,22 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
     const auto sample = [&](SurfaceUV uv) {
       return evaluate_spline(spline, uv[0], uv[1], message);
     };
+    const auto &counts = std::as_const(round_segments);
+    const auto count = counts.find(face.id);
     return tessellate_mapped_face(face,
                                   domain,
                                   sample,
                                   edges,
                                   paths,
                                   edge_parameters,
-                                  spline_resolution,
+                                  count == counts.end() ? spline_resolution : count->second,
                                   calculate_normals,
                                   append_point,
                                   append_face,
                                   message,
                                   /*cone_angle_step=*/0,
-                                  /*prefer_grid=*/true);
+                                  /*prefer_grid=*/true,
+                                  spline_resolution == 1 ? &*boundary_face_owners : nullptr);
   };
   struct SplineFaceSamples {
     struct Polygon {
@@ -2114,25 +2281,7 @@ static std::optional<DisplayMesh> tessellate_impl(const Model &model,
         return {};
       }
       double step = period / std::max(4, segments);
-      if (!boundary_face_owners) {
-        boundary_face_owners.emplace(boundary_sample_count);
-        for (const Face &face : model.faces) {
-          const auto collect = [&](const std::vector<Coedge> &loop) {
-            for (const Coedge &use : loop) {
-              for (int index : paths.at(use.edge)) {
-                auto &owners = (*boundary_face_owners)[index];
-                if (owners.empty() || owners.back() != face.id) {
-                  owners.push_back(face.id);
-                }
-              }
-            }
-          };
-          collect(face.outer);
-          for (const auto &hole : face.holes) {
-            collect(hole);
-          }
-        }
-      }
+      ensure_boundary_owners();
       std::set<std::pair<int, int>> boundary_segments;
       // Retain boundary samples shared with neighboring faces. A rational arc
       // need not advance uniformly in theta under its native parameterization.
@@ -2425,15 +2574,17 @@ static std::optional<DisplayMesh> tessellate_checked(const Model &model,
                                                       std::string *error,
                                                       bool calculate_normals,
                                                       const SplineDisplayCache *previous = nullptr,
-                                                      SplineDisplayCache *cache = nullptr)
+                                                      SplineDisplayCache *cache = nullptr,
+                                                      bool adaptive = true,
+                                                      bool budgeted = false)
 {
   bool retry = false;
   std::string message;
   auto mesh = tessellate_impl(
-      model, segments, &message, calculate_normals, false, retry, previous, cache);
+      model, segments, &message, calculate_normals, false, retry, previous, cache, adaptive, budgeted);
   if (!mesh && retry) {
     mesh = tessellate_impl(
-        model, segments, &message, calculate_normals, true, retry, previous, cache);
+        model, segments, &message, calculate_normals, true, retry, previous, cache, adaptive, budgeted);
   }
   if (!mesh && error) {
     *error = std::move(message);
@@ -2453,6 +2604,164 @@ std::optional<DisplayMesh> tessellate(const ValidatedModel &model, int segments,
                                       std::string *error, bool calculate_normals)
 {
   return tessellate_checked(model.model(), segments, error, calculate_normals);
+}
+
+static int detail_segments(const ValidatedModel &model, const int percent)
+{
+  const auto &surfaces = model.model().surfaces;
+  const bool sphere = std::any_of(surfaces.begin(), surfaces.end(), [](const Surface &s) {
+    return s.kind == SurfaceKind::Sphere;
+  });
+  int segments = ((sphere ? 128 : 64) * percent + 50) / 100;
+  /* Keep the analytic patch boundaries, using a single span per short trim at Low. */
+  if (percent <= 25) {
+    segments = sphere ? 12 : 6;
+  }
+  else if (percent < 100 && !sphere &&
+      std::any_of(surfaces.begin(), surfaces.end(), [](const Surface &s) {
+        return s.kind == SurfaceKind::BSpline;
+      }))
+  {
+    segments = 8;
+  }
+  return segments;
+}
+
+static int count_display_triangles(const DisplayMesh &display)
+{
+  int count = 0;
+  for (const auto &polygon : display.polygons) {
+    count += std::max(0, int(polygon.size()) - 2);
+  }
+  return count;
+}
+
+template<typename Sample, typename Count = decltype(&count_display_triangles)>
+static auto choose_display_density(const ValidatedModel &model, int percent, int target,
+                                   int reference_triangles, const Sample &sample,
+                                   Count count_triangles = count_display_triangles,
+                                   BudgetDisplayCache *record = nullptr)
+{
+  if (percent > 0) {
+    const int segments = detail_segments(model, percent);
+    auto display = sample(segments, 0);
+    return !display && segments < 8 ? sample(8, 0) : display;
+  }
+  // Refinement grows approximately quadratically. Measure actual triangles after each
+  // pass, including n-gons, since trims, minimum ring counts and planar faces vary.
+  int lo = 6, hi = 256;
+  int segments = std::clamp(int(std::round(64 * std::sqrt(double(target) /
+                              std::max(1, reference_triangles)))), lo, hi);
+  decltype(sample(segments, 0)) best;
+  int best_error = std::numeric_limits<int>::max();
+  for (int pass = 0; pass < BudgetDisplayCache::max_passes && lo <= hi; ++pass) {
+    auto display = sample(segments, pass);
+    if (!display) {
+      if (segments < 8 && hi >= 8) {
+        segments = lo = 8;
+        continue;
+      }
+      break;
+    }
+    const int count = count_triangles(*display);
+    if (record) {
+      record->measurements[pass] = {segments, count};
+    }
+    const int error = std::abs(target - count);
+    if (error < best_error) {
+      best_error = error;
+      best = std::move(display);
+      if (record) {
+        record->chosen = pass;
+      }
+    }
+    if (error <= target / 20 || count == 0) {
+      break;
+    }
+    if (count > target) {
+      hi = segments - 1;
+    }
+    else {
+      lo = segments + 1;
+    }
+    if (lo > hi) {
+      break;
+    }
+    segments = std::clamp(int(std::round(segments * std::sqrt(double(target) / count))), lo, hi);
+  }
+  return best;
+}
+
+std::optional<DisplayMesh> tessellate_detail(const ValidatedModel &model,
+                                             const int percent,
+                                             const bool calculate_normals)
+{
+  return choose_display_density(model, percent, 0, 0, [&](int segments, int) {
+    return tessellate_checked(
+        model.model(), segments, nullptr, calculate_normals, nullptr, nullptr, true, true);
+  });
+}
+
+std::optional<DisplayMesh> tessellate_budget(const ValidatedModel &model,
+                                             const int target,
+                                             const bool adaptive,
+                                             const bool calculate_normals,
+                                             const int reference_triangles)
+{
+  return choose_display_density(model, 0, target, reference_triangles, [&](int segments, int) {
+    return tessellate_checked(
+        model.model(), segments, nullptr, calculate_normals, nullptr, nullptr, adaptive, true);
+  });
+}
+
+std::shared_ptr<const DisplayMesh> tessellate_budget_preview(
+    const ValidatedModel &model, int percent, int target, bool adaptive,
+    bool calculate_normals, int reference_triangles, BudgetDisplayCache &cache)
+{
+  int used = 0;
+  const auto sample = [&](int segments, int pass) -> std::shared_ptr<const DisplayMesh> {
+    used = pass + 1;
+    auto &previous = cache.passes[pass];
+    // Adaptive sampling can change the interior grid even for identical rims.
+    if (previous && (previous->budget_segments != segments ||
+                     previous->budget_adaptive != adaptive))
+    {
+      previous.reset();
+    }
+    if (previous &&
+        previous->samples->has_analytic_normals == calculate_normals &&
+        previous->budget_source.lock() == model.shared_model())
+    {
+      return previous->samples;
+    }
+    auto next = std::make_shared<SplineDisplayCache>();
+    auto display = tessellate_checked(model.model(), segments, nullptr, calculate_normals,
+                                       previous.get(), next.get(), adaptive, true);
+    if (!display) {
+      return {};
+    }
+    auto samples = std::make_shared<const DisplayMesh>(std::move(*display));
+    // Avoid retaining large intermediate meshes from high resolution searches.
+    if (!next->patches.empty() && samples->polygons.size() <= 200000) {
+      next->budget_source = model.shared_model();
+      next->budget_segments = segments;
+      next->budget_adaptive = adaptive;
+      next->samples = samples;
+      previous = std::move(next);
+    }
+    else {
+      previous.reset();
+    }
+    return samples;
+  };
+  cache.chosen = -1;
+  cache.measurements = {};
+  auto result = choose_display_density(
+      model, percent, target, reference_triangles, sample, count_display_triangles, &cache);
+  for (int i = used; i < BudgetDisplayCache::max_passes; ++i) {
+    cache.passes[i].reset();
+  }
+  return result;
 }
 
 std::shared_ptr<const DisplayMesh> tessellate_preview(
@@ -2739,6 +3048,77 @@ std::optional<DisplayMesh> tessellate_appended(const Model &source,
   }
 
   order_display_points(result);
+  return result;
+}
+
+std::optional<DisplayMesh> append_budget_preview(const Model &source,
+                                                 const ValidatedModel &appended,
+                                                 const DisplayMesh &samples,
+                                                 const int target,
+                                                 int &reference,
+                                                 BudgetDisplayCache &cache)
+{
+  const Model &out = appended.model();
+  const IdIndex<Curve> curves(out.curves);
+  const IdIndex<Edge> edges(out.edges);
+  const IdIndex<Surface> surfaces(out.surfaces);
+  for (size_t i = source.edges.size(); i < out.edges.size(); ++i) {
+    if (curves.at(out.edges[i].curve)->kind != CurveKind::Line) {
+      return {};
+    }
+  }
+  int delta = 0;
+  for (size_t i = source.faces.size(); i < out.faces.size(); ++i) {
+    const Face &face = out.faces[i];
+    if (!face.holes.empty() || face.outer.size() != 4 ||
+        surfaces.at(face.surface)->kind != SurfaceKind::Plane) {
+      return {};
+    }
+    for (const Coedge &use : face.outer) {
+      if (curves.at(edges.at(use.edge)->curve)->kind != CurveKind::Line) {
+        return {};
+      }
+    }
+    delta += 2;
+  }
+  // Each new straight quad contributes two triangles at every density. Any
+  // unmeasured pass or a different winner requires normal adaptive sampling.
+  if (target > 0 && delta > 0) {
+    if (cache.chosen < 0) {
+      return {};
+    }
+    bool complete = true;
+    auto predict = [&](int segments, int pass) -> std::optional<int> {
+      if (cache.measurements[pass].segments != segments) {
+        complete = false;
+        return {};
+      }
+      return pass;
+    };
+    const auto chosen = choose_display_density(
+        appended, 0, target, reference + delta, predict,
+        [&](int pass) { return cache.measurements[pass].triangles + delta; });
+    if (!complete || !chosen || *chosen != cache.chosen) {
+      return {};
+    }
+  }
+  // The join also verifies sampling and identity of any existing shared rim.
+  auto result = tessellate_appended(source, out, samples);
+  if (!result || result->polygons.size() > 200000 ||
+      result->polygons.size() != samples.polygons.size() + delta / 2) {
+    return {};
+  }
+  for (size_t i = samples.polygons.size(); i < result->polygons.size(); ++i) {
+    if (result->polygons[i].size() != 4) {
+      return {};
+    }
+  }
+  reference += delta;
+  for (auto &pass : cache.measurements) {
+    if (pass.segments) {
+      pass.triangles += delta;
+    }
+  }
   return result;
 }
 

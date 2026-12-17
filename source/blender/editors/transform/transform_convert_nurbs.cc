@@ -570,8 +570,8 @@ static void recalc_trans_nurbs(TransInfo *t)
     const double commit_start = BLI_time_now_seconds();
     bool committed = false;
     bool transport_preview = false;
-    if ((translation || rotation_preview) && !data.opened_manifold_exit && data.original_evaluation &&
-        nurbs::curve_preview_options(curve) == data.original_evaluation->options)
+    if ((translation || rotation_preview) && !data.opened_manifold_exit &&
+        data.original_evaluation)
     {
       auto preview_edit = nurbs::EditData::create(std::move(candidate), &error);
       if (!preview_edit) {
@@ -579,7 +579,10 @@ static void recalc_trans_nurbs(TransInfo *t)
         return;
       }
       auto evaluation = std::make_shared<nurbs::ObjectEvaluation>();
+      /* Transport the exact display captured at invocation, including any per-object
+       * or scene budget. Applying the budget again would resample on every mouse move. */
       evaluation->options = data.original_evaluation->options;
+      evaluation->interactive_preview = true;
       evaluation->result = rotation_preview ?
           nurbs::rotate_mesh_preview(preview_edit->read_snapshot(),
                                      *data.original_evaluation,

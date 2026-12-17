@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 Blender Authors
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "SOL_parameter_curves.hh"
+#include "affine_source_internal.hh"
 #include "SOL_spline.hh"
 #include "SOL_surface_search.hh"
 #include "affine_rim_recovery.hh"
@@ -5457,15 +5458,23 @@ std::optional<double> bound_shared_bezier_spans(const Curve &curve,
   const auto &a = *curve.spline, &b = *map.spline;
   const auto [start, end] = std::minmax(edge.start, edge.end);
   if (a.degree < 1 || b.degree < 1 || !validate_spline(a) || !validate_spline(b) ||
-      a.knots.front() > start || end > a.knots.back() ||
-      b.knots.front() != a.knots.front() || b.knots.back() != a.knots.back() ||
-      a.poles.size() <= size_t(a.degree + 1) ||
-      (a.poles.size() - 1) % a.degree != 0 || (b.poles.size() - 1) % b.degree != 0 ||
-      (a.poles.size() - 1) / a.degree != (b.poles.size() - 1) / b.degree)
+      b.knots.front() > start || end > b.knots.back() ||
+      a.knots.front() > b.knots.front() || b.knots.back() > a.knots.back() ||
+      b.poles.size() <= size_t(b.degree + 1) || (b.poles.size() - 1) % b.degree != 0)
   {
     return {};
   }
-  const size_t count = (a.poles.size() - 1) / a.degree;
+  const size_t count = (b.poles.size() - 1) / b.degree;
+  // A Boolean trim can have many cubic UV spans on a single rational edge.
+  // Keep the original carrier and restrict it to each map span with the
+  // outward-rounded Bernstein enclosure in bound_clamped_bezier_correspondence.
+  const bool single_carrier = a.poles.size() == size_t(a.degree + 1);
+  if (!single_carrier &&
+      (a.knots.front() != b.knots.front() || a.knots.back() != b.knots.back() ||
+       a.poles.size() - 1 != count * a.degree))
+  {
+    return {};
+  }
   constexpr size_t max_bezier_spans = 512;
   if (count > max_bezier_spans) {
     return {};
@@ -5493,8 +5502,8 @@ std::optional<double> bound_shared_bezier_spans(const Curve &curve,
   double maximum = 0;
   double covered = start;
   for (size_t index = 0; index < count; ++index) {
-    const size_t knot = index * a.degree + a.degree;
-    const double low = a.knots[knot], high = a.knots[knot + 1];
+    const size_t knot = index * b.degree + b.degree;
+    const double low = b.knots[knot], high = b.knots[knot + 1];
     if (high <= start) {
       continue;
     }
@@ -5502,12 +5511,14 @@ std::optional<double> bound_shared_bezier_spans(const Curve &curve,
       return {};
     }
     ++visits;
-    const auto c = take(curve, index, low, high), uv = take(map, index, low, high);
-    if (!(low < high) || !c || !uv) {
+    const auto piece = single_carrier ? std::nullopt : take(curve, index, low, high);
+    const auto uv = take(map, index, low, high);
+    if (!(low < high) || (!single_carrier && !piece) || !uv) {
       return {};
     }
     const Edge interval{0, 0, {}, low, high};
-    const auto bound = bound_clamped_bezier_correspondence(*c, *uv, surface, interval, tolerance);
+    const auto bound = bound_clamped_bezier_correspondence(
+        single_carrier ? curve : *piece, *uv, surface, interval, tolerance);
     if (!bound) {
       return {};
     }
@@ -5853,7 +5864,9 @@ ParameterCurveCheck check_parameter_curve(const Curve &c, const Curve &uv,
 }
 
 struct detail::ParameterCurveProofCache::Storage {
-  static constexpr size_t max_proofs = 4096;
+  // Keep both operands and the reconstructed trims through dissolve and publication.
+  // Storage grows on demand. A full cache falls back to ordinary verification.
+  static constexpr size_t max_proofs = 32768;
 
   struct Proof {
     Curve spatial, parameter;
@@ -5897,7 +5910,7 @@ struct detail::ScopedParameterCurveProofs::Cache {
              a.v == b.v && a.w == b.w;
     };
     // Analytic coefficients and edge intervals can change even when native IDs survive.
-    const auto found = std::find_if(verified.begin(), verified.end(), [&](const auto &proof) {
+    const auto matches = [&](const auto &proof) {
       const Surface &saved = proof.surface;
       if (saved.kind != surface.kind || saved.spline != surface.spline) {
         return false;
@@ -5912,10 +5925,26 @@ struct detail::ScopedParameterCurveProofs::Cache {
       return covers && saved.origin == surface.origin &&
              saved.u == surface.u && saved.v == surface.v && saved.w == surface.w &&
              same_curve(proof.spatial, spatial) && same_curve(proof.parameter, parameter);
-    });
-    return found == verified.end() ? nullptr : &*found;
+    };
+    // Proofs are appended by several paths, including parallel batches after they join.
+    // Index lazily by immutable support, keeping insertion order and the full checks above.
+    while (indexed < verified.size()) {
+      by_support[verified[indexed].surface.spline.get()].push_back(indexed);
+      ++indexed;
+    }
+    const auto bucket = by_support.find(surface.spline.get());
+    if (bucket != by_support.end()) {
+      for (const size_t i : bucket->second) {
+        if (matches(verified[i])) {
+          return &verified[i];
+        }
+      }
+    }
+    return nullptr;
   }
 
+  size_t indexed = 0;
+  std::unordered_map<const RationalBSplineSurface *, std::vector<size_t>> by_support;
   bool parallel_validation = false;
   std::unique_ptr<ParameterCurveProofCache::Storage> owned_proofs;
   std::vector<ParameterCurveProofCache::Storage::Proof> &verified;
@@ -6007,8 +6036,8 @@ void detail::ScopedParameterCurveProofs::reuse_verified_spline_trims(const Valid
   }
 }
 
-void detail::ScopedParameterCurveProofs::reuse_translated_spline_trims(
-    const ValidatedModel &source, const Model &translated, const Vec3 offset)
+void detail::ScopedParameterCurveProofs::reuse_transformed_spline_trims(
+    const ValidatedModel &source, const Model &translated, const Affine &matrix)
 {
   const auto bounds = source.spline_trim_bounds();
   const Model &before = source.model();
@@ -6019,16 +6048,27 @@ void detail::ScopedParameterCurveProofs::reuse_translated_spline_trims(
   const IdIndex<Curve> old_curves(before.curves), new_curves(translated.curves);
   const IdIndex<Edge> old_edges(before.edges), new_edges(translated.edges);
 
-  /* Positive rational weights make pole error bounds valid over the entire span.
-   * Bound the error of each actual addition, with outward interval arithmetic. */
+  // Positive rational weights bound the entire span by the worst pole error.
+  // Enclose the exact affine image before comparing with the stored double.
+  const bool translation = matrix.columns == Affine{}.columns;
+  const double stretch = translation ? 1.0 : maximum_trim_stretch(matrix);
+  if (!std::isfinite(stretch)) {
+    return;
+  }
+  const Vec3 offset = matrix.translation;
   const auto rounding = [&](const Vec3 a, const Vec3 b) {
     I error;
     for (int axis = 0; axis < 3; ++axis) {
-      if (!std::isfinite(b[axis]) || a[axis] + offset[axis] != b[axis]) {
+      if (!std::isfinite(b[axis])) {
         return infinity;
       }
-      if (offset[axis] != 0) {
-        const I delta = I(a[axis]) + I(offset[axis]) - I(b[axis]);
+      if (!translation || offset[axis] != 0 || a[axis] != b[axis]) {
+        I image(a[axis]);
+        if (!translation) {
+          image = I(matrix.columns[0][axis]) * I(a.x) + I(matrix.columns[1][axis]) * I(a.y) +
+                  I(matrix.columns[2][axis]) * I(a.z);
+        }
+        const I delta = image + I(offset[axis]) - I(b[axis]);
         error = error + I(std::max(std::abs(delta.lo), std::abs(delta.hi)));
       }
     }
@@ -6062,7 +6102,7 @@ void detail::ScopedParameterCurveProofs::reuse_translated_spline_trims(
     if (a.kind == CurveKind::RationalQuadratic) {
       return std::max({rounding(a.origin, b.origin), rounding(a.u, b.u), rounding(a.v, b.v)});
     }
-    return a.u == b.u && a.v == b.v ? rounding(a.origin, b.origin) : infinity;
+    return translation && a.u == b.u && a.v == b.v ? rounding(a.origin, b.origin) : infinity;
   };
 
   auto &cache = *current_;
@@ -6106,7 +6146,7 @@ void detail::ScopedParameterCurveProofs::reuse_translated_spline_trims(
         if (!std::isfinite(spatial_error)) {
           continue;
         }
-        const I bound = I(old_bound) + I(spatial_error) + I(surface_error);
+        const I bound = I(old_bound) * I(stretch) + I(spatial_error) + I(surface_error);
         const double upper = std::nextafter(double(bound.hi),
                                             std::numeric_limits<double>::infinity());
         if (upper <= to.parameter_tolerance) {

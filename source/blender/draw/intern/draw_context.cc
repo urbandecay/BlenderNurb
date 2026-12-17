@@ -47,6 +47,8 @@
 #include "BKE_pointcache.h"
 #include "BKE_pointcloud.hh"
 #include "BKE_scene.hh"
+#include "BKE_solid_preview.hh"
+#include "draw_manager.hh"
 #include "BKE_screen.hh"
 #include "BKE_subdiv_modifier.hh"
 #include "BKE_volume.hh"
@@ -1000,8 +1002,25 @@ static void drw_engines_cache_populate(draw::ObjectRef &ref,
   }
 
   DRWContext &ctx = drw_get();
+  draw::Manager &manager = *DRW_manager_get();
+  const uint first = manager.resource_handle_count();
   ctx.view_data_active->foreach_enabled_engine(
-      [&](DrawEngine &instance) { instance.object_sync(ref, *DRW_manager_get()); });
+      [&](DrawEngine &instance) { instance.object_sync(ref, manager); });
+
+  /* Move the shaded surface and its edit overlay together. Buffers, selection
+   * indices and CPU geometry stay valid until the user confirms the drag. */
+  const auto &drag = bke::solid_drag_preview;
+  if (drag.object && ctx.v3d && drag.graph == ctx.depsgraph && !ref.is_dupli() &&
+      DEG_get_original(ref.object) == drag.object)
+  {
+    const auto &world = ref.object->object_to_world();
+    for (uint i = first; i < manager.resource_handle_count(); ++i) {
+      auto &mat = manager.matrix_buf.current()[i];
+      if (mat.model == world) {
+        mat.sync(world * drag.local);
+      }
+    }
+  }
 
   /* TODO: in the future it would be nice to generate once for all viewports.
    * But we need threaded DRW manager first. */

@@ -71,6 +71,7 @@ add_library(bf_solid_analytic STATIC
   classify.cc
   spline.cc
   editing.cc
+  dissolve.cc
   fillet.cc
   fillet_wire.cc
   fillet_vertices.cc

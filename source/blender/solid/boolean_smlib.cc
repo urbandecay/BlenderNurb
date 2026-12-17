@@ -1579,6 +1579,19 @@ static std::optional<BooleanResult> smlib_boolean(
     output.model = std::move(*model);
     return output;
   }
+  catch (const UnmatchedSplineSupport &error) {
+    // Merging coincident cylindrical strips can extend and reparameterize the
+    // support. Retry with the original charts and the same full trim checks.
+    // The vendor lock and the first attempt's inputs have already unwound.
+    if (!preserve_source_faces) {
+      return smlib_boolean(source, first, second, operation, true, initial_diagnostics,
+                           search_domains, rounded_solid, r_closed_output);
+    }
+    if (trace && trace[0] != '\0' && std::string_view(trace) != "0") {
+      std::fprintf(stderr, "SMLib Boolean declined: %s\n", error.what());
+    }
+    return {};
+  }
   catch (const std::exception &error) {
     if (trace && trace[0] != '\0' && std::string_view(trace) != "0") {
       std::fprintf(stderr, "SMLib Boolean declined: %s\n", error.what());
@@ -1754,6 +1767,37 @@ std::optional<BooleanResult> try_smlib_boolean(const Model &source,
     }
     catch (const std::runtime_error &) {
       // Fall back to the ordinary input path with the unmodified operands.
+    }
+  }
+  // A beveled cap can have rational ruled strips without any spherical
+  // corners. Keep their original profile intervals in ruled_chart instead
+  // of normalizing each strip independently of its shared boundary edges.
+  if (std::ranges::any_of(source.surfaces, [](const Surface &surface) {
+        return surface.kind == SurfaceKind::Ruled;
+      }))
+  {
+    const ModelIndex index(source);
+    bool has_strip = false;
+    const auto compatible = [&](Id id) {
+      const Face &face = *index.faces.at(id);
+      const Surface &surface = *index.surfaces.at(face.surface);
+      if (surface.kind == SurfaceKind::Plane || surface.kind == SurfaceKind::BSpline) {
+        return true;
+      }
+      if (surface.kind != SurfaceKind::Ruled ||
+          index.curves.at(surface.curve)->kind != CurveKind::RationalQuadratic ||
+          index.curves.at(surface.other_curve)->kind != CurveKind::RationalQuadratic ||
+          std::ranges::any_of(face.outer, [](const Coedge &use) { return bool(use.parameter_curve); }))
+      {
+        return false;
+      }
+      has_strip = true;
+      return true;
+    };
+    if (std::ranges::all_of(first, compatible) && std::ranges::all_of(second, compatible) &&
+        has_strip)
+    {
+      return solve(source, first, second, /*keep_faces=*/true, /*rounded_solid=*/true);
     }
   }
   return solve(source, first, second, preserve_source_faces, false);

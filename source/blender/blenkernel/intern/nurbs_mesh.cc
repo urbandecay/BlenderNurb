@@ -31,6 +31,7 @@
 #include "BKE_nurbs_mesh.hh"
 #include "BKE_nurbs_selection.hh"
 
+#include "display_mesh_edges.hh"
 #include "nurbs_math.hh"
 
 namespace blender::bke::nurbs {
@@ -685,7 +686,17 @@ static std::optional<MeshEvaluation> transport_mesh_preview(const ReadSnapshot &
   }
   auto preview = std::make_shared<SurfacePreview>(*original.preview);
   MeshEvaluation result{source, preview, nullptr, original.mesh_to_preview_triangle};
-  Array<int8_t> movement(preview->points_num(), -1);
+  const auto all_moved = [](const auto &map) {
+    for (const bool moved : map.values()) {
+      if (!moved) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const bool whole = all_moved(components.faces) && all_moved(components.edges) &&
+                     all_moved(components.vertices);
+  Array<int8_t> movement(preview->boundary.positions.size(), whole ? 1 : -1);
   const auto assign_movement = [&](const int point, const bool moved) {
     if (point < 0 || point >= movement.size()) {
       return false;
@@ -696,28 +707,30 @@ static std::optional<MeshEvaluation> transport_mesh_preview(const ReadSnapshot &
     return movement[point] == int8_t(moved) ||
            transport_point(transform, preview->position(point)) == preview->position(point);
   };
-  /* Interior points can only belong to one face. Reconcile shared boundary vertices
-   * with every incident face and curve before moving any of their samples. */
-  for (const SurfacePreviewTriangle &triangle : preview->triangles) {
-    const bool moved = components.faces.lookup(triangle.face_id);
-    for (const int corner : IndexRange(3)) {
-      const int point = triangle.points[corner];
-      if (point < preview->boundary.positions.size() && !assign_movement(point, moved)) {
+  if (!whole) {
+    /* Interior points can only belong to one face. Reconcile shared boundary vertices
+     * with every incident face and curve before moving any of their samples. */
+    for (const SurfacePreviewTriangle &triangle : preview->triangles) {
+      const bool moved = components.faces.lookup(triangle.face_id);
+      for (const int corner : IndexRange(3)) {
+        const int point = triangle.points[corner];
+        if (point < preview->boundary.positions.size() && !assign_movement(point, moved)) {
+          return std::nullopt;
+        }
+      }
+    }
+    for (const int i : preview->boundary.positions.index_range()) {
+      const int64_t vertex_id = preview->boundary.vertex_ids[i];
+      if (vertex_id != 0 && !assign_movement(i, components.vertices.lookup(vertex_id))) {
         return std::nullopt;
       }
     }
-  }
-  for (const int i : preview->boundary.positions.index_range()) {
-    const int64_t vertex_id = preview->boundary.vertex_ids[i];
-    if (vertex_id != 0 && !assign_movement(i, components.vertices.lookup(vertex_id))) {
-      return std::nullopt;
-    }
-  }
-  for (const EvaluatedBoundaryEdge &edge : preview->boundary.edges) {
-    const bool moved = components.edges.lookup(edge.edge_id);
-    for (const BoundarySample &sample : edge.samples) {
-      if (!assign_movement(sample.point_index, moved)) {
-        return std::nullopt;
+    for (const EvaluatedBoundaryEdge &edge : preview->boundary.edges) {
+      const bool moved = components.edges.lookup(edge.edge_id);
+      for (const BoundarySample &sample : edge.samples) {
+        if (!assign_movement(sample.point_index, moved)) {
+          return std::nullopt;
+        }
       }
     }
   }
@@ -740,7 +753,7 @@ static std::optional<MeshEvaluation> transport_mesh_preview(const ReadSnapshot &
     }
   }
   for (auto &point : preview->interior) {
-    if (components.faces.lookup(point.face_id)) {
+    if (whole || components.faces.lookup(point.face_id)) {
       point.position = transport_point(transform, point.position);
     }
   }
@@ -831,7 +844,7 @@ static std::optional<MeshEvaluation> transport_mesh_preview(const ReadSnapshot &
     }
     for (const int i : result.mesh_to_preview_triangle.index_range()) {
       const auto &triangle = preview->triangles[result.mesh_to_preview_triangle[i]];
-      if (components.faces.lookup(triangle.face_id)) {
+      if (whole || components.faces.lookup(triangle.face_id)) {
         for (const int corner : IndexRange(3)) {
           float3 &normal = result.corner_normals[3 * i + corner];
           normal = float3(math::normalize(normal_transform * double3(normal)));
@@ -1055,11 +1068,72 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
   }
   edge_build_ms = (BLI_time_now_seconds() - edge_build_start) * 1000.0;
   const int faces_num = int(result.mesh_to_preview_triangle.size());
+  /* The layout can survive deformation, while float quantization can still collapse
+   * triangles. Check the actual corner indices and the boundary prefix (including
+   * loose wires), independent of the preview reuse flag. */
+  const Mesh *prior_mesh = previous && previous->mesh && previous->preview ?
+                               previous->mesh.get() :
+                               nullptr;
+  const auto same_connectivity = [&]() {
+    if (!prior_mesh || faces_num == 0 || prior_mesh->faces_num != faces_num ||
+        prior_mesh->verts_num != positions.size() || prior_mesh->edges_num < edges.size() ||
+        !std::equal(edges.begin(), edges.end(), prior_mesh->edges().begin()) ||
+        prior_mesh->corner_edges().size() != faces_num * 3)
+    {
+      return false;
+    }
+    /* A disappeared loose wire must not survive just because the prefix got shorter. */
+    if (previous->preview->boundary.edges.size() != result.preview->boundary.edges.size() ||
+        previous->skipped_repeated_point_segments != result.skipped_repeated_point_segments ||
+        !previous->display_edge_sample_aliases.is_empty() || has_aliases)
+    {
+      return false;
+    }
+    for (const int i : result.preview->boundary.edges.index_range()) {
+      const auto &a = previous->preview->boundary.edges[i].samples;
+      const auto &b = result.preview->boundary.edges[i].samples;
+      if (a.size() != b.size()) {
+        return false;
+      }
+      for (const int j : a.index_range()) {
+        if (a[j].point_index != b[j].point_index) {
+          return false;
+        }
+      }
+    }
+    const Span<int> corners = prior_mesh->corner_verts();
+    for (const int i : result.mesh_to_preview_triangle.index_range()) {
+      const auto &triangle = result.preview->triangles[result.mesh_to_preview_triangle[i]];
+      for (const int j : IndexRange(3)) {
+        if (corners[i * 3 + j] != triangle.points[j]) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  const bool reuse_edges = same_connectivity();
+  const int boundary_count = int(edges.size());
+  Array<int> triangle_edges;
+  const auto foreach_corner = [&](const auto &add) {
+    for (const int index : result.mesh_to_preview_triangle) {
+      const int3 tri = result.preview->triangles[index].points;
+      for (const int j : IndexRange(3)) {
+        if (!add(display_point(tri[j]), display_point(tri[(j + 1) % 3]))) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  const bool built_edges = !reuse_edges && build_display_edges(
+      positions.size(), 3 * faces_num, edges, triangle_edges, foreach_corner);
   const double mesh_build_start = BLI_time_now_seconds();
-  result.mesh.reset(BKE_mesh_new_nomain(positions.size(), edges.size(), faces_num, faces_num * 3));
+  result.mesh.reset(BKE_mesh_new_nomain(
+      positions.size(), reuse_edges ? prior_mesh->edges_num : edges.size(), faces_num, faces_num * 3));
   Mesh &mesh = *result.mesh;
   mesh.vert_positions_for_write().copy_from(positions);
-  mesh.edges_for_write().copy_from(edges);
+  mesh.edges_for_write().copy_from(reuse_edges ? prior_mesh->edges() : edges.as_span());
   if (!result.preview->isocurves.is_empty()) {
     auto next = mesh.attributes_for_write().lookup_or_add_for_write_span<int>(
         ".nurbs_isocurve_next", bke::AttrDomain::Point);
@@ -1379,7 +1453,15 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
     uv_map.finish();
     mesh.uv_maps_active_set(uv_name);
     mesh.uv_maps_default_set(uv_name);
-    mesh_calc_edges(mesh, true, false);
+    if (reuse_edges) {
+      mesh.corner_edges_for_write().copy_from(prior_mesh->corner_edges());
+    }
+    else if (built_edges) {
+      mesh.corner_edges_for_write().copy_from(triangle_edges);
+    }
+    else {
+      mesh_calc_edges(mesh, true, false);
+    }
     if (result.undefined_normal_corners == 0) {
       /* Blender's free corner normals accept these already normalized source vectors directly.
        * Encoding corner-fan spaces would calculate mesh normals, split fans, and quantize the
@@ -1400,10 +1482,9 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
      * The evaluated mesh remains triangulated for shading/picking; its wire display follows
      * each source face's preview grid. Boundary and loose source edges stay visible. */
     mesh.runtime->subsurf_optimal_display_edges.resize(mesh.edges_num, false);
-    for (const int i : mesh.edges().index_range()) {
-      const int2 edge = mesh.edges()[i];
-      mesh.runtime->subsurf_optimal_display_edges[i].set(
-          edge_keys.contains(int2(std::min(edge.x, edge.y), std::max(edge.x, edge.y))));
+    /* Both builders preserve the distinct boundary prefix, including loose wires. */
+    for (const int i : IndexRange(boundary_count)) {
+      mesh.runtime->subsurf_optimal_display_edges[i].set();
     }
     const Span<int> corner_edges = mesh.corner_edges();
     for (const int i : result.mesh_to_preview_triangle.index_range()) {
@@ -1425,7 +1506,7 @@ static std::optional<MeshEvaluation> assemble_display_mesh(const ReadSnapshot &s
           }
         }
       }
-      for (const int i : mesh.edges().index_range()) {
+      for (const int i : IndexRange(boundary_count)) {
         const int2 edge = mesh.edges()[i];
         if (hidden.contains(int2(std::min(edge.x, edge.y), std::max(edge.x, edge.y)))) {
           mesh.runtime->subsurf_optimal_display_edges[i].reset();

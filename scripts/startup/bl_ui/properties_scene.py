@@ -464,6 +464,198 @@ class SCENE_PT_animation(SceneButtonsPanel, PropertiesAnimationMixin, PropertyPa
         self.draw_action_and_slot_selector(context, col, scene)
 
 
+def _supports_tessellation(obj):
+    if obj.type == 'MESH':
+        return obj.data.is_solid_model
+    if obj.type in {'CURVE', 'SURFACE'}:
+        cu = obj.data
+        return cu.is_native_nurbs or (
+            (obj.type == 'SURFACE' or cu.bevel_depth or cu.extrude or cu.bevel_object or cu.dimensions == '2D')
+            and any(s.type == 'NURBS' for s in cu.splines)
+        )
+    return False
+
+
+_budget_counts = {}
+
+
+def _refresh_budget(scene):
+    members = [ob for ob in scene.objects if _supports_tessellation(ob) and ob.tessellation_use_scene]
+    _budget_counts[scene.session_uid] = len(members)
+    for ob in members:
+        ob.update_tag(refresh={'DATA'})
+
+
+def _update_budget(owner, _context):
+    if isinstance(owner, bpy.types.Scene):
+        _refresh_budget(owner)
+    else:
+        owner.update_tag(refresh={'DATA'})
+
+
+def _update_inheritance(owner, _context):
+    owner.update_tag(refresh={'DATA'})
+    for scene in owner.users_scene:
+        if scene.tessellation_viewport > 0:
+            _refresh_budget(scene)
+
+
+@bpy.app.handlers.persistent
+def _check_budget_members(scene, depsgraph):
+    if scene.tessellation_viewport <= 0 or depsgraph.mode != 'VIEWPORT':
+        return
+    if not (depsgraph.id_type_updated('COLLECTION') or depsgraph.id_type_updated('SCENE') or
+            depsgraph.id_type_updated('MESH') or depsgraph.id_type_updated('CURVE')):
+        return
+    count = sum(1 for ob in scene.objects if _supports_tessellation(ob) and ob.tessellation_use_scene)
+    if _budget_counts.setdefault(scene.session_uid, count) != count:
+        _refresh_budget(scene)
+
+
+# Stored values preserve old files. Positive numbers are custom targets, zero is
+# the original display, and negative values encode a relative sampling density.
+_detail_items = (
+    ('LOW', "Low", "Use fewer samples for faster navigation", 25),
+    ('MEDIUM', "Medium", "Reduce detail while keeping more of the curvature", 60),
+    ('ORIGINAL', "Original", "Use the original resolution of each object", 0),
+    ('HIGH', "High", "Use more samples for smoother curves", 200),
+    ('CUSTOM', "Custom", "Choose an approximate triangle target", 1),
+)
+
+
+def _register_detail(owner, key, label, scope):
+    name = "tessellation_" + key
+
+    def get_detail(obj):
+        value = getattr(obj, name)
+        return 1 if value > 0 else -value
+
+    def set_detail(obj, value):
+        old = getattr(obj, name)
+        if old > 0:
+            setattr(obj, name + "_last", old)
+        setattr(obj, name, getattr(obj, name + "_last") if value == 1 else -value)
+
+    def get_target(obj):
+        return max(1, getattr(obj, name))
+
+    def set_target(obj, value):
+        setattr(obj, name, value)
+
+    setattr(owner, name, bpy.props.IntProperty(
+        min=-200, max=2000000, default=0, options={'HIDDEN'},
+        update=_update_budget if key == "viewport" else None))
+    setattr(owner, name + "_last", bpy.props.IntProperty(
+        min=1, max=2000000, default=10000, options={'HIDDEN'}))
+    setattr(owner, name + "_detail", bpy.props.EnumProperty(
+        name=label + " Detail", items=_detail_items, default='ORIGINAL',
+        options=set(), get=get_detail, set=set_detail))
+    setattr(owner, name + "_target", bpy.props.IntProperty(
+        name=label + " Target", description=label + " triangle target " + scope +
+        (". Affects final renders only" if key == "render" else ". Affects the 3D viewport"),
+        min=1, max=2000000, soft_max=100000, options=set(), get=get_target, set=set_target))
+
+
+def _draw_budget(layout, owner, context, obj, inherited=False):
+    layout.use_property_decorate = False
+    for key in ("viewport", "render"):
+        name = "tessellation_" + key
+        box = layout.box()
+        if key == "viewport":
+            box.label(text="3D Viewport", icon='VIEW3D')
+        else:
+            box.label(text="Final Render Only", icon='RENDER_STILL')
+        controls = box.column(align=True)
+        controls.enabled = not inherited
+        controls.use_property_split = True
+        controls.prop(owner, name + "_detail", text="Detail")
+        if getattr(owner, name) > 0:
+            controls.prop(owner, name + "_target", text="Triangle Target")
+            box.label(text="Shared target" if isinstance(owner, bpy.types.Scene) else "Object target")
+        if key == "viewport" and obj and _supports_tessellation(obj):
+            if isinstance(owner, bpy.types.Scene) and not obj.tessellation_use_scene:
+                box.label(text="Active object uses its own settings", icon='INFO')
+            else:
+                _show_detail(box, context, obj)
+    if owner.tessellation_viewport > 0 or owner.tessellation_render > 0:
+        row = layout.row()
+        row.enabled = not inherited
+        row.prop(owner, "tessellation_adaptive", text="Adaptive Custom Sampling")
+
+
+def _show_detail(layout, context, obj):
+    if not obj or not _supports_tessellation(obj):
+        return
+    if obj.type == 'MESH' and obj.mode == 'EDIT' and obj.modifiers:
+        layout.label(text="Modifiers keep the edit preview unchanged", icon='INFO')
+        return
+    evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
+    geometry = evaluated.evaluated_geometry()
+    mesh = geometry.mesh if geometry else None
+    if mesh is not None:
+        # The unmodified edit cage can be a BMesh wrapper with no array data.
+        if obj.type == 'MESH' and obj.mode == 'EDIT' and not len(mesh.polygons):
+            mesh = obj.data
+        count = len(mesh.loops) - 2 * len(mesh.polygons)
+        layout.label(text=f"Preview   {count:,} triangles", icon='MESH_DATA')
+
+
+class SCENE_PT_geometry_resolution(SceneButtonsPanel, Panel):
+    bl_label = "Geometry Resolution"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def register(cls):
+        for owner in (bpy.types.Scene, bpy.types.Object):
+            scope = ("shared equally by solids and NURBS using scene settings"
+                     if owner == bpy.types.Scene else "for this object")
+            for key, label in (("viewport", "Viewport"), ("render", "Render")):
+                _register_detail(owner, key, label, scope)
+            owner.tessellation_adaptive = bpy.props.BoolProperty(
+                name="Adaptive", description="Adjust sampling to surface shape when using a triangle target",
+                default=True, options=set(), update=_update_budget)
+        bpy.types.Object.tessellation_use_scene = bpy.props.BoolProperty(
+            name="Use Scene Settings", description="Use the viewport and render detail from Scene Properties",
+            default=True, options=set(), update=_update_inheritance)
+        bpy.app.handlers.depsgraph_update_post.append(_check_budget_members)
+
+    @classmethod
+    def unregister(cls):
+        bpy.app.handlers.depsgraph_update_post.remove(_check_budget_members)
+        del bpy.types.Object.tessellation_use_scene
+        for owner in (bpy.types.Object, bpy.types.Scene):
+            for key in ("viewport", "render"):
+                for suffix in ("_detail", "_target", "_last", ""):
+                    delattr(owner, "tessellation_" + key + suffix)
+            del owner.tessellation_adaptive
+        _budget_counts.clear()
+
+    def draw(self, context):
+        self.layout.label(text="Solids and NURBS")
+        _draw_budget(self.layout, context.scene, context, context.active_object)
+
+
+class DATA_PT_tessellation(Panel):
+    bl_label = "Tessellation"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'data'
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.object
+        if not obj or not _supports_tessellation(obj):
+            return False
+        return obj.data == getattr(context, "mesh" if obj.type == 'MESH' else "curve", None)
+
+    def draw(self, context):
+        obj = context.object
+        layout = self.layout
+        layout.prop(obj, "tessellation_use_scene")
+        owner = context.scene if obj.tessellation_use_scene else obj
+        _draw_budget(layout, owner, context, obj, obj.tessellation_use_scene)
+
+
 class SCENE_PT_custom_props(SceneButtonsPanel, PropertyPanel, Panel):
     _context_path = "scene"
     _property_type = bpy.types.Scene
@@ -486,6 +678,8 @@ classes = (
     SCENE_PT_rigid_body_field_weights,
     SCENE_PT_eevee_light_probes,
     SCENE_PT_animation,
+    SCENE_PT_geometry_resolution,
+    DATA_PT_tessellation,
     SCENE_PT_custom_props,
 )
 

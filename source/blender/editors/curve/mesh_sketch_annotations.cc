@@ -1681,6 +1681,45 @@ static wmOperatorStatus save_and_exit(bContext *C, wmOperator *op)
   return OPERATOR_FINISHED;
 }
 
+static void annotation_sync_tool_mode(bContext *C, wmOperator *op, AnnotationTool &tool)
+{
+  if (tool.native || tool.annotation.kind == AnnotationKind::Guide) {
+    return;
+  }
+  bToolRef *active_tool = WM_toolsystem_ref_from_context(C);
+  PointerRNA tool_properties;
+  if (!active_tool || !WM_toolsystem_ref_properties_get_from_operator(
+                          active_tool, op->type, &tool_properties) ||
+      !RNA_struct_find_property(&tool_properties, "mode"))
+  {
+    return;
+  }
+  const AnnotationKind mode = AnnotationKind(RNA_enum_get(&tool_properties, "mode"));
+  if (mode == tool.annotation.kind || mode == AnnotationKind::Guide) {
+    return;
+  }
+
+  RNA_enum_set(op->ptr, "mode", int(mode));
+  tool.annotation.kind = mode;
+  tool.annotation.points[1] = Anchor{};
+  tool.annotation.points[2] = Anchor{};
+  tool.annotation.offset = 0;
+  tool.offset_mode = 0;
+  tool.stage = 1;
+  tool.numeric = false;
+  tool.annotation.direction = tool.plane_normal;
+  if (mode == AnnotationKind::Angular &&
+      math::length_squared(tool.hover.normal) > min_span * min_span)
+  {
+    tool.plane_normal = math::normalize(tool.hover.normal);
+    tool.annotation.direction = tool.plane_normal;
+  }
+  initNumInput(&tool.input);
+  tool.input.idx_max = 0;
+  tool.input.unit_sys = CTX_data_scene(C)->unit.system;
+  tool.input.unit_type[0] = B_UNIT_LENGTH;
+}
+
 static wmOperatorStatus annotation_modal_event(bContext *C, wmOperator *op, const wmEvent *event)
 {
   auto &tool = *static_cast<AnnotationTool *>(op->customdata);
@@ -1698,6 +1737,7 @@ static wmOperatorStatus annotation_modal_event(bContext *C, wmOperator *op, cons
   if (ED_area_find_region_xy_visual(CTX_wm_area(C), RGN_TYPE_ANY, event->xy) != tool.region) {
     return OPERATOR_PASS_THROUGH;
   }
+  annotation_sync_tool_mode(C, op, tool);
   if (ED_view3d_navigation_do(C, tool.navigation, event, nullptr)) {
     return OPERATOR_RUNNING_MODAL;
   }

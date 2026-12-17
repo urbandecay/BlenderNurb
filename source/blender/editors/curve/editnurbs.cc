@@ -149,6 +149,23 @@ bool edit_commit(Main &bmain,
   return edit_commit_impl(bmain, curve, std::move(candidate), expected_state, r_error);
 }
 
+static bool commit_selection(Main &bmain,
+                             Curve &curve,
+                             bke::nurbs::SelectionState selection,
+                             const bke::nurbs::ReadSnapshot &expected,
+                             std::string *r_error)
+{
+  if (!bke::nurbs::curve_validate_source(curve, r_error) || !curve.editnurb ||
+      !curve.editnurb->nurbs_edit ||
+      !curve.editnurb->nurbs_edit->commit_selection(std::move(selection), expected, r_error))
+  {
+    return false;
+  }
+  /* Picking needs the new read lease even when the display itself can be shared. */
+  edit_notify(bmain, curve);
+  return true;
+}
+
 bool select_components(Main &bmain,
                        Curve &curve,
                        const bke::nurbs::ReadSnapshot &expected,
@@ -186,9 +203,7 @@ bool select_components(Main &bmain,
   {
     return false;
   }
-  auto candidate = expected.copy_for_edit();
-  candidate.selection = std::move(*selection);
-  return edit_commit(bmain, curve, std::move(candidate), expected, r_error);
+  return commit_selection(bmain, curve, std::move(*selection), expected, r_error);
 }
 
 bool select_vertices(Main &bmain,
@@ -1230,7 +1245,7 @@ bool select_mode(bContext *C,
   const auto objects = BKE_view_layer_array_from_objects_in_edit_mode_unique_data(
       bmain, CTX_data_scene(C), CTX_data_view_layer(C), CTX_wm_view3d(C));
   Vector<std::optional<ReadSnapshot>> expected;
-  Vector<std::optional<EditSnapshot>> candidates;
+  Vector<std::optional<SelectionState>> candidates;
   Vector<std::optional<PreparedCurveSource>> promotions;
   std::string error;
   // Preflight every owner, including source-kind transitions, before any mutation.
@@ -1268,8 +1283,7 @@ bool select_mode(bContext *C,
       BKE_report(CTX_wm_reports(C), RPT_ERROR, error.c_str());
       return false;
     }
-    candidates.last() = expected.last()->copy_for_edit();
-    candidates.last()->selection = *selected;
+    candidates.last() = *selected;
   }
   bool changed = false;
   for (const int i : objects.index_range()) {
@@ -1287,7 +1301,7 @@ bool select_mode(bContext *C,
       changed = true;
     }
     else if (expected[i]->selection().mode != requested) {
-      if (!edit_commit(bmain, curve, std::move(*candidates[i]), *expected[i], &error)) {
+      if (!commit_selection(bmain, curve, std::move(*candidates[i]), *expected[i], &error)) {
         BKE_report(CTX_wm_reports(C), RPT_ERROR, error.c_str());
         return false;
       }

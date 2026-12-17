@@ -110,6 +110,32 @@ static bool transform_position(double position[3], const double4x4 &matrix, doub
   return std::isfinite(r_error_bound);
 }
 
+/* A split edge can end inside a spline span. Re-evaluating that point after an
+ * affine edit rounds differently from transforming the stored vertex. Only retry
+ * a failed comparison at an interior parameter, using the local rational basis
+ * error bound. Never change the source tolerances or excuse a clamped endpoint. */
+static bool endpoint_matches(const NurbsCurveGeometry &curve,
+                             const double parameter,
+                             const double3 &evaluated,
+                             const NurbsTopologyVertex &vertex,
+                             const double edge_tolerance)
+{
+  const double tolerance = std::max(vertex.tolerance, edge_tolerance);
+  const double3 delta = evaluated - double3(vertex.position);
+  if (std::hypot(delta.x, delta.y, delta.z) <= tolerance) {
+    return true;
+  }
+  if (!(parameter > curve.knots[curve.order - 1] && parameter < curve.knots[curve.points_num])) {
+    return false;
+  }
+  const auto bounded = evaluate_curve_bounded(curve, parameter, std::numeric_limits<double>::max());
+  if (!bounded || !std::isfinite(bounded->error_bound)) {
+    return false;
+  }
+  const double3 gap = bounded->position - double3(vertex.position);
+  return std::hypot(gap.x, gap.y, gap.z) <= detail::add_upper(tolerance, bounded->error_bound);
+}
+
 static std::optional<GeometryTransformResult> transform_geometry_impl(
     const NurbsGeometry &source,
     const double4x4 &matrix,
@@ -180,9 +206,11 @@ static std::optional<GeometryTransformResult> transform_geometry_impl(
           return std::nullopt;
         }
         const auto &vertex = *vertices.lookup(edge.vertex_ids[end]);
-        const double3 difference = point->position - double3(vertex.position);
-        if (std::hypot(difference.x, difference.y, difference.z) >
-            std::max(vertex.tolerance, edge.tolerance))
+        if (!endpoint_matches(*curves.lookup(edge.curve_id),
+                              edge.parameter_range[end],
+                              point->position,
+                              vertex,
+                              edge.tolerance))
         {
           return fail("NURBS edge endpoint disagrees with its source vertex tolerance");
         }
@@ -822,9 +850,11 @@ static std::optional<VertexTransformRequests> vertex_transform_requests(
           return std::nullopt;
         }
         const auto &vertex = *index.vertex(edge.vertex_ids[end]);
-        const double3 difference = point->position - double3(vertex.position);
-        if (std::hypot(difference.x, difference.y, difference.z) >
-            std::max(vertex.tolerance, edge.tolerance))
+        if (!endpoint_matches(curve,
+                              edge.parameter_range[end],
+                              point->position,
+                              vertex,
+                              edge.tolerance))
         {
           return fail("NURBS edge endpoint disagrees with its source vertex tolerance");
         }

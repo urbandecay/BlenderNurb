@@ -24,6 +24,38 @@ if(SMLIB_LIBRARY_DIR)
 else()
   file(GLOB _smlib_files CONFIGURE_DEPENDS "${_smlib_source}/SMLib/src/*.cpp")
   list(FILTER _smlib_files EXCLUDE REGEX "/StdAfx[.]cpp$")
+
+  # SMLib's serial intersector tests surface coincidence before rejecting disjoint
+  # trimmed faces. Hoist its own conservative face bounds out of the pair loop.
+  # Generate in the build tree so the external checkout stays untouched.
+  set(_intersector "${_smlib_source}/SMLib/src/SmTopologyIntersector.cpp")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_intersector}")
+  file(READ "${_intersector}" _source)
+  set(_loop "  for(ii=0;ii<lNumFaces1;ii++)")
+  set(_test "          // For coincident surfaces, all we have to do is Relate() them,")
+  string(FIND "${_source}" "${_loop}" _loop_pos)
+  string(FIND "${_source}" "${_test}" _test_pos)
+  if(_loop_pos GREATER_EQUAL 0 AND _test_pos GREATER _loop_pos)
+    set(_bounds [=[
+  std::vector<SmExtent3d> bounds1(lNumFaces1), bounds2(lNumFaces2);
+  for(ii=0; ii<lNumFaces1; ++ii) { SER(sFaces1[ii]->CalculateBoundingBox(bounds1[ii])); }
+  for(jj=0; jj<lNumFaces2; ++jj) { SER(sFaces2[jj]->CalculateBoundingBox(bounds2[jj])); }
+]=])
+    set(_reject [=[
+          if (bounds1[ii].AreDisjoint(bounds2[jj], 2.0*dTol)) { continue; }
+]=])
+    string(SUBSTRING "${_source}" 0 ${_loop_pos} _head)
+    math(EXPR _length "${_test_pos} - ${_loop_pos}")
+    string(SUBSTRING "${_source}" ${_loop_pos} ${_length} _body)
+    string(SUBSTRING "${_source}" ${_test_pos} -1 _tail)
+    set(_generated "${CMAKE_CURRENT_BINARY_DIR}/SmTopologyIntersector.cpp")
+    file(CONFIGURE OUTPUT "${_generated}" CONTENT "@_head@@_bounds@@_body@@_reject@@_tail@" @ONLY)
+    list(REMOVE_ITEM _smlib_files "${_intersector}")
+    list(APPEND _smlib_files "${_generated}")
+  else()
+    message(WARNING "Unrecognized SMLib intersector. Using the original face pair loop.")
+  endif()
+
   add_library(bf_smlib_kernel STATIC ${_smlib_files})
   add_library(bf_smlib_api STATIC
     "${_smlib_source}/SM_API/src/SmApiBrep.cpp"

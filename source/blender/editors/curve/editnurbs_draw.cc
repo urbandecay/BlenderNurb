@@ -152,6 +152,9 @@ struct DrawData {
   int arc_mode = -1;
   bool circle = false;
   bool circle_input_radius = false;
+  bool arc_compass_shift_left = false;
+  bool arc_compass_shift_right = false;
+  bool arc_compass_locked = false;
   DrawNumericMode numeric_mode = DrawNumericMode::Automatic;
   bool numeric_applying = false;
   bool numeric_hold = false;
@@ -172,6 +175,7 @@ struct DrawData {
   double arc_accumulated = 0;
   double arc_sweep = 0;
   double arc_compass_rotation = 0;
+  double arc_compass_locked_rotation = 0;
   double arc_radius = 0;
   bool arc_valid = false;
   Vector<float3> arc_markers;
@@ -3843,7 +3847,10 @@ static void arc_update(bContext * /*C*/, wmOperator *op, const wmEvent *event)
   const auto [compass_x, compass_y] = arc_plane_axes(double3(data.plane_normal));
   const double3 compass_direction = (data.points.size() == 2 ? data.points[1] : data.current) -
                                     data.points[0];
-  if (math::length_squared(compass_direction) > 1e-20) {
+  if (data.arc_compass_locked) {
+    data.arc_compass_rotation = data.arc_compass_locked_rotation;
+  }
+  else if (math::length_squared(compass_direction) > 1e-20) {
     data.arc_compass_rotation = std::atan2(math::dot(compass_direction, compass_y),
                                            math::dot(compass_direction, compass_x));
   }
@@ -3949,6 +3956,43 @@ static void arc_update(bContext * /*C*/, wmOperator *op, const wmEvent *event)
                                                 "Place point on arc (3/3)");
   data.measurements.clear();
   data.measurements.append(measurement);
+}
+
+static void arc_compass_update_shift_lock(DrawData &data, const wmEvent *event)
+{
+  if (event->type == EVT_LEFTSHIFTKEY) {
+    if (event->val == KM_PRESS) {
+      data.arc_compass_shift_left = true;
+    }
+    else if (event->val == KM_RELEASE) {
+      data.arc_compass_shift_left = false;
+    }
+  }
+  else if (event->type == EVT_RIGHTSHIFTKEY) {
+    if (event->val == KM_PRESS) {
+      data.arc_compass_shift_right = true;
+    }
+    else if (event->val == KM_RELEASE) {
+      data.arc_compass_shift_right = false;
+    }
+  }
+  else if (!(event->modifier & KM_SHIFT)) {
+    /* Also recover if Shift was released while the pointer was outside the 3D View region. */
+    data.arc_compass_shift_left = false;
+    data.arc_compass_shift_right = false;
+  }
+  else if (!data.arc_compass_shift_left && !data.arc_compass_shift_right) {
+    /* The tool can be activated while Shift is already held. */
+    data.arc_compass_shift_left = true;
+  }
+
+  const bool center_arc = !data.shape && !data.circle && data.arc_mode == 0 && !data.rotate;
+  const bool locked = center_arc &&
+                      (data.arc_compass_shift_left || data.arc_compass_shift_right);
+  if (locked && !data.arc_compass_locked) {
+    data.arc_compass_locked_rotation = data.arc_compass_rotation;
+  }
+  data.arc_compass_locked = locked;
 }
 
 static wmOperatorStatus arc_modal(bContext *C, wmOperator *op, const wmEvent *event)
@@ -4984,6 +5028,79 @@ static wmOperatorStatus shape_modal(bContext *C, wmOperator *op, const wmEvent *
   return OPERATOR_RUNNING_MODAL;
 }
 
+static void draw_sync_tool_settings(bContext *C, wmOperator *op, DrawData &data)
+{
+  bToolRef *tool = WM_toolsystem_ref_from_context(C);
+  PointerRNA tool_properties;
+  if (!tool || !WM_toolsystem_ref_properties_get_from_operator(
+                   tool, op->type, &tool_properties))
+  {
+    return;
+  }
+
+  if (data.shape || data.arc_mode >= 0) {
+    if (RNA_struct_find_property(&tool_properties, "mode")) {
+      const int mode = RNA_enum_get(&tool_properties, "mode");
+      const int previous_mode = data.shape ? data.shape_mode : data.arc_mode;
+      if (mode != previous_mode) {
+        /* Keep the first picked location as the new construction's anchor, but discard later
+         * points that belong to the mode which was active before the header button was clicked. */
+        data.points.resize(std::min<int64_t>(1, data.points.size()));
+        data.point_vertices.resize(std::min<int64_t>(1, data.point_vertices.size()));
+        RNA_enum_set(op->ptr, "mode", mode);
+        if (data.shape) {
+          data.shape_mode = mode;
+          data.keep_foci = data.shape == 1 && mode == 1 &&
+                           RNA_boolean_get(&tool_properties, "keep_foci");
+        }
+        else {
+          data.arc_mode = mode;
+          if (data.circle) {
+            data.circle_chains.clear();
+            data.circle_curve_overlays.clear();
+            data.circle_contacts.clear();
+            data.mesh_circle_contacts.clear();
+            data.circle_tangent_valid = false;
+            data.circle_solution = 0;
+            if (mode >= 3) {
+              std::string error;
+              if (!circle_load_chains(data, error)) {
+                BKE_report(op->reports, RPT_WARNING, error.c_str());
+              }
+            }
+          }
+        }
+        data.shape_points.clear();
+        data.width.reset();
+        data.height.reset();
+        data.axis = -1;
+        data.shift_direction.reset();
+        data.arc_previous_angle = 0;
+        data.arc_accumulated = 0;
+        data.arc_sweep = 0;
+        data.arc_valid = false;
+        data.numeric_hold = false;
+        data.circle_input_radius = false;
+        data.square = false;
+        data.measurements.clear();
+        data.preview_error = nullptr;
+        if (!data.points.is_empty()) {
+          data.plane_origin = float3(data.points[0]);
+        }
+        data.arc_reference_normal = data.plane_normal;
+        arc_num_reset(C, data);
+      }
+    }
+  }
+
+  if (data.spline && RNA_struct_find_property(&tool_properties, "method")) {
+    const int method = RNA_enum_get(&tool_properties, "method");
+    if (method != RNA_enum_get(op->ptr, "method")) {
+      RNA_enum_set(op->ptr, "method", method);
+    }
+  }
+}
+
 static wmOperatorStatus draw_modal_event(bContext *C, wmOperator *op, const wmEvent *event)
 {
   auto &data = *static_cast<DrawData *>(op->customdata);
@@ -4998,12 +5115,14 @@ static wmOperatorStatus draw_modal_event(bContext *C, wmOperator *op, const wmEv
     draw_exit(C, op);
     return OPERATOR_CANCELLED;
   }
+  arc_compass_update_shift_lock(data, event);
   /* Include overlapping headers/toolbars when deciding which region owns input.
    * PASS_THROUGH alone lets regular UI handlers run; combining it with RUNNING_MODAL
    * stops dispatch before those handlers. The modal operator remains registered. */
   if (ED_area_find_region_xy_visual(CTX_wm_area(C), RGN_TYPE_ANY, event->xy) != data.region) {
     return OPERATOR_PASS_THROUGH;
   }
+  draw_sync_tool_settings(C, op, data);
   wmEvent confirm;
   if (event->val == KM_PRESS &&
       (event->type == RIGHTMOUSE || (mesh && event->type == EVT_SPACEKEY)))

@@ -23,9 +23,17 @@
 #include "BLI_utildefines.h"
 #include "BLI_vector.hh"
 
+#include "BKE_attribute.hh"
+#include "BKE_mesh.h"
+#include "BKE_mesh_remap.hh"
+#include "BKE_solid_host.hh"
+#include "BLI_map.hh"
+#include "DNA_modifier_enums.h"
+#include "geometry_budget.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_editmesh_cache.hh"
 #include "BKE_geometry_set.hh"
+#include "BKE_global.hh"
 #include "BKE_key.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -267,6 +275,80 @@ static void set_rest_position(Mesh &mesh)
   }
 }
 
+// Keep the editable source and its display cache independent of each evaluated instance.
+static Mesh *budget_solid_mesh(const Mesh &input,
+                               const GeometryBudget budget,
+                               Mesh *edit_cage = nullptr)
+{
+  if ((!budget.triangles && !budget.detail_percent) || input.key || (!edit_cage && !input.faces_num)) {
+    return nullptr;
+  }
+  auto source = solid_host::read(input);
+  if (!source || !source->validation || !source->validation->matches(source->model)) {
+    return nullptr;
+  }
+  const bool analytic = solid_host::display_uses_analytic_normals(input);
+  const BMesh *bm = edit_cage ? input.runtime->edit_mesh->bm : nullptr;
+  const int reference = bm ? bm->totloop - 2 * bm->totface :
+                             input.corners_num - 2 * input.faces_num;
+  source->display_samples = solid_host::budget_samples(
+      input, *source->validation, budget.detail_percent, budget.triangles,
+      budget.adaptive, analytic, reference);
+  if (!source->display_samples) {
+    return nullptr;
+  }
+  auto result = solid_host::display_mesh(*source, 64, nullptr, analytic);
+  if (!result) {
+    return nullptr;
+  }
+  BKE_mesh_copy_parameters_for_eval(result.get(), &input);
+  result->runtime->deformed_only = false;
+  if (solid_host::display_is_flat(input)) {
+    solid_host::set_display_shading(*result, false, nullptr, analytic);
+  }
+  if (edit_cage) {
+    BKE_mesh_wrapper_ensure_mdata(edit_cage);
+  }
+  const Mesh &appearance = edit_cage ? *edit_cage : input;
+  const auto attrs = appearance.attributes();
+  auto dst = result->attributes_for_write();
+  const auto material = attrs.lookup<int>("material_index", AttrDomain::Face);
+  const auto ids = attrs.lookup<int2>(".solid_face_id", AttrDomain::Face);
+  if (material && ids) {
+    Map<int2, int> slots;
+    for (const int i : appearance.faces().index_range()) {
+      slots.add(ids.varray[i], material.varray[i]);
+    }
+    const auto new_ids = result->attributes().lookup<int2>(".solid_face_id", AttrDomain::Face);
+    auto output = dst.lookup_or_add_for_write_span<int>("material_index", AttrDomain::Face);
+    for (const int i : output.span.index_range()) {
+      output.span[i] = slots.lookup_default(new_ids.varray[i], 0);
+    }
+    output.finish();
+  }
+  if (!appearance.uv_map_names().is_empty()) {
+    MeshPairRemap map{};
+    BKE_mesh_remap_calc_loops_from_mesh(MREMAP_MODE_LOOP_POLYINTERP_NEAREST, nullptr, FLT_MAX,
+        0, result.get(), result->vert_positions(), result->corner_verts(), result->faces(),
+        &appearance, nullptr, 0, &map);
+    for (const StringRefNull name : appearance.uv_map_names()) {
+      const auto uv = attrs.lookup<float2>(name, AttrDomain::Corner);
+      auto out = dst.lookup_or_add_for_write_span<float2>(name, AttrDomain::Corner);
+      for (const int i : out.span.index_range()) {
+        const auto &item = map.items[i];
+        float2 point(0);
+        for (int j = 0; j < item.sources_num; ++j) {
+          point += uv.varray[item.indices_src[j]] * item.weights_src[j];
+        }
+        out.span[i] = point;
+      }
+      out.finish();
+    }
+    BKE_mesh_remap_free(&map);
+  }
+  return result.release();
+}
+
 static void mesh_calc_modifiers(Depsgraph &depsgraph,
                                 const Scene &scene,
                                 Object &ob,
@@ -328,6 +410,10 @@ static void mesh_calc_modifiers(Depsgraph &depsgraph,
   CDMaskLink *md_datamask = datamasks;
   /* XXX Always copying POLYINDEX, else tessellated data are no more valid! */
   CustomData_MeshMasks append_mask = CD_MASK_BAREMESH_ORIGINDEX;
+
+  if (mesh_input.solid_storage && (use_render || ob.mode == OB_MODE_OBJECT)) {
+    mesh = budget_solid_mesh(mesh_input, geometry_budget(&depsgraph, ob, use_render));
+  }
 
   /* Clear errors before evaluation. */
   BKE_modifiers_clear_errors(&ob);
@@ -920,6 +1006,18 @@ static void editbmesh_calc_modifiers(Depsgraph &depsgraph,
 
   if (mesh_orco) {
     BKE_id_free(nullptr, mesh_orco);
+  }
+
+  /* Keep picking and transforms on the unchanged edit cage. Only replace the
+   * shaded surface, as a constructive modifier would. During modal transforms
+   * the edit cage itself carries the live vertex positions. */
+  if (mesh_input.solid_storage && mesh == mesh_cage && ob.modifiers.is_empty() &&
+      (use_render || !(G.moving & G_TRANSFORM_EDIT)))
+  {
+    const auto budget = geometry_budget(&depsgraph, ob, use_render);
+    if (Mesh *preview = budget_solid_mesh(mesh_input, budget, mesh_cage)) {
+      mesh = preview;
+    }
   }
 
   /* Return final mesh. */

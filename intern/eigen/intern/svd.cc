@@ -87,30 +87,45 @@ bool EIG_svd_solve_least_squares_double(const int rows,
   if (!a.allFinite() || !b.allFinite()) {
     return false;
   }
+  const auto solve = [&](auto &svd) {
+    if (svd.info() != Eigen::Success) {
+      return false;
+    }
+    /* Diagnose conditioning explicitly instead of allowing solve() to drop small values. */
+    svd.setThreshold(0.0);
+    const auto singular = svd.singularValues();
+    const int rank = int(svd.rank());
+    const double ratio = singular[0] > 0 ? singular[singular.size() - 1] / singular[0] : 0;
+    if (r_rank) {
+      *r_rank = rank;
+    }
+    if (r_singular_ratio) {
+      *r_singular_ratio = ratio;
+    }
+    if (rank != std::min(rows, columns) || !std::isfinite(ratio) || ratio < min_singular_ratio) {
+      return false;
+    }
+    const Eigen::MatrixXd solution = svd.solve(b);
+    if (!solution.allFinite()) {
+      return false;
+    }
+    Eigen::Map<Matrix>(r_solution, columns, rhs_count) = solution;
+    return true;
+  };
+  /* Divide and conquer avoids repeated full Jacobi sweeps on large interpolation systems.
+   * Keep the existing conditioning checks and retry borderline systems with Jacobi. */
+  if (std::min(rows, columns) >= 48) {
+#if EIGEN_VERSION_AT_LEAST(5, 0, 0)
+    Eigen::BDCSVD<Eigen::MatrixXd, Eigen::ComputeThinU | Eigen::ComputeThinV> svd(a);
+#else
+    Eigen::BDCSVD<Eigen::MatrixXd> svd(a, Eigen::ComputeThinU | Eigen::ComputeThinV);
+#endif
+    if (solve(svd)) {
+      return true;
+    }
+  }
   Eigen::JacobiSVD<Eigen::MatrixXd> svd(a, Eigen::ComputeThinU | Eigen::ComputeThinV);
-  if (svd.info() != Eigen::Success) {
-    return false;
-  }
-  /* Diagnose conditioning explicitly instead of allowing solve() to drop small values. */
-  svd.setThreshold(0.0);
-  const auto singular = svd.singularValues();
-  const int rank = int(svd.rank());
-  const double ratio = singular[0] > 0 ? singular[singular.size() - 1] / singular[0] : 0;
-  if (r_rank) {
-    *r_rank = rank;
-  }
-  if (r_singular_ratio) {
-    *r_singular_ratio = ratio;
-  }
-  if (rank != std::min(rows, columns) || !std::isfinite(ratio) || ratio < min_singular_ratio) {
-    return false;
-  }
-  const Eigen::MatrixXd solution = svd.solve(b);
-  if (!solution.allFinite()) {
-    return false;
-  }
-  Eigen::Map<Matrix>(r_solution, columns, rhs_count) = solution;
-  return true;
+  return solve(svd);
 }
 
 #endif /* __EIGEN3_SVD_C_API_CC__ */

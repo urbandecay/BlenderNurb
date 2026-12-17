@@ -1682,6 +1682,40 @@ class SolidSketchTest(unittest.TestCase):
         bpy.ops.object.mode_set(mode='OBJECT')
         self.assertGreater(self.volume(obj), 0)
 
+    def test_solid_limited_dissolve(self):
+        bpy.ops.solid.sketch_add(type='RECTANGLE', size=1)
+        bpy.ops.solid.extrude(distance=2)
+        obj = bpy.context.object
+        self.source_select('EDGE', lambda edge: all(v.co.z > 1.99 for v in edge.verts))
+        bpy.ops.solid.bevel(offset=.5, segments=5)
+        self.source_select('FACE', lambda face: face.normal.z > .99999)
+        self.assertEqual(bpy.ops.solid.dissolve_limited(), {'CANCELLED'})
+        bpy.ops.mesh.select_all(action='DESELECT')
+        self.assertEqual(bpy.ops.solid.dissolve_limited(use_curves=False), {'CANCELLED'})
+        self.assertEqual((obj.data.solid_vertices_count, obj.data.solid_edges_count,
+                          obj.data.solid_faces_count), (28, 52, 26))
+        self.assertEqual(bpy.ops.solid.dissolve_limited(), {'FINISHED'})
+        self.assertEqual(bpy.ops.solid.dissolve_limited(), {'CANCELLED'})
+        self.assertEqual((obj.data.solid_vertices_count, obj.data.solid_edges_count,
+                          obj.data.solid_faces_count), (12, 20, 10))
+        bm = bmesh.from_edit_mesh(obj.data)
+        # Replacing five intervals by one changes display sample spacing. Check
+        # the original quarter circle at every rim sample and the integral of
+        # the horizontal square sections, independent of the old triangulation.
+        for v in bm.verts:
+            x, y, z = v.co
+            if 1.5 < z < 2:
+                self.assertAlmostEqual((max(abs(x), abs(y)) - .5) ** 2 + (z - 1.5) ** 2,
+                                       .25, places=5)
+        expected_volume = 6 + .5 + math.pi / 4 + 1 / 3
+        self.assertAlmostEqual(bm.calc_volume(signed=True), expected_volume, delta=.0025)
+        self.assertTrue(all(e.is_manifold for e in bm.edges))
+        bpy.ops.object.mode_set(mode='OBJECT')
+        ids = obj.data.attributes['.solid_face_id'].data
+        # Four side walls, two caps and four tangent bevel strips.
+        self.assertEqual(len({tuple(item.value) for item in ids}), 10)
+        self.assertTrue(obj.data.is_solid_model)
+
     def test_bevel_all_edges_and_save(self):
         bpy.ops.solid.sketch_add(type='RECTANGLE', size=1)
         bpy.ops.solid.extrude(distance=2)
@@ -1760,6 +1794,26 @@ class SolidSketchTest(unittest.TestCase):
                 self.assertTrue(reference)
                 for point in reference:
                     self.assertLess(tree.find(point)[2], width * .0025)
+
+    def test_split_face_in_place(self):
+        bpy.ops.solid.sketch_add(type='RECTANGLE', size=1)
+        bpy.ops.solid.extrude(distance=2)
+        obj = bpy.context.object
+        self.source_select('FACE', lambda f: all(abs(v.co.z - 2) < 1e-5 for v in f.verts))
+        self.assertEqual(bpy.ops.solid.split(), {'FINISHED'})
+        self.assertEqual((obj.data.solid_vertices_count, obj.data.solid_edges_count,
+                          obj.data.solid_faces_count), (12, 16, 6))
+        bm = bmesh.from_edit_mesh(obj.data)
+        cap = {v for f in bm.faces if f.select for v in f.verts}
+        body = {v for f in bm.faces if not f.select for v in f.verts}
+        self.assertEqual(len(cap), 4)
+        self.assertTrue(cap.isdisjoint(body))
+        self.assertTrue(all(abs(v.co.z - 2) < 1e-5 for v in cap))
+        self.assertEqual(bpy.ops.transform.translate(value=(0, 0, 1)), {'FINISHED'})
+        bm = bmesh.from_edit_mesh(obj.data)
+        self.assertAlmostEqual(max(v.co.z for f in bm.faces if not f.select for v in f.verts), 2)
+        self.assertAlmostEqual(min(v.co.z for f in bm.faces if f.select for v in f.verts), 3)
+        self.assertTrue(obj.data.is_solid_model)
 
     def test_vertex_bevel_and_delete(self):
         bpy.ops.solid.sketch_add(type='RECTANGLE', size=1)

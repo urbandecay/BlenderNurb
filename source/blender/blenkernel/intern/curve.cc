@@ -1247,7 +1247,7 @@ static void basisNurb(
     float t, short order, int pnts, const float *knots, float *basis, int *start, int *end)
 {
   float d, e;
-  int i, i1 = 0, i2 = 0, j, orderpluspnts, opp2, o2;
+  int i, i1 = 0, i2 = 0, j, orderpluspnts, opp2;
 
   orderpluspnts = order + pnts;
   opp2 = orderpluspnts - 1;
@@ -1260,25 +1260,20 @@ static void basisNurb(
     t = knots[opp2];
   }
 
-  /* this part is order '1' */
-  o2 = order + 1;
-  for (i = 0; i < opp2; i++) {
-    if (knots[i] != knots[i + 1] && t >= knots[i] && t <= knots[i + 1]) {
-      basis[i] = 1.0;
-      i1 = i - o2;
-      i1 = std::max(i1, 0);
-      i2 = i;
-      i++;
-      while (i < opp2) {
-        basis[i] = 0.0;
-        i++;
-      }
-      break;
-    }
-
-    basis[i] = 0.0;
+  /* Only the active span and its left-hand neighbors can contribute. At an exact
+   * knot keep the original left span, skipping initial zero-width spans. */
+  const float *right = t == knots[0] ? std::upper_bound(knots, knots + orderpluspnts, t) :
+                                       std::lower_bound(knots + 1, knots + orderpluspnts, t);
+  if (right == knots + orderpluspnts || !std::isfinite(t)) {
+    *start = 0;
+    *end = -1;
+    return;
   }
-  basis[i] = 0.0;
+  i2 = int(right - knots) - 1;
+  i1 = std::max(0, i2 - order + 1);
+  std::fill(basis + i1, basis + i2, 0.0f);
+  basis[i2] = 1.0f;
+  basis[i2 + 1] = 0.0f;
 
   /* this is order 2, 3, ... */
   for (j = 2; j <= order; j++) {
@@ -1306,15 +1301,15 @@ static void basisNurb(
     }
   }
 
-  *start = 1000;
-  *end = 0;
+  *start = 0;
+  *end = -1;
 
   for (i = i1; i <= i2; i++) {
     if (basis[i] > 0.0f) {
-      *end = i;
-      if (*start == 1000) {
+      if (*end == -1) {
         *start = i;
       }
+      *end = i;
     }
   }
 }
